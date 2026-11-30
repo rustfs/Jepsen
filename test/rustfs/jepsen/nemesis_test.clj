@@ -104,14 +104,25 @@
       (is (= ["0000" "751"] @modes)))))
 
 (deftest daemon-runs-as-drive-fault-probe-user
-  (let [test {:nodes ["n1" "n2" "n3"] :topology :3x2 :s3-port 9000}
+  (let [test {:workload :hot-reload-expand-all-features :nodes ["n1" "n2" "n3"] :topology :3x2 :s3-port 9000}
         launch (atom nil)]
     (with-redefs [rdb/write-credentials! (constantly nil)
+                  rdb/write-env-config! (constantly nil)
                   rdb/data-device-ids! (constantly ["1" "2"])
                   cu/start-daemon! (fn [opts & _] (reset! launch [c/*sudo* opts]))]
       (c/su (rdb/start-node! test "n1"))
       (is (= rdb/daemon-user (first @launch)))
-      (is (= rdb/pid-file (get-in @launch [1 :pidfile]))))))
+      (is (= rdb/pid-file (get-in @launch [1 :pidfile])))
+      (is (= rdb/env-config-file (get-in @launch [1 :env :RUSTFS_CONFIG_FILE]))))))
+
+(deftest retired-pool-membership
+  (let [nodes ["n1" "n2" "n3" "n4" "n5" "n6"]
+        survivors (subvec nodes 3)
+        test {:nodes nodes :topology :3x2 :active-pools-atom (atom {:count 1 :nodes survivors})}]
+    (is (= 1 (rdb/active-pool-count test)))
+    (is (= survivors (rdb/active-cluster-nodes test)))
+    (is (false? (rdb/node-in-active-pools? test "n1")))
+    (is (true? (rdb/node-in-active-pools? test "n6")))))
 
 (deftest new-storage-and-network-chaos-nemeses-test
   (testing "supported-faults includes all 16 fault injectors"

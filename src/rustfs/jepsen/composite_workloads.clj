@@ -629,6 +629,452 @@
   [opts]
   (build-composite-workload :rebalance opts))
 
+;; ---------------------------------------------------------------------------
+;; Zero-Downtime Pool Maintenance & Live Hot-Reload Composite Workloads
+;;   - :hot-reload-expand-all-features
+;;   - :hot-reload-decommission-all-features
+;; ---------------------------------------------------------------------------
+
+(defn- seed-pool0-hot-reload-baseline!
+  [test state base-bucket]
+  (locking state
+    (when-not (:hot-reload-seeded? @state)
+      (let [pool0-node (first (:nodes test))
+            endpoint (topo/endpoint-url pool0-node (:s3-port test))
+            conn (s3/make-client {:endpoint endpoint
+                                  :access-key (:access-key test)
+                                  :secret-key (:secret-key test)
+                                  :timeout-ms 15000})
+            bkts (buckets-for base-bucket)]
+        (try
+          (info "Hot-Reload Phase 0: Seeding Pool 0 multi-feature baseline via" endpoint)
+          (s3/ensure-bucket! conn (:crud bkts) :versioned? false)
+          (s3/ensure-bucket! conn (:ver bkts) :versioned? true)
+          (s3/ensure-bucket! conn (:worm bkts) :object-lock? true)
+          (s3/ensure-bucket! conn (:tag bkts) :versioned? false)
+
+          (doseq [i (range 8)]
+            (let [k (str "hr-seed-crud-" i)
+                  body (str "hr-pool0-payload-" i "-" (apply str (repeat 128 "H")))
+                  {:keys [sha256]} (s3/put-object! conn (:crud bkts) k body)]
+              (swap! state assoc-in [:crud k] sha256)))
+
+          (let [{:keys [sha256]} (s3/put-object! conn (:crud bkts) "cas-hot" "hr-cas-v0")]
+            (swap! state assoc-in [:crud "cas-hot"] sha256))
+
+          (doseq [k ["hr-ver-0" "hr-ver-1"] v [1 2]]
+            (let [body (str k "-v" v)
+                  {:keys [version-id sha256]} (s3/put-object! conn (:ver bkts) k body)]
+              (swap! state update :versions conj {:key k :version-id version-id :sha256 sha256})))
+
+          (let [retain-until (Instant/ofEpochSecond (+ (.getEpochSecond (Instant/now)) 3600))
+                {:keys [version-id sha256]} (s3/put-object! conn (:worm bkts) "worm-seed-0" "hr-worm-0")]
+            (s3/put-object-retention! conn (:worm bkts) "worm-seed-0" :compliance retain-until :version-id version-id)
+            (s3/put-object-legal-hold! conn (:worm bkts) "worm-seed-0" true :version-id version-id)
+            (swap! state assoc-in [:worm "worm-seed-0"]
+                   {:version-id version-id :sha256 sha256 :retain-until-ms (.toEpochMilli retain-until)}))
+
+          (let [tags {"env" "production" "hot-reload" "true"}
+                {:keys [sha256]} (s3/put-object! conn (:tag bkts) "hr-tag-0" "hr-tagged-0")]
+            (s3/put-object-tagging! conn (:tag bkts) "hr-tag-0" tags)
+            (swap! state assoc-in [:tags "hr-tag-0"] {:sha256 sha256 :tags tags}))
+
+          (swap! state assoc
+                 :hot-reload-seeded? true
+                 :active-nodes (rdb/active-cluster-nodes test))
+          (finally
+            (s3/close-client! conn)))))))
+
+(defn- execute-hot-reload-expand-if-needed!
+  [test state transition-lock]
+  (locking transition-lock
+    (when-not (:hot-reload-expanded? @state)
+      (let [target-pools (max 2 (long (:pools test 2)))
+            records
+            (mapv (fn [p]
+                    (let [rec (rdb/hot-reload-expand-cluster-pools! test p :verify-guards? (= p 2))]
+                      (swap! state assoc :active-nodes (rdb/active-cluster-nodes test))
+                      rec))
+                  (range 2 (inc target-pools)))]
+        (swap! state assoc
+               :hot-reload-expanded? true
+               :expansion-records records
+               :active-nodes (rdb/active-cluster-nodes test))))))
+
+(defn- execute-hot-reload-decommission-if-needed!
+  [test state transition-lock]
+  (locking transition-lock
+    (when-not (:hot-reload-decommissioned? @state)
+      (let [decom-rec (rdb/hot-reload-decommission-remove-pool0! test)]
+        (swap! state assoc
+               :hot-reload-decommissioned? true
+               :decommission-record decom-rec
+               :active-nodes (:surviving-nodes decom-rec))))))
+
+(defrecord HotReloadCompositeClient [conn http endpoint node base-bucket hot-reload-mode state lock-map transition-lock]
+  client/Client
+  (open! [this test n]
+    (let [ep (topo/endpoint-url n (:s3-port test))]
+      (assoc this
+             :node (topo/node-name n)
+             :endpoint ep
+             :http (admin/make-http-client 10000)
+             :conn (s3/make-client {:endpoint ep
+                                    :access-key (:access-key test)
+                                    :secret-key (:secret-key test)
+                                    :timeout-ms (:request-timeout-ms test 10000)}))))
+
+  (setup! [_ test]
+    (seed-pool0-hot-reload-baseline! test state base-bucket))
+
+  (invoke! [_ test op]
+    (let [bkts (buckets-for base-bucket)
+          active-set (set (map topo/node-name (or (:active-nodes @state) (rdb/active-cluster-nodes test))))]
+      (case (:f op)
+        :crud-put
+        (if-not (contains? active-set node)
+          (assoc op :type :info :error [:inactive-node node])
+          (let [{:keys [key body]} (:value op)
+                cand-sha (s3/sha256-hex body)]
+            (locking (key-lock lock-map [:crud key])
+              (try
+                (let [{:keys [sha256]} (s3/put-object! conn (:crud bkts) key body)]
+                  (swap! state (fn [s]
+                                 (-> s
+                                     (assoc-in [:crud key] sha256)
+                                     (assoc-in [:maybe-crud key] #{sha256})
+                                     (update :deleted disj key)
+                                     (update :maybe-deleted (fnil disj #{}) key))))
+                  (assoc op :type :ok :value {:key key :sha256 sha256}))
+                (catch Throwable e
+                  (let [res (write-err op e)]
+                    (when (= :info (:type res))
+                      (swap! state record-indeterminate-write key cand-sha))
+                    res))))))
+
+        :crud-delete
+        (if-not (contains? active-set node)
+          (assoc op :type :info :error [:inactive-node node])
+          (let [{:keys [key]} (:value op)]
+            (locking (key-lock lock-map [:crud key])
+              (try
+                (s3/delete-object! conn (:crud bkts) key)
+                (swap! state (fn [s]
+                               (-> s
+                                   (update :crud dissoc key)
+                                   (update :maybe-crud dissoc key)
+                                   (update :deleted (fnil conj #{}) key)
+                                   (update :maybe-deleted (fnil disj #{}) key))))
+                (assoc op :type :ok :value {:key key})
+                (catch Throwable e
+                  (let [res (write-err op e)]
+                    (when (= :info (:type res))
+                      (swap! state update :maybe-deleted (fnil conj #{}) key))
+                    res))))))
+
+        :hot-reload-cutover
+        (try
+          (execute-hot-reload-expand-if-needed! test state transition-lock)
+          (when (= hot-reload-mode :decommission)
+            ;; Allow concurrent S3 traffic across expanded pools before draining & retiring Pool 0
+            (Thread/sleep 2000)
+            (execute-hot-reload-decommission-if-needed! test state transition-lock))
+          (assoc op :type :ok :value {:mode hot-reload-mode
+                                      :expanded? (:hot-reload-expanded? @state)
+                                      :decommissioned? (:hot-reload-decommissioned? @state)})
+          (catch Throwable e
+            (write-err op e)))
+
+        :maintenance-status-probe
+        (if-not (contains? active-set node)
+          (assoc op :type :info :error [:inactive-node node])
+          (try
+            (let [resp (admin/pool-maintenance-status! {:http http
+                                                        :endpoint endpoint
+                                                        :access-key (:access-key test)
+                                                        :secret-key (:secret-key test)})
+                  pools-resp (admin/admin-json-request! {:http http
+                                                         :endpoint endpoint
+                                                         :method "GET"
+                                                         :path (:pools-list admin/paths)
+                                                         :access-key (:access-key test)
+                                                         :secret-key (:secret-key test)})]
+              (assoc op :type :ok :value {:status (:status resp)
+                                          :active-pool-count (get-in resp [:json "activePoolCount"])
+                                          :topology-generation (get-in resp [:json "topologyGeneration"])
+                                          :process-pid (get-in resp [:json "processPid"])
+                                          :listed-pools (count (admin/pool-entries (:json pools-resp)))}))
+            (catch Throwable e
+              (read-err op e))))
+
+        :hot-reload-final-verify
+        (let [snap @state
+              surviving-set (set (map topo/node-name (or (:active-nodes snap) (:nodes test))))]
+          (if-not (contains? surviving-set node)
+            (assoc op :type :ok :value {:mode hot-reload-mode
+                                        :endpoint endpoint
+                                        :retired-node? true})
+            (try
+              (let [maybe-del (set (:maybe-deleted snap))
+                    all-crud-keys (set (concat (keys (:crud snap)) (keys (:maybe-crud snap))))
+                    crud-mismatches
+                    (vec
+                     (for [k all-crud-keys
+                           :let [allowed (cond-> (set (get-in snap [:maybe-crud k]))
+                                           (get-in snap [:crud k]) (conj (get-in snap [:crud k])))
+                                 outcome (observe-sha256 conn (:crud bkts) k)
+                                 ok? (if (:found? outcome)
+                                       (contains? allowed (:sha256 outcome))
+                                       (or (contains? maybe-del k) (not (contains? (:crud snap) k))))]
+                           :when (not ok?)]
+                       {:key k :allowed allowed :actual outcome}))
+                    resurrected
+                    (vec
+                     (for [dk (set/difference (set (:deleted snap)) maybe-del)
+                           :when (:found? (observe-sha256 conn (:crud bkts) dk))]
+                       dk))
+                    listed-crud (mapv :key (s3/list-objects! conn (:crud bkts)))
+                    must-exist-keys (set/difference (set (keys (:crud snap))) maybe-del)
+                    version-mismatches
+                    (vec
+                     (for [{:keys [key version-id sha256]} (:versions snap)
+                           :let [got (when (and (seq version-id) (not= "null" version-id))
+                                       (:sha256 (observe-sha256 conn (:ver bkts) key :version-id version-id)))]
+                           :when (not= got sha256)]
+                       {:key key :version-id version-id :expected sha256 :actual got}))
+                    worm-failures
+                    (vec
+                     (for [[k {:keys [version-id sha256 retain-until-ms]}] (:worm snap)
+                           :let [got (:sha256 (observe-sha256 conn (:worm bkts) k :version-id version-id))
+                                 retention (when got (s3/get-object-retention! conn (:worm bkts) k :version-id version-id))
+                                 hold (when got (s3/get-object-legal-hold! conn (:worm bkts) k :version-id version-id))]
+                           :when (or (not= got sha256) (not= :compliance (:mode retention))
+                                     (not= retain-until-ms (:retain-until-ms retention)) (not (:on? hold)))]
+                       {:key k :expected-sha sha256 :actual-sha got :expected-retain-until-ms retain-until-ms
+                        :retention retention :legal-hold hold}))
+                    tag-mismatches
+                    (vec
+                     (for [[k exp] (:tags snap)
+                           :let [{:keys [sha256 found?]} (observe-sha256 conn (:tag bkts) k)
+                                 got-tags (when found? (s3/get-object-tagging! conn (:tag bkts) k))]
+                           :when (or (not found?) (not= sha256 (:sha256 exp)) (not= got-tags (:tags exp)))]
+                       {:key k :expected exp :actual {:sha256 sha256 :tags got-tags}}))
+                    pools-resp (admin/admin-json-request! {:http http
+                                                           :endpoint endpoint
+                                                           :method "GET"
+                                                           :path (:pools-list admin/paths)
+                                                           :access-key (:access-key test)
+                                                           :secret-key (:secret-key test)})
+                    listed-pools (count (admin/pool-entries (:json pools-resp)))]
+                (assoc op :type :ok
+                       :value {:mode hot-reload-mode
+                               :endpoint endpoint
+                               :retired-node? false
+                               :listed-pools listed-pools
+                               :expansion-records (:expansion-records snap)
+                               :decommission-record (:decommission-record snap)
+                               :checked-crud (count all-crud-keys)
+                               :checked-versions (count (:versions snap))
+                               :checked-worm (count (:worm snap))
+                               :checked-tags (count (:tags snap))
+                               :crud-mismatches crud-mismatches
+                               :resurrected resurrected
+                               :duplicate-in-list? (not= (count listed-crud) (count (set listed-crud)))
+                               :list-missing (vec (set/difference must-exist-keys (set listed-crud)))
+                               :list-phantoms (vec (set/difference (set listed-crud) all-crud-keys))
+                               :version-mismatches version-mismatches
+                               :worm-failures worm-failures
+                               :tag-mismatches tag-mismatches}))
+              (catch Throwable e
+                (read-err op e))))))))
+
+  (teardown! [_ _test])
+  (close! [_ _test]
+    (s3/close-client! conn)
+    (admin/close-http-client! http)))
+
+(defn- complete-reload? [out previous-pools new-pools]
+  (and (:reloaded? out) (:zero-downtime? out) (:maintenance-exited? out)
+       (vector? (:failed-peers out)) (empty? (:failed-peers out))
+       (integer? (:previous-generation out)) (integer? (:new-generation out))
+       (< (:previous-generation out) (:new-generation out))
+       (= previous-pools (:previous-pool-count out)) (= new-pools (:new-pool-count out))))
+
+(defn- preserved-pids? [rec]
+  (let [before (:pids-before rec)]
+    (and (:pids-preserved? rec) (seq before)
+         (every? pos-int? (vals before)) (= before (:pids-after rec)))))
+
+(defn- check-hot-reload-snapshot [test v]
+  (let [exp-recs (vec (or (:expansion-records v) []))
+        dec-rec (:decommission-record v)
+        mode (:mode v)
+        target-pools (:pools test 2)
+        exp-errors
+        (vec
+         (for [rec exp-recs
+               :let [out (:outcome rec)
+                     guards (:guards rec)]
+               err (cond-> []
+                     (not (preserved-pids? rec))
+                     (conj {:type :expand-pid-changed :target-pools (:target-pools rec)
+                            :before (:pids-before rec) :after (:pids-after rec)})
+                     (not (:config-drift-locked? rec))
+                     (conj {:type :config-drift-or-flock-not-observed :target-pools (:target-pools rec)})
+                     (not (complete-reload? out (dec (:target-pools rec 0)) (:target-pools rec)))
+                     (conj {:type :expand-hot-reload-incomplete :outcome out})
+                     (and (= 2 (:target-pools rec))
+                          (not (every? #(true? (get guards %))
+                                       [:rebalance-409-blocked? :bad-syntax-rejected? :abort-clean? :reentered?])))
+                     (conj {:type :negative-guard-failed :guards guards}))]
+           err))
+        dec-errors
+        (if (= mode :decommission)
+          (let [out (:outcome dec-rec)]
+            (cond-> []
+              (nil? dec-rec) (conj {:type :missing-decommission-hot-reload-record})
+              (and dec-rec (not (preserved-pids? dec-rec)))
+              (conj {:type :decommission-surviving-pid-changed
+                     :before (:pids-before dec-rec) :after (:pids-after dec-rec)})
+              (and dec-rec (not (:undrained-rejected? dec-rec)))
+              (conj {:type :undrained-removal-guard-failed})
+              (and dec-rec (not (complete-reload? out target-pools (dec target-pools))))
+              (conj {:type :decommission-hot-reload-incomplete :outcome out})
+              (and dec-rec (not (= (dec target-pools) (:surviving-pools dec-rec) (:listed-pools v))))
+              (conj {:type :surviving-pool-count-mismatch
+                     :expected (:surviving-pools dec-rec) :actual (:listed-pools v)})))
+          [])
+        data-errors
+        (cond-> []
+          (and (= mode :expand) (not= target-pools (:listed-pools v)))
+          (conj {:type :expanded-pool-count-mismatch :expected target-pools :actual (:listed-pools v)})
+          (seq (:crud-mismatches v)) (conj {:type :hot-reload-crud-corruption :details (:crud-mismatches v)})
+          (seq (:resurrected v)) (conj {:type :hot-reload-delete-resurrection :keys (:resurrected v)})
+          (:duplicate-in-list? v) (conj {:type :hot-reload-duplicate-list-keys})
+          (seq (:list-missing v)) (conj {:type :hot-reload-missing-list-keys :keys (:list-missing v)})
+          (seq (:list-phantoms v)) (conj {:type :hot-reload-phantom-list-keys :keys (:list-phantoms v)})
+          (seq (:version-mismatches v)) (conj {:type :hot-reload-version-corruption :details (:version-mismatches v)})
+          (seq (:worm-failures v)) (conj {:type :hot-reload-worm-loss :details (:worm-failures v)})
+          (seq (:tag-mismatches v)) (conj {:type :hot-reload-tag-corruption :details (:tag-mismatches v)}))
+        errors (vec (concat exp-errors dec-errors data-errors))]
+    {:valid? (cond
+               (seq errors) false
+               (and (= (mapv :target-pools exp-recs) (vec (range 2 (inc target-pools))))
+                    (#{:expand :decommission} mode)
+                    (or (not= mode :decommission) (some? dec-rec))
+                    (boolean? (:duplicate-in-list? v))
+                    (every? #(vector? (get v %)) [:crud-mismatches :resurrected :list-missing :list-phantoms
+                                                   :version-mismatches :worm-failures :tag-mismatches])
+                    (every? #(pos? (get v % 0)) [:checked-crud :checked-versions :checked-worm :checked-tags]))
+               true
+               :else :unknown)
+     :errors errors}))
+
+(defn- io-during-maintenance [history windows]
+  (let [io (filter #(#{:crud-put :crud-delete} (:f %)) history)
+        pairs (for [process-ops (vals (group-by :process io))
+                    [start end] (partition 2 1 process-ops)
+                    :when (and (= :invoke (:type start)) (= (:f start) (:f end))
+                               (#{:ok :info :fail} (:type end))
+                               (not (and (sequential? (:error end)) (= :inactive-node (first (:error end))))))]
+                [(:time start) (:time end) (:type end)])]
+    (mapv (fn [[entered exited]]
+            (when (and (number? entered) (number? exited))
+              (frequencies (for [[start end result] pairs
+                                 :when (if (= :ok result)
+                                         (<= entered start end exited)
+                                         (and (<= start exited) (<= entered end)))]
+                             result))))
+          windows)))
+
+(defn hot-reload-composite-checker
+  "Require foreground S3 traffic during each maintenance transition and final
+  integrity evidence from the independently expected set of surviving endpoints."
+  []
+  (reify checker/Checker
+    (check [_ test history _opts]
+      (let [cutovers (filter #(= :hot-reload-cutover (:f %)) history)
+            cutover (first (filter #(= :ok (:type %)) cutovers))
+            start (first (filter #(= :invoke (:type %)) cutovers))
+            snapshots (for [op history
+                            :when (and (= :hot-reload-final-verify (:f op)) (= :ok (:type op))
+                                       (not (get-in op [:value :retired-node?])))]
+                        (:value op))
+            mode (get-in cutover [:value :mode])
+            per-pool (or (get-in topo/topologies [(:topology test) :nodes])
+                         (quot (count (:nodes test)) (:pools test 2)))
+            expected-nodes (if (= mode :decommission) (drop per-pool (:nodes test)) (:nodes test))
+            expected-eps (set (map #(topo/endpoint-url % (:s3-port test)) expected-nodes))
+            checks (mapv #(assoc (check-hot-reload-snapshot test %) :endpoint (:endpoint %)) snapshots)
+            endpoints (set (map :endpoint checks))
+            missing (set/difference expected-eps endpoints)
+            records (cond-> (vec (:expansion-records (first snapshots)))
+                      (= :decommission mode) (conj (:decommission-record (first snapshots))))
+            windows (map :maintenance-window records)
+            foreground? (and start cutover (= (:process start) (:process cutover))
+                             (every? (fn [[a b]]
+                                       (and (number? a) (number? b) (<= (:time start) a b (:time cutover))))
+                                     windows))
+            io (io-during-maintenance history windows)
+            io-failed? (some #(or (:fail %) (:info %)) io)
+            errors (cond-> (vec (mapcat :errors checks))
+                     (some #(= :fail (:type %)) cutovers) (conj {:type :failed-cutover})
+                     (and io-failed? (empty? (:faults test))) (conj {:type :s3-unavailable-during-maintenance}))]
+        {:valid? (cond
+                   (seq errors) false
+                   (and foreground? (#{:expand :decommission} mode)
+                        (every? #(= mode (:mode %)) snapshots)
+                        (seq expected-eps) (= endpoints expected-eps)
+                        (seq io) (every? :ok io) (not io-failed?)
+                        (every? #(true? (:valid? %)) checks)) true
+                   :else :unknown)
+         :cutover-completed? (some? cutover)
+         :maintenance-io io
+         :endpoints-verified (count endpoints)
+         :missing-endpoints missing
+         :endpoints (into {} (map (juxt :endpoint identity) checks))
+         :errors errors}))))
+
+(defn- build-hot-reload-workload
+  [hot-reload-mode opts]
+  (let [seq-n (atom 0)
+        lock-map (ConcurrentHashMap.)
+        transition-lock (Object.)
+        state (atom {:hot-reload-seeded? false
+                     :hot-reload-expanded? false
+                     :hot-reload-decommissioned? false
+                     :crud {}
+                     :deleted #{}
+                     :versions []
+                     :worm {}
+                     :tags {}})]
+    {:expand-from-single-pool? true
+     :client (HotReloadCompositeClient. nil nil nil nil (:bucket opts) hot-reload-mode state lock-map transition-lock)
+     :generator
+     (gen/reserve
+      1 (gen/once {:type :invoke :f :hot-reload-cutover})
+      (gen/mix
+       [(fn [_ _]
+          (let [i (swap! seq-n inc)]
+            {:type :invoke :f :crud-put
+             :value {:key (str "hr-live-" (mod i 12))
+                     :body (str "hr-live-val-" i "-" (apply str (repeat 96 "R")))}}))
+        (fn [_ _]
+          {:type :invoke :f :crud-delete :value {:key (str "hr-live-" (rand-int 4))}})
+        {:type :invoke :f :maintenance-status-probe}]))
+     :final-generator (gen/each-node (gen/once {:type :invoke :f :hot-reload-final-verify}))
+     :checker (hot-reload-composite-checker)}))
+
+(defn hot-reload-expand-all-features-workload
+  [opts]
+  (build-hot-reload-workload :expand opts))
+
+(defn hot-reload-decommission-all-features-workload
+  [opts]
+  (build-hot-reload-workload :decommission opts))
+
 (def composite-workloads
-  {:expansion-decommission-all-features expansion-decommission-all-features-workload
-   :expansion-rebalance-all-features    expansion-rebalance-all-features-workload})
+  {:expansion-decommission-all-features    expansion-decommission-all-features-workload
+   :expansion-rebalance-all-features       expansion-rebalance-all-features-workload
+   :hot-reload-expand-all-features         hot-reload-expand-all-features-workload
+   :hot-reload-decommission-all-features   hot-reload-decommission-all-features-workload})

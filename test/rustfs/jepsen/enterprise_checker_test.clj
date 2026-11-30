@@ -18,14 +18,14 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 41 (count workloads/workloads)))
+  (is (= 43 (count workloads/workloads)))
   (is (= 5 (count workloads/core-workloads)))
   (is (= 6 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
   (is (= 9 (count workloads/scanner-workloads)))
   (is (contains? workloads/scanner-full-workloads :scanner-all-responsibilities))
   (is (contains? workloads/scanner-full-workloads :scanner-foreground-sla))
-  (is (= 2 (count workloads/composite-workloads)))
+  (is (= 4 (count workloads/composite-workloads)))
   (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
   (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))
   (is (= "/rustfs/admin/v3/ilm/transition/run" (:ilm-transition-run admin/paths)))
@@ -525,3 +525,142 @@
         (client/teardown! c1 opts)
         (client/teardown! c2 opts)
         (is (= 1 @stop-calls))))))
+
+(deftest pool-hot-reload-admin-helpers-and-checker-test
+  (testing "Admin v3 exposes all 6 pool maintenance, config/preflight, and reload paths"
+    (is (= "/rustfs/admin/v3/pools/maintenance/status" (:pool-maintenance-status admin/paths)))
+    (is (= "/rustfs/admin/v3/pools/maintenance/enter" (:pool-maintenance-enter admin/paths)))
+    (is (= "/rustfs/admin/v3/pools/maintenance/exit" (:pool-maintenance-exit admin/paths)))
+    (is (= "/rustfs/admin/v3/pools/config/check" (:pool-config-check admin/paths)))
+    (is (= "/rustfs/admin/v3/pools/preflight" (:pool-preflight admin/paths)))
+    (is (= "/rustfs/admin/v3/pools/reload" (:pool-reload admin/paths))))
+
+  (testing "json-encode round-trips cleanly through response-json and hot-reload-outcome"
+    (let [encoded (admin/json-encode {"mode" "expand" "apply" true "reason" "line \"quoted\""})
+          decoded (admin/response-json {:status 200 :body encoded})
+          outcome (admin/hot-reload-outcome
+                   {"reloaded" true
+                    "aborted" false
+                    "zeroDowntime" true
+                    "maintenanceExited" true
+                    "previousGeneration" 0
+                    "newGeneration" 1
+                    "previousPoolCount" 1
+                    "newPoolCount" 2
+                    "transitionKind" "expand"
+                    "peerResults" [{"endpoint" "n2:9000" "success" true}]})]
+      (is (= "expand" (get decoded "mode")))
+      (is (true? (get decoded "apply")))
+      (is (= "line \"quoted\"" (get decoded "reason")))
+      (is (true? (:reloaded? outcome)))
+      (is (true? (:zero-downtime? outcome)))
+      (is (= 0 (:previous-generation outcome)))
+      (is (= 1 (:new-generation outcome)))
+      (is (empty? (:failed-peers outcome)))))
+
+  (testing "hot-reload-composite-checker validates expand & decommission and rejects PID/guard/data breaches"
+    (let [chk (cw/hot-reload-composite-checker)
+          with-traffic (fn [mode snapshots]
+                         (mk-history (concat [{:process 7 :type :invoke :f :hot-reload-cutover}
+                                              {:process 8 :type :invoke :f :crud-put}
+                                              {:process 8 :type :ok :f :crud-put}
+                                              {:process 9 :type :invoke :f :crud-delete}
+                                              {:process 9 :type :ok :f :crud-delete}
+                                              {:process 7 :type :ok :f :hot-reload-cutover :value {:mode mode}}]
+                                             snapshots)))
+          expand-rec {:target-pools 2
+                      :maintenance-window [500000 2500000]
+                      :pids-before {"n1" 2001 "n2" 2002}
+                      :pids-after {"n1" 2001 "n2" 2002}
+                      :pids-preserved? true
+                      :config-drift-locked? true
+                      :guards {:rebalance-409-blocked? true
+                               :bad-syntax-rejected? true
+                               :abort-clean? true
+                               :reentered? true}
+                      :outcome {:reloaded? true
+                                :zero-downtime? true
+                                :maintenance-exited? true :previous-pool-count 1 :new-pool-count 2
+                                :previous-generation 0
+                                :new-generation 1
+                                :failed-peers []}}
+          decom-rec {:surviving-pools 1
+                     :maintenance-window [2500000 4500000]
+                     :surviving-nodes ["n3" "n4"]
+                     :retiring-nodes ["n1" "n2"]
+                     :undrained-rejected? true
+                     :pids-before {"n3" 3001 "n4" 3002}
+                     :pids-after {"n3" 3001 "n4" 3002}
+                     :pids-preserved? true
+                     :outcome {:reloaded? true
+                               :zero-downtime? true
+                               :maintenance-exited? true :previous-pool-count 2 :new-pool-count 1
+                               :previous-generation 1
+                               :new-generation 2
+                               :failed-peers []}}
+          base-val {:mode :expand
+                    :endpoint "http://n1:9000"
+                    :retired-node? false
+                    :listed-pools 2
+                    :expansion-records [expand-rec]
+                    :decommission-record nil
+                    :checked-crud 8
+                    :checked-versions 4
+                    :checked-worm 1
+                    :checked-tags 1
+                    :crud-mismatches []
+                    :resurrected []
+                    :duplicate-in-list? false
+                    :list-missing []
+                    :list-phantoms []
+                    :version-mismatches []
+                    :worm-failures []
+                    :tag-mismatches []}
+          good-expand (with-traffic :expand [{:process 0 :type :ok :f :hot-reload-final-verify :value base-val}])
+          bad-pid (mk-history [{:process 0 :type :ok :f :hot-reload-final-verify
+                                :value (assoc-in base-val [:expansion-records 0 :pids-preserved?] false)}])
+          bad-guard (mk-history [{:process 0 :type :ok :f :hot-reload-final-verify
+                                  :value (assoc-in base-val [:expansion-records 0 :guards :rebalance-409-blocked?] false)}])
+          good-decom (with-traffic :decommission [{:process 0 :type :ok :f :hot-reload-final-verify
+                                   :value {:mode :decommission :endpoint "http://n1:9000" :retired-node? true}}
+                                  {:process 1 :type :ok :f :hot-reload-final-verify
+                                   :value (assoc base-val
+                                                 :mode :decommission
+                                                 :endpoint "http://n3:9000"
+                                                 :listed-pools 1
+                                                 :decommission-record decom-rec)}
+                                  {:process 2 :type :ok :f :hot-reload-final-verify
+                                   :value (assoc base-val
+                                                 :mode :decommission
+                                                 :endpoint "http://n4:9000"
+                                                 :listed-pools 1
+                                                 :decommission-record decom-rec)}])
+          bad-undrained (mk-history [{:process 1 :type :ok :f :hot-reload-final-verify
+                                      :value (assoc base-val
+                                                    :mode :decommission
+                                                    :endpoint "http://n3:9000"
+                                                    :listed-pools 1
+                                                    :decommission-record (assoc decom-rec :undrained-rejected? false))}])]
+      (let [test {:nodes ["n1"] :s3-port 9000}
+            verify (fn [v] (:valid? (checker/check chk test
+                                      (with-traffic :expand [{:process 0 :type :ok :f :hot-reload-final-verify :value v}]) {})))]
+        (is (= :unknown (:valid? (checker/check chk test
+                                   (mk-history [{:process 0 :type :ok :f :hot-reload-final-verify :value base-val}]) {}))))
+        (let [overlap-failure (mk-history
+                               (concat good-expand
+                                       [{:process 10 :type :invoke :f :crud-put :time 1000000}
+                                        {:process 10 :type :info :f :crud-put :time 3000000 :error [:timeout]}]))]
+          (is (false? (:valid? (checker/check chk test overlap-failure {}))))
+          (is (= :unknown (:valid? (checker/check chk (assoc test :faults #{:partition}) overlap-failure {})))))
+        (is (= :unknown (verify (assoc-in base-val [:expansion-records 0 :maintenance-window] [0 500000]))))
+        (is (false? (verify (update-in base-val [:expansion-records 0 :outcome] dissoc :new-generation))))
+        (is (false? (verify (update-in base-val [:expansion-records 0 :guards] dissoc :abort-clean?))))
+        (is (false? (verify (assoc-in base-val [:expansion-records 0 :outcome :maintenance-exited?] false))))
+        (is (false? (verify (assoc base-val :listed-pools 1)))))
+      (is (true? (:valid? (checker/check chk {:nodes ["n1"] :s3-port 9000} good-expand {}))))
+      (is (= :unknown (:valid? (checker/check chk {:nodes ["n1" "n2"] :s3-port 9000} good-expand {}))))
+      (is (= :unknown (:valid? (checker/check chk {:nodes ["n1"] :s3-port 9000} (mk-history []) {}))))
+      (is (false? (:valid? (checker/check chk {:nodes ["n1"] :s3-port 9000} bad-pid {}))))
+      (is (false? (:valid? (checker/check chk {:nodes ["n1"] :s3-port 9000} bad-guard {}))))
+      (is (true? (:valid? (checker/check chk {:nodes ["n1" "n2" "n3" "n4"] :s3-port 9000} good-decom {}))))
+      (is (false? (:valid? (checker/check chk {:nodes ["n1" "n2" "n3" "n4"] :s3-port 9000} bad-undrained {})))))))

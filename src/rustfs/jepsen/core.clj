@@ -48,7 +48,9 @@
 
 (def ^:private expand-from-single-pool-workloads
   #{:expansion-decommission-all-features
-    :expansion-rebalance-all-features})
+    :expansion-rebalance-all-features
+    :hot-reload-expand-all-features
+    :hot-reload-decommission-all-features})
 
 (def cli-opts
   [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2, dual-3x2)."
@@ -56,7 +58,7 @@
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
 
-   ["-w" "--workload NAME" "Workload to execute (5 core + 6 storage + 19 enterprise + 9 scanner + 2 composite = 41 workloads)."
+   ["-w" "--workload NAME" "Workload to execute (5 core + 6 storage + 19 enterprise + 9 scanner + 4 composite = 43 workloads)."
     :default :register
     :parse-fn keyword
     :validate [rwork/workloads (str "Must be one of: " (str/join ", " (sort (map name (keys rwork/workloads)))))]]
