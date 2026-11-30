@@ -624,12 +624,16 @@
                                {:type :in-use-tier-deleted-dangling-stubs :tier tier}
 
                                (false? stub-readable?)
-                               {:type :stub-unreadable-after-tier-rotation :tier tier})]
+                               {:type :tier-stub-unreadable :tier tier})]
                    :when err]
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (or (empty? checks) (unconfigured-ops? checks)
+                       (not-every? (fn [{:keys [value]}]
+                                     (and (seq (:tier value)) (true? (:in-use? value))
+                                          (boolean? (:removed? value)) (boolean? (:stub-readable? value))))
+                                   checks)) :unknown
                    :else true)
          :errors errors}))))
 
@@ -649,7 +653,8 @@
                    :let [{:keys [key expected-sha actual-sha rolled-back-newer-version?
                                  stub-intact-after-ttl?]} (:value op)
                          err (cond
-                               (not= expected-sha actual-sha)
+                               (and (seq expected-sha) (contains? (:value op) :actual-sha)
+                                    (not= expected-sha actual-sha))
                                {:type :restore-sha256-mismatch :key key}
 
                                (true? rolled-back-newer-version?)
@@ -661,7 +666,13 @@
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (or (empty? checks) (unconfigured-ops? checks)
+                       (not-every? (fn [{:keys [value]}]
+                                     (and (seq (:key value)) (seq (:expected-sha value))
+                                          (seq (:actual-sha value))
+                                          (boolean? (:rolled-back-newer-version? value))
+                                          (boolean? (:stub-intact-after-ttl? value))))
+                                   checks)) :unknown
                    :else true)
          :errors errors}))))
 

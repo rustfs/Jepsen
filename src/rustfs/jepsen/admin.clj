@@ -67,7 +67,29 @@
   [secret-key date-stamp region service]
   (hex-bytes (sigv4-derive-key-bytes secret-key date-stamp region service)))
 
-(defn- canonical-query-string
+(defn sigv4-uri-encode
+  "Canonicalize one raw query component, preserving percent-encoded bytes."
+  [raw]
+  (let [s (or raw "")
+        bytes (java.io.ByteArrayOutputStream.)]
+    (loop [i 0]
+      (when (< i (count s))
+        (if (= \% (.charAt ^String s i))
+          (let [octet (Integer/parseInt (subs s (inc i) (+ i 3)) 16)]
+            (.write bytes octet)
+            (recur (+ i 3)))
+          (let [cp (.codePointAt ^String s i)
+                bs (.getBytes (String. (Character/toChars cp)) StandardCharsets/UTF_8)]
+            (.write bytes bs 0 (alength bs))
+            (recur (+ i (Character/charCount cp)))))))
+    (apply str (map (fn [v] (let [b (bit-and v 255)]
+                              (if (or (<= 65 b 90) (<= 97 b 122) (<= 48 b 57) (#{45 46 95 126} b))
+                                (char b) (format "%%%02X" b))))
+                    (.toByteArray bytes)))))
+
+(defn canonical-query-string
+  "Build AWS SigV4 canonical query string with RFC 3986 percent-encoded keys
+  and values sorted lexicographically."
   [^String raw-query]
   (if (str/blank? raw-query)
     ""
@@ -75,7 +97,7 @@
          (remove str/blank?)
          (map (fn [pair]
                 (let [[k v] (str/split pair #"=" 2)]
-                  [k (or v "")])))
+                  [(sigv4-uri-encode k) (sigv4-uri-encode (or v ""))])))
          (sort-by (juxt first second))
          (map (fn [[k v]] (str k "=" v)))
          (str/join "&"))))
@@ -91,13 +113,14 @@
       h
       (str h ":" p))))
 
+(defn- normalize-header-value
+  [v]
+  (-> (str v) str/trim (str/replace #"[ \t]+" " ")))
+
 (defn sign-sigv4-headers
   "Compute AWS SigV4 authentication headers (`x-amz-date`, `x-amz-content-sha256`,
-  and `Authorization`) for an HTTP request.
-
-  Includes `host`, `x-amz-content-sha256`, `x-amz-date`, plus any caller-provided
-  `x-amz-*` headers (e.g., `x-amz-security-token`) and `content-type` in sorted
-  canonical header order so AWS SigV4 matches RustFS server verification."
+  and `Authorization`) for an HTTP request, signing `host`, `x-amz-date`,
+  `x-amz-content-sha256`, and all caller-supplied custom `headers`."
   [{:keys [method uri body headers access-key secret-key region service instant]
     :or {method "GET" body "" headers {} region "us-east-1" service "s3"}}]
   (let [^URI u (if (instance? URI uri) uri (URI/create (str uri)))
@@ -111,21 +134,21 @@
         host (host-header u)
         canonical-uri (let [p (.getRawPath u)] (if (str/blank? p) "/" p))
         canonical-query (canonical-query-string (.getRawQuery u))
-        extra-signed (into {}
-                           (for [[k v] headers
-                                 :let [lk (str/lower-case (name k))]
-                                 :when (and (some? v)
-                                            (or (str/starts-with? lk "x-amz-")
-                                                (= lk "content-type"))
-                                            (not (#{"x-amz-date" "x-amz-content-sha256"} lk)))]
-                             [lk (str/trim (str v))]))
-        header-map (into (sorted-map)
-                         (merge {"host" host
-                                 "x-amz-content-sha256" payload-hash
-                                 "x-amz-date" amz-date}
-                                extra-signed))
-        canonical-headers (apply str (map (fn [[k v]] (str k ":" v "\n")) header-map))
-        signed-headers (str/join ";" (keys header-map))
+        custom-headers (reduce (fn [acc [k v]]
+                                 (let [lk (str/lower-case (str k))]
+                                   (if (= lk "authorization")
+                                     acc
+                                     (assoc acc lk (normalize-header-value v)))))
+                               {}
+                               headers)
+        headers-to-sign (into (sorted-map)
+                              (merge custom-headers
+                                     {"host" host
+                                      "x-amz-content-sha256" payload-hash
+                                      "x-amz-date" amz-date}))
+        canonical-headers (apply str (for [[k v] headers-to-sign]
+                                       (str k ":" v "\n")))
+        signed-headers (str/join ";" (keys headers-to-sign))
         canonical-req (str (str/upper-case method) "\n"
                            canonical-uri "\n"
                            canonical-query "\n"
@@ -458,9 +481,10 @@
   [{:keys [http endpoint tier-name target-endpoint target-bucket prefix target-access-key target-secret-key
            region access-key secret-key timeout-ms]
     :or {prefix "cold/" region "us-east-1" timeout-ms 10000}}]
-  (let [body (format (str "{\"type\":\"s3\",\"s3\":{\"name\":\"%s\",\"endpoint\":\"%s\","
+  (let [body (format (str "{\"type\":\"s3\",\"name\":\"%s\",\"s3\":{\"name\":\"%s\",\"endpoint\":\"%s\","
                           "\"accessKey\":\"%s\",\"secretKey\":\"%s\",\"bucket\":\"%s\","
                           "\"prefix\":\"%s\",\"region\":\"%s\"}}")
+                     (json-escape tier-name)
                      (json-escape tier-name)
                      (json-escape target-endpoint)
                      (json-escape target-access-key)

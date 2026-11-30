@@ -81,7 +81,7 @@ if [[ -n "${MIRROR_ARG}" && -f /etc/apt/sources.list.d/debian.sources ]]; then
 fi
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-  ca-certificates curl iproute2 iptables iputils-ping openssh-server procps psmisc sudo unzip util-linux wget e2fsprogs >/dev/null
+  ca-certificates curl dmsetup iproute2 iptables iputils-ping openssh-server procps psmisc sudo unzip util-linux wget e2fsprogs >/dev/null
 
 id -u jepsen >/dev/null 2>&1 || useradd -m -s /bin/bash jepsen
 echo "jepsen ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/jepsen

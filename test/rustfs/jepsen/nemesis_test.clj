@@ -114,8 +114,8 @@
       (is (= rdb/pid-file (get-in @launch [1 :pidfile]))))))
 
 (deftest new-storage-and-network-chaos-nemeses-test
-  (testing "supported-faults includes all 16 fault injectors"
-    (is (= #{:partition :kill :pause :packet :drive :drive-ro :slow-disk :bitrot :silent-bitrot
+  (testing "supported-faults includes all configured fault injectors"
+    (is (= #{:partition :kill :pause :packet :drive :drive-ro :slow-disk :slow-drive :flakey-drive :bitrot :silent-bitrot
              :disk-full :crash-all :asymmetric-partition :site-wan-partition :site-wan-clog
              :clock :clock-jump}
            rnem/supported-faults)))
@@ -343,3 +343,100 @@
                               (nemesis/invoke! cj test {:f :jump-clock})))
         (is (= [] (:value (nemesis/invoke! cj test {:f :restore-clock-jump}))))
         (is (false? @restore-called?))))))
+
+(deftest restore-drives-continues-across-ssh-errors
+  (let [test {:nodes ["n1" "n2"] :topology :3x2}
+        node-seq (atom ["n1" "n2"])
+        restored-nodes (atom [])
+        drive (rnem/drive-fault-nemesis)]
+    (with-redefs [rand-nth (fn [_]
+                             (let [n (first @node-seq)]
+                               (swap! node-seq rest)
+                               n))
+                  rand-int (constantly 0)
+                  c/on-nodes (fn [t [node] f]
+                               (when (and (= "n1" node) (= :restore-phase (:phase t)))
+                                 (throw (ex-info "n1 ssh unreachable" {})))
+                               (f t node))
+                  c/exec (fn [& args]
+                           (case (first args)
+                             :stat "755"
+                             :chmod (do
+                                      (when (= "755" (second args))
+                                        (swap! restored-nodes conj :restored))
+                                      nil)
+                             :test nil))]
+      (nemesis/invoke! drive test {:f :fail-drive})
+      (nemesis/invoke! drive test {:f :fail-drive})
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Failed to restore 1 faulted drive"
+                            (nemesis/invoke! drive (assoc test :phase :restore-phase) {:f :restore-drive})))
+      ;; Even though n1 threw during restore, n2 was still restored!
+      (is (= 1 (count @restored-nodes))))))
+
+(deftest slow-drive-and-flakey-drive-gray-failure-nemeses-test
+  (testing "slow-drive uses dm-delay when loop/block device exists and restores cleanly"
+    (let [test {:nodes ["n1"] :topology :3x2 :slow-drive-ms 180}
+          dir "/var/lib/rustfs/data1"
+          exec-calls (atom [])
+          slow (rnem/slow-drive-nemesis)]
+      (with-redefs [rand-int (constantly 0)
+                    c/on-nodes (fn [t [node] f] (f t node))
+                    rdb/stop-node! (fn [_ _] (swap! exec-calls conj :stop-node))
+                    rdb/start-node! (fn [_ _] (swap! exec-calls conj :start-node))
+                    c/exec (fn [& args]
+                             (swap! exec-calls conj (vec args))
+                             (if (and (= :bash (first args))
+                                      (re-find #"findmnt" (str (nth args 2 ""))))
+                               "/dev/loop0\n"
+                               ""))]
+        (let [started (nemesis/invoke! slow test {:f :start-slow-drive})]
+          (is (= {:node "n1" :dir dir :mechanism :dm-delay :delay-ms 180}
+                 (:value started))))
+        (let [stopped (nemesis/invoke! slow test {:f :stop-slow-drive})]
+          (is (= [["n1" dir]] (:value stopped))))
+        (nemesis/teardown! slow test))))
+
+  (testing "no block mount fails closed without altering packet fault state"
+    (let [slow (rnem/slow-drive-nemesis)
+          calls (atom [])
+          test {:nodes ["n1"] :topology :3x2}]
+      (with-redefs [c/on-nodes (fn [t [n] f] (f t n))
+                    c/exec (fn [& args] (swap! calls conj args) "")]
+        (is (thrown? clojure.lang.ExceptionInfo (nemesis/invoke! slow test {:f :start-slow-drive})))
+        (is (empty? (nemesis/teardown! slow test)))
+        (is (not-any? #(re-find #"qdisc" (str %)) @calls)))))
+
+  (testing "flakey-drive injects dm-flakey EIO table on VM block device and skips cleanly in containers"
+    (let [test {:nodes ["n1"] :topology :3x2}
+          dir "/var/lib/rustfs/data1"
+          flakey (rnem/flakey-drive-nemesis)]
+      (with-redefs [rand-int (constantly 0)
+                    c/on-nodes (fn [t [node] f] (f t node))
+                    rdb/stop-node! (constantly nil)
+                    rdb/start-node! (constantly nil)
+                    c/exec (fn [& args]
+                             (if (re-find #"findmnt" (str (nth args 2 "")))
+                               "/dev/loop1\n"
+                               ""))]
+        (is (= :dm-flakey
+               (get-in (nemesis/invoke! flakey test {:f :start-flakey-drive}) [:value :mechanism])))
+        (is (= [["n1" dir]] (nemesis/teardown! flakey test))))
+      (with-redefs [rand-int (constantly 0)
+                    c/on-nodes (fn [t [node] f] (f t node))
+                    c/exec (constantly "")]
+        (is (thrown? clojure.lang.ExceptionInfo (nemesis/invoke! flakey test {:f :start-flakey-drive})))
+        (is (= [] (nemesis/teardown! flakey test)))))))
+
+(deftest docker-layout-aliases-select-their-actual-hosts
+  (let [opts {:workload :register :nodes ["n1" "n2" "n3" "n4" "n5"] :rate 10
+              :host-template "n%d" :s3-port 9000 :time-limit 1 :faults #{}}
+        pools (core/rustfs-test (assoc opts :topology :6x2))
+        sites (core/rustfs-test (assoc opts :topology :2site))]
+    (is (= ["n1" "n2" "n3" "n4" "n5" "n6"] (:nodes pools)))
+    (is (= 2 (:pools pools)))
+    (is (= ["n1" "n2" "n3"] (:nodes sites)))
+    (is (= ["site-b-n1" "site-b-n2" "site-b-n3"] (:peer-nodes sites)))
+    (is (= "http://site-b-n1:9000" (:peer-endpoint sites)))
+    (is (= "cold-tier" (:tier-node sites)))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (core/rustfs-test (assoc opts :topology :2site :tier-node "n1"))))))

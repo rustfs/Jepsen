@@ -13,6 +13,9 @@
 | `versioned` | Custom durability checker | Versioned `PutObject`, `GetObject(VersionId)`, delete marker, `DeleteObject(VersionId)`, `ListObjectVersions` | Unique non-empty `VersionId`, zero lost/resurrected versions, single `isLatest`, SHA-256 integrity, cross-node listing convergence |
 | `multipart` | Custom atomicity checker | `CreateMultipartUpload`, out-of-order `UploadPart` (≥5 MiB), `CompleteMultipartUpload`, explicit `AbortMultipartUpload`, concurrent `GetObject` | All-or-nothing visibility (aborted uploads never visible), mid-run real-time freshness, exact cross-node post-heal SHA-256 |
 | `list` | Custom convergence checker | Concurrent `PutObject` (overwrites & nested prefixes), `DeleteObject`, mid-run & cross-node post-heal `ListObjectsV2` | Every committed live key present, zero resurrected/phantom/duplicate keys, full cross-node listing convergence |
+| `rolling-upgrade` | Knossos and multipart checks | Apply a new Linux binary one node at a time, then roll back | Register and multipart histories across upgrade and rollback waves |
+
+Core clients accept `--sse-mode none|sse-s3|sse-c|sse-kms`. Set `--kms-key-id` for a specific KMS key. Supply the two release binaries with `--upgrade-from-binary` and `--upgrade-to-binary` for `rolling-upgrade`.
 
 Plus 6 dedicated distributed storage-engine chaos workloads (`--suite storage`):
 - `crash-recovery`: Mixed inline + non-inline EC-striped durability under simultaneous full-cluster `SIGKILL` (`:crash-all`)
@@ -24,7 +27,7 @@ Plus 6 dedicated distributed storage-engine chaos workloads (`--suite storage`):
 
 ## Nemesis Fault Matrix
 
-Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemeses (13 total):
+Powered by `jepsen.nemesis.combined` and RustFS storage and network nemeses:
 
 - `partition`: Random halves, majorities ring, and isolated single node via `iptables`.
 - `asymmetric-partition`: One-way TCP drops and non-transitive bridge partitions (`A <-> B <-> C`, `A -X- C`) on the S3/RPC port.
@@ -34,6 +37,7 @@ Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemes
 - `packet`: `tc netem` latency jitter (100ms ± 40ms), 15% loss, 20% reorder (with 50ms delay), 5% duplicate, and 2% corruption.
 - `drive`: Deny new path access to one drive (`chmod 0000`) for the unprivileged RustFS process, then restore permissions.
 - `drive-ro`: Read-only drive (`chmod 0555`) inducing quorum write-asymmetry while the drive still serves stale reads.
+- `slow-drive` and `flakey-drive` use device-mapper on dedicated Linux drive mounts to introduce latency or intermittent write errors.
 - `slow-disk`: Degraded HDD gray-failure throttling on a single drive via Linux `cgroup v2 io.max` (`--slow-disk-mbps`, `--slow-disk-iops`) or drive-local direct-IO saturation fallback.
 - `bitrot`: Bounded on-disk `part.*` bit-flip, 1-byte tail truncation (`#8005`), and `xl.meta` corruption (`#5837`) + deep heal (`POST /rustfs/admin/v3/heal/{bucket}`).
 - `disk-full`: Bounded `ENOSPC` balloon exhaustion on one drive (`--enospc-max-mb`) + cleanup, testing degraded writes and `ENOSPC` `DeleteObject` (`#9461`).
@@ -47,6 +51,8 @@ Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemes
 | `4x4` | 4 × 4 | 16 | 4 | 12 | 12 | `http://n{1...4}:9000/var/lib/rustfs/data{1...4}` |
 | `3x2` | 3 × 2 | 6 | 3 | 3 | 4 | `http://n{1...3}:9000/var/lib/rustfs/data{1...2}` |
 | `4x2` | 4 × 2 | 8 | 4 | 4 | 5 | `http://n{1...4}:9000/var/lib/rustfs/data{1...2}` |
+
+The `6x2` Docker topology provisions two `3x2` pools. The `2site` topology provisions two separate `3x2` clusters and a cold-tier host. The `dual-3x2` scanner topology provisions the two sites used by the scanner suite.
 
 The DB harness always exports a shared `RUSTFS_RPC_SECRET` (`--rpc-secret`, default `jepsen-rpc-secret`). RustFS will not derive internode RPC authentication when either root credential is still the public default `rustfsadmin`, which is what this suite uses. It sets `RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true` only when every data directory on a node has the same `st_dev` (the Docker one-volume-per-node layout). Separate disks keep RustFS's physical-disk independence check on.
 
@@ -82,7 +88,7 @@ docker exec -it rustfs-jepsen-control \
     --username jepsen \
     --ssh-private-key /root/.ssh/id_ed25519
 
-# Or run all 5 workloads sequentially
+# Or run the core suite sequentially
 docker exec -it rustfs-jepsen-control ./scripts/run-suite.sh 4x4
 
 # Tear down and switch to 3x2 (volumes are wiped so format.json is never reused)

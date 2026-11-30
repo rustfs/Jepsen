@@ -18,8 +18,8 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 41 (count workloads/workloads)))
-  (is (= 5 (count workloads/core-workloads)))
+  (is (= 42 (count workloads/workloads)))
+  (is (= 6 (count workloads/core-workloads)))
   (is (= 6 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
   (is (= 9 (count workloads/scanner-workloads)))
@@ -108,7 +108,8 @@
                   admin/admin-request! (constantly {:status 200 :body "{\"id\":\"test\",\"pools\":[{\"status\":\"Completed\",\"progress\":{\"objects\":1}}]}"})]
       (is (= :info (:type (client/invoke! c opts put))))
       (is (empty? (get-in (client/invoke! c opts verify) [:value :crud-mismatches])))
-      (swap! (:state c) assoc-in [:crud "new"] "acknowledged")
+      (with-redefs [s3/put-object! (constantly {:sha256 "acknowledged"})]
+        (is (= :ok (:type (client/invoke! c opts put)))))
       (is (= "new" (get-in (client/invoke! c opts verify) [:value :crud-mismatches 0 :key]))))))
 
 (deftest migration-probe-needs-source-activity-and-exact-payload

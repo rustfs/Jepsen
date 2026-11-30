@@ -149,6 +149,20 @@
          :conflict-rejected? (boolean rejected?)
          :replacement-succeeded? replaced?}))))
 
+(defn filtered-register-checker
+  "Wrap a register checker so mixed histories (such as `rolling-upgrade` running
+  register + multipart operations concurrently) pass only register operations and
+  nemesis events to Knossos."
+  [inner]
+  (let [reg-fs #{:read :write :delete :cas}]
+    (reify checker/Checker
+      (check [_ test history opts]
+        (let [sub-hist (h/filter (fn [op]
+                                   (or (= :nemesis (:process op))
+                                       (contains? reg-fs (:f op))))
+                                 history)]
+          (checker/check inner test sub-hist opts))))))
+
 (defn nemesis-exceptions-checker
   "Mark a campaign inconclusive when Jepsen records a fault or heal exception."
   []
@@ -532,41 +546,65 @@
 ;; 4. Multipart Upload All-or-Nothing Atomicity Checker
 ;; ---------------------------------------------------------------------------
 
+(defn- multipart-write-possible?
+  [{:keys [f type value]}]
+  (cond
+    (= :complete-multipart f)
+    (#{:ok :info} type)
+
+    (= :race-abort-complete f)
+    (or (= :info type)
+        (and (= :ok type)
+             (not= :aborted (:outcome value))))
+
+    :else false))
+
+(defn- multipart-write-acked?
+  [{:keys [f type value]}]
+  (or (and (= :complete-multipart f) (= :ok type))
+      (and (= :race-abort-complete f)
+           (= :ok type)
+           (= :completed (:outcome value)))))
+
 (defn- multipart-operations
   "Return successful reads, possible completes, and aborted uploads with their invocation indexes."
   [history]
   (let [[completed open]
         (reduce (fn [[completed open] {:keys [f process type index] :as op}]
-                  (if-not (#{:complete-multipart :abort-multipart :get-object :final-get} f)
+                  (if-not (#{:complete-multipart :race-abort-complete :abort-multipart :get-object :final-get} f)
                     [completed open]
                     (case type
                       :invoke [completed (assoc open process (assoc op :start index))]
                       (:ok :info :fail)
                       [(cond-> completed
                          (or (= :ok type)
-                             (and (= :info type) (= :complete-multipart f)))
+                             (and (= :info type) (#{:complete-multipart :race-abort-complete} f)))
                          (conj (assoc op :start (get-in open [process :start] index))))
                        (dissoc open process)])))
                 [[] {}]
                 history)]
-    (into completed (filter #(= :complete-multipart (:f %))) (vals open))))
+    (into completed (filter #(#{:complete-multipart :race-abort-complete} (:f %))) (vals open))))
 
 (defn multipart-checker
   "Verifies that reads expose only complete assemblies submitted for the same
   key, never expose an explicitly aborted upload, never return stale assemblies
   superseded before the read began, and agree across all nodes post-heal."
-  []
+  ([] (multipart-checker {}))
+  ([{:keys [require-list-uploads?]}]
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [ops (multipart-operations history)
-            completes (group-by :key (for [{:keys [f type index start value]} ops
-                                           :when (= :complete-multipart f)]
+            completes (group-by :key (for [{:keys [f type index start value] :as op} ops
+                                           :when (and (#{:complete-multipart :race-abort-complete} f)
+                                                      (or (= :invoke type) (multipart-write-possible? op)))]
                                        {:key (:key value)
                                         :sha256 (:expected-sha256 value)
                                         :start start
-                                        :ack (when (= :ok type) index)}))
+                                        :ack (when (multipart-write-acked? op) index)}))
             aborted-shas (reduce (fn [acc {:keys [f value]}]
-                                   (if (and (= :abort-multipart f) (:expected-sha256 value))
+                                   (if (and (or (= :abort-multipart f)
+                                               (and (= :race-abort-complete f) (= :aborted (:outcome value))))
+                                           (:expected-sha256 value))
                                      (update acc (:key value) (fnil conj #{}) (:expected-sha256 value))
                                      acc))
                                  {}
@@ -624,16 +662,30 @@
                   :let [obs (set (map #(select-keys (:value %) [:found? :sha256]) ops'))]
                   :when (> (count obs) 1)]
               {:type :cross-node-multipart-divergence :key k :observations (vec obs)})
-            errors (vec (concat read-errors cross-node-errors))]
+            listings (filter #(and (= :ok (:type %)) (= :final-list-uploads (:f %))
+                                  (sequential? (get-in % [:value :uploads]))) history)
+            closed-uploads (into #{} (keep (fn [{:keys [f type value]}]
+                                              (when (and (= :ok type) (:upload-id value)
+                                                         (#{:abort-multipart :complete-multipart :race-abort-complete} f))
+                                                [(:key value) (:upload-id value)]))) ops)
+            remaining (set (mapcat #(get-in % [:value :uploads]) listings))
+            ;; A missing Create/Complete/Abort response can leave a legitimate
+            ;; open MPU. Only an acknowledged terminal upload proves a leak.
+            leaks (for [{:keys [key upload-id] :as upload} remaining
+                        :when (contains? closed-uploads [key upload-id])]
+                    {:type :leaked-in-progress-multipart-uploads :upload upload})
+            errors (vec (concat read-errors cross-node-errors leaks))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? ack-bounds) (seq missing-keys)) :unknown
+                   (or (seq remaining) (and require-list-uploads? (empty? listings))
+                       (empty? ack-bounds) (seq missing-keys)) :unknown
                    :else true)
          :completed-keys (count ack-bounds)
+         :remaining-uploads (vec remaining)
          :aborted-uploads (reduce + 0 (map count (vals aborted-shas)))
          :final-gets (count final-gets)
          :missing-final-gets missing-keys
-         :errors errors}))))
+         :errors errors})))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Read-After-Write & ListObjectsV2 Convergence Checker
@@ -1134,4 +1186,32 @@
          :put-latency-ms {:p50 (percentile put-lats 0.50) :p95 (percentile put-lats 0.95) :p99 (percentile put-lats 0.99)}
          :read-latency-ms {:p50 (percentile read-lats 0.50) :p95 (percentile read-lats 0.95) :p99 (percentile read-lats 0.99)}
          :verified-endpoints (count verifies)
+         :errors errors}))))
+
+(defn rolling-upgrade-checker
+  "Require distinct verified binaries, an ordered full-cluster round trip, and
+  successful client traffic during each wave."
+  []
+  (reify checker/Checker
+    (check [_ test history _opts]
+      (let [expected (vec (:nodes test))
+            events (filter #(and (= :nemesis (:process %))
+                                 (#{:rolling-upgrade-wave :rolling-rollback-wave} (:f %))) history)
+            errors (vec (mapcat #(get-in % [:value :failed-nodes]) events))
+            windows (keep (fn [[start end]]
+                            (let [{:keys [from to completed? upgraded-nodes]} (:value end)]
+                              (when (and (= (:f start) (:f end)) (nil? (:value start))
+                                         completed? (seq expected) (= expected upgraded-nodes)
+                                         (string? from) (string? to) (not= from to)
+                                         (some #(and (= :ok (:type %))
+                                                     (#{:read :write :cas :complete-multipart :get-object} (:f %))
+                                                     (< (:index start) (:index %) (:index end))) history))
+                                [(:f end) from to])))
+                          (partition 2 1 events))
+            round-trip? (some (fn [[[f old new] [g src dst]]]
+                                (and (= f :rolling-upgrade-wave) (= g :rolling-rollback-wave)
+                                     (= src new) (= dst old)))
+                              (partition 2 1 windows))]
+        {:valid? (cond (seq errors) false round-trip? true :else :unknown)
+         :observed-waves (vec windows)
          :errors errors}))))

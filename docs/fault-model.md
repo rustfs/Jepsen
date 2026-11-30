@@ -31,6 +31,7 @@ RustFS runs as the dedicated unprivileged `rustfs-jepsen` service user:
 
 - **`drive`**: Removes permissions (`chmod 0000`) from one drive directory and verifies the daemon user cannot traverse it, restoring the original mode on heal/teardown.
 - **`drive-ro`**: Switches one drive directory to read-only (`chmod 0555`), inducing write-asymmetry where that drive continues serving potentially stale reads while rejecting writes with `EACCES`.
+- **`slow-drive` and `flakey-drive`** use Linux device-mapper targets on a dedicated drive mount. A runner without the required device cannot supply evidence for these disk faults.
 - **`slow-disk`**: Simulates a degraded/sub-healthy HDD (gray failure) on a single drive via Linux `cgroup v2 io.max` (`MAJ:MIN` bandwidth/IOPS cap configurable via `--slow-disk-mbps` / `--slow-disk-iops`), with a bounded drive-local direct-IO/fsync saturation fallback when cgroup v2 `io` delegation is unavailable.
 - **`bitrot`**: Corrupts physical `part.*` shards (1-byte bit-flip + 1-byte tail truncation) and `xl.meta` on one drive within parity tolerance, then invokes `POST /rustfs/admin/v3/heal/{bucket}` (`scanMode: 2`). Non-inline payloads exceed RustFS's `128 KiB/shard` (`16 KiB/shard` versioned) inline threshold so real `part.*` shards exist on disk.
 - **`disk-full`**: Exhausts free space on a single dedicated drive mount via a bounded removable balloon file (`.jepsen-enospc-balloon`, capped by `--enospc-max-mb`), exercising `DiskError::DiskFull` and `ENOSPC` `DeleteObject` (`#9461`).

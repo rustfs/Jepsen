@@ -56,6 +56,11 @@ if sudo tc qdisc show >/dev/null 2>&1; then
 else
   echo "  tc netem: NOT available (omit 'packet' from --faults)"
 fi
+if command -v dmsetup >/dev/null 2>&1; then
+  echo "  dmsetup (dm-delay/dm-flakey): available"
+else
+  echo "  dmsetup (dm-delay/dm-flakey): NOT available (slow-drive and flakey-drive require device-mapper and a dedicated drive mount)"
+fi
 EOF
 done
 echo "Preflight complete."

@@ -7,6 +7,8 @@
             [jepsen.cli :as cli]
             [jepsen.generator :as gen]
             [jepsen.nemesis :as nemesis]
+            [jepsen.nemesis.combined :as nc]
+            [rustfs.jepsen.s3 :as s3]
             [jepsen.os :as os]
             [jepsen.os.debian :as debian]
             [jepsen.tests :as tests]
@@ -50,13 +52,22 @@
   #{:expansion-decommission-all-features
     :expansion-rebalance-all-features})
 
+(defn parse-csv-hosts
+  [s]
+  (if (or (nil? s) (str/blank? s))
+    []
+    (->> (str/split s #",")
+         (map str/trim)
+         (remove str/blank?)
+         vec)))
+
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2, dual-3x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2, dual-3x2, 6x2, 2site)."
     :default :4x4
     :parse-fn keyword
-    :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
+    :validate [(into #{:6x2 :2site} (keys topo/topologies)) "Unknown RustFS topology."]]
 
-   ["-w" "--workload NAME" "Workload to execute (5 core + 6 storage + 19 enterprise + 9 scanner + 2 composite = 41 workloads)."
+   ["-w" "--workload NAME" "Workload to execute (6 core + 6 storage + 19 enterprise + 9 scanner + 2 composite = 42 workloads)."
     :default :register
     :parse-fn keyword
     :validate [rwork/workloads (str "Must be one of: " (str/join ", " (sort (map name (keys rwork/workloads)))))]]
@@ -159,6 +170,34 @@
     :parse-fn #(Long/parseLong %)
     :validate [#(>= % 5242880) "S3/RustFS requires non-final multipart parts >= 5242880 bytes (5 MiB)."]]
 
+   [nil "--sse-mode MODE" "Server-side encryption mode for core & composite workloads (none, sse-s3, sse-c, sse-kms)."
+    :default :none
+    :parse-fn #(keyword (str/lower-case (str/trim %)))
+    :validate [s3/supported-sse-modes
+               "Must be one of: none, sse-s3, sse-c, sse-kms."]]
+
+   [nil "--kms-key-id KEY_ID" "Optional KMS key ID or ARN (enables sse-kms when set)."
+    :default nil]
+
+   [nil "--upgrade-from-binary PATH" "Baseline (OLD) Linux rustfs binary path for the rolling-upgrade workload."
+    :default nil]
+
+   [nil "--upgrade-to-binary PATH" "Target (NEW) Linux rustfs binary path for the rolling-upgrade workload."
+    :default nil]
+
+   [nil "--peer-endpoint URL" "Peer cluster S3/Admin endpoint (e.g. http://site-b-n1:9000) for site/bucket replication."
+    :default nil]
+
+   [nil "--peer-nodes LIST" "Optional comma-separated SSH hosts to auto-bootstrap as peer cluster on 2site topology."
+    :default []
+    :parse-fn parse-csv-hosts]
+
+   [nil "--tier-endpoint URL" "Remote S3 cold-tier endpoint (e.g. http://cold-tier:9000) for tiering & restore workloads."
+    :default nil]
+
+   [nil "--tier-node HOST" "Optional SSH host to auto-bootstrap as remote S3 cold-tier node on 2site topology."
+    :default nil]
+
    [nil "--version VER" "RustFS release version to install (when --local-binary is not set)."
     :default "1.0.7"]
 
@@ -225,13 +264,27 @@
   "Construct a complete Jepsen test map for RustFS (invoking the workload
   constructor exactly once)."
   [opts]
-  (let [expand-single? (contains? expand-from-single-pool-workloads (:workload opts))
+  (let [layout (:topology opts)
+        opts (case layout
+               :6x2 (assoc opts :topology :3x2 :pools 2)
+               :2site (let [peers (or (seq (:peer-nodes opts)) ["site-b-n1" "site-b-n2" "site-b-n3"])
+                            tier (or (:tier-node opts) "cold-tier")
+                            port (:s3-port opts 9000)]
+                        (assoc opts :topology :3x2 :pools 1
+                               :peer-nodes (vec peers) :tier-node tier
+                               :peer-endpoint (or (:peer-endpoint opts) (topo/endpoint-url (first peers) port))
+                               :tier-endpoint (or (:tier-endpoint opts) (topo/endpoint-url tier port))))
+               opts)
+        expand-single? (contains? expand-from-single-pool-workloads (:workload opts))
         pools (if expand-single?
                 (max 2 (long (:pools opts 2)))
                 (long (:pools opts 1)))
         active-pools-atom (atom (if expand-single? 1 pools))
         dynamic-env-atom (atom {})
         nodes (topo/resolve-nodes (:nodes opts) (:topology opts) (:host-template opts) pools)
+        aux (cond-> (vec (:peer-nodes opts)) (:tier-node opts) (conj (:tier-node opts)))
+        _ (when-not (= (count (into nodes aux)) (count (set (into nodes aux))))
+            (throw (ex-info "Primary nodes, peer nodes and tier host must be distinct." {:nodes nodes :aux aux})))
         db-impl (rdb/db)
         opts' (assoc opts
                      :pools pools
@@ -240,7 +293,10 @@
                      :nodes nodes
                      :db db-impl)
         workload ((get rwork/workloads (:workload opts')) opts')
-        nem-pkg (rnem/build-nemesis-package opts')
+        base-pkg (rnem/build-nemesis-package opts')
+        nem-pkg (if-let [pkg (:nemesis-package workload)]
+                  (nc/compose-packages [base-pkg pkg])
+                  base-pkg)
         full-nemesis (if (:final-generator nem-pkg)
                        (nemesis/compose
                         {(set (nemesis/fs (:nemesis nem-pkg))) (:nemesis nem-pkg)
@@ -273,7 +329,7 @@
                      (gen/phases warmup during-gen recovery-gen)))]
     (merge tests/noop-test
            opts'
-           (cond-> {:name (str "rustfs-" (name (:topology opts')) "-" (name (:workload opts')))
+           (cond-> {:name (str "rustfs-" (name layout) "-" (name (:workload opts')))
                     :os (if (:skip-os-setup opts') os/noop debian/os)
                     :db db-impl
                     :client (:client workload)

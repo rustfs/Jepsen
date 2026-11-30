@@ -411,3 +411,39 @@
             {:process 2 :type :ok :f :final-list :value []}])]
       (is (true? (:valid? (checker/check chk nil concurrent-inflight {}))))
       (is (false? (:valid? (checker/check chk nil diverged {})))))))
+
+(deftest rolling-upgrade-requires-a-serving-full-fleet-round-trip
+  (let [nodes ["n1" "n2" "n3"]
+        wave (fn [f before after covered]
+               [{:process :nemesis :type :info :f f}
+                {:process 0 :type :invoke :f :read}
+                {:process 0 :type :ok :f :read}
+                {:process :nemesis :type :info :f f
+                 :value {:from before :to after :upgraded-nodes covered :completed? true}}])
+        up (wave :rolling-upgrade-wave "old" "new" nodes)
+        down (wave :rolling-rollback-wave "new" "old" nodes)
+        verdict (fn [history] (:valid? (checker/check (rcheck/rolling-upgrade-checker)
+                                                       {:nodes nodes} (mk-history history) {})))]
+    (is (true? (verdict (concat up down))))
+    (is (= :unknown (verdict (concat down up))))
+    (is (= :unknown (verdict (concat up (wave :rolling-rollback-wave "new" "old" ["n1"])))))
+    (is (= :unknown (verdict (concat up (remove #(= :ok (:type %)) down)))))
+    (is (= :unknown (verdict (concat up (wave :rolling-rollback-wave "other" "old" nodes)))))
+    (is (false? (verdict (conj up {:process :nemesis :type :info :f :rolling-rollback-wave
+                                   :value {:failed-nodes [{:node "n2"}]}}))))))
+
+(deftest multipart-listing-distinguishes-closed-uploads-from-lost-responses
+  (let [v {:key "mp-0" :expected-sha256 "body" :upload-id "finished"}
+        completed [{:type :invoke :f :complete-multipart :value v}
+                   {:type :ok :f :complete-multipart :value v}
+                   {:type :invoke :f :final-get :value {:key "mp-0"}}
+                   {:type :ok :f :final-get :value {:key "mp-0" :found? true :sha256 "body"}}]
+        result (fn [uploads]
+                 (:valid? (checker/check (rcheck/multipart-checker {:require-list-uploads? true}) {}
+                                         (mk-history (concat completed
+                                                             [{:type :invoke :f :final-list-uploads}
+                                                              {:type :ok :f :final-list-uploads :value {:uploads uploads}}]))
+                                         {})))]
+    (is (true? (result [])))
+    (is (false? (result [{:key "mp-0" :upload-id "finished"}])))
+    (is (= :unknown (result [{:key "mp-0" :upload-id "lost-create"}])))))

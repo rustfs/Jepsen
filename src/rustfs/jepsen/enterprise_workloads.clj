@@ -108,6 +108,95 @@
     (when-let [[_ digits] (re-find #"ev-(\d+)\.json$" k)]
       (try (Long/parseLong digits) (catch Throwable _ nil)))))
 
+(defn- setup-remote-tier! [domain test bucket state source http endpoint]
+  (when-let [target (or (:tier-endpoint test)
+                        (when (= domain :lifecycle-transition) endpoint))]
+    (let [tier (case domain
+                 :lifecycle-transition (or (:transition-storage-class test) "JEPSEN-COLD")
+                 :tiering "JEPSEN-TIER-GUARD"
+                 :tiered-restore "JEPSEN-RESTORE")
+          cold-bucket (str bucket "-" (name domain) "-cold")
+          prefix (if (= domain :lifecycle-transition) "cold-" "tier-")
+          credentials (select-keys test [:access-key :secret-key])
+          remote (s3/make-client (assoc credentials :endpoint target
+                                        :timeout-ms (:request-timeout-ms test 5000)))]
+      (try
+        (s3/ensure-bucket! remote cold-bucket)
+        (let [resp (admin/add-s3-tier!
+                    (merge credentials {:http http :endpoint endpoint :tier-name tier
+                                        :target-endpoint target :target-bucket cold-bucket :prefix "cold/"
+                                        :target-access-key (:access-key test)
+                                        :target-secret-key (:secret-key test)}))]
+          ;; Only attempt removal of a tier created by this workload.
+          (when (or (<= 200 (:status resp) 299)
+                    (and (= domain :lifecycle-transition) (= 409 (:status resp))))
+            (s3/put-bucket-lifecycle-rules!
+             source bucket [{:id "jepsen-cold-transition" :prefix prefix
+                             :transition-days 0 :transition-storage-class tier}])
+            (swap! state assoc :transition-tier tier :cold-bucket cold-bucket)
+            (when (#{:tiering :tiered-restore} domain)
+              (let [key "tier-probe-seed"
+                    seed (s3/put-object! source bucket key (str "seed-" (name domain)))]
+                (swap! state assoc :tier-seed (assoc seed :key key))
+                (admin/trigger-ilm-transition-run!
+                 (merge credentials {:http http :endpoint endpoint :bucket bucket :prefix key
+                                     :tier tier :async? false}))))))
+        (catch Exception e
+          (swap! state assoc :tier-setup-error (.getMessage e)))
+        (finally (s3/close-client! remote))))))
+
+(defn- tier-removal-observation [conn http test bucket endpoint {:keys [transition-tier tier-seed]}]
+  (let [{:keys [key sha256]} tier-seed]
+    (if (and (seq sha256) (= transition-tier (:storage-class (s3/head-object! conn bucket key))))
+      (let [resp (admin/admin-request! (merge (select-keys test [:access-key :secret-key])
+                                              {:http http :method "DELETE" :endpoint endpoint
+                                               :path (str (:tier admin/paths) "/" transition-tier "?force=false")}))
+            removed? (<= 200 (:status resp) 299)
+            blocked? (and (= 409 (:status resp))
+                          (str/includes? (str (:body resp)) "XMinioAdminTierBackendInUse"))]
+        (cond-> {:tier transition-tier :in-use? true
+                 :stub-readable? (= sha256 (:sha256 (observe-object conn bucket key)))
+                 :status (:status resp)}
+          (or removed? blocked?) (assoc :removed? removed?)))
+      {:unconfigured? true :reason :tier-transition-not-observed})))
+
+(defn- restore-expiry [header]
+  (when (and (string? header) (str/includes? header "ongoing-request=\"false\""))
+    (when-let [[_ date] (re-find #"expiry-date=\"([^\"]+)\"" header)]
+      (.toEpochMilli (Instant/from (.parse DateTimeFormatter/RFC_1123_DATE_TIME date))))))
+
+(defn- track-restore! [conn bucket state]
+  (locking state
+    (let [{:keys [tier-seed transition-tier restore-requested? newer-version]} @state
+          {:keys [key version-id]} tier-seed]
+      (when (seq version-id)
+        (let [head (s3/head-object! conn bucket key :version-id version-id)]
+          (when (= transition-tier (:storage-class head))
+            (when-not restore-requested?
+              (s3/restore-object! conn bucket key 1 :version-id version-id)
+              (swap! state assoc :restore-requested? true))
+            (when-not newer-version
+              (swap! state assoc :newer-version
+                     (s3/put-object! conn bucket key "newer-version-during-restore")))
+            (when-let [expiry (restore-expiry (:restore head))]
+              (swap! state assoc :restore-expiry-ms expiry))))))))
+
+(defn- restore-observation [conn bucket {:keys [tier-seed newer-version restore-expiry-ms transition-tier]}]
+  (if (and (seq (:version-id newer-version)) (seq (:version-id tier-seed))
+           (not= (:version-id newer-version) (:version-id tier-seed)))
+    (let [{:keys [key version-id]} tier-seed
+          latest (observe-object conn bucket key)
+          head (s3/head-object! conn bucket key :version-id version-id)
+          expired? (and restore-expiry-ms (<= restore-expiry-ms (System/currentTimeMillis))
+                        (str/blank? (:restore head)))]
+      (cond-> {:key key :expected-sha (:sha256 newer-version) :actual-sha (:sha256 latest)
+               :rolled-back-newer-version? (not= (:version-id newer-version) (:version-id latest))}
+        expired? (assoc :stub-intact-after-ttl?
+                        (and (= transition-tier (:storage-class head))
+                             (= (:sha256 tier-seed)
+                                (:sha256 (s3/get-object! conn bucket key :version-id version-id)))))))
+    {:unconfigured? true :reason :versioned-restore-not-observed}))
+
 (defn- setup-self-contained-domain!
   [domain test bucket state]
   (let [node0 (first (:nodes test))
@@ -115,6 +204,17 @@
         c (node-client test node0)
         h (admin/make-http-client 10000)]
     (try
+      (when (and (= domain :site-replication) (seq (:peer-endpoint test))
+                 (not (:site-peer-endpoint test)))
+        (let [peer (:peer-endpoint test)
+              credentials (select-keys test [:access-key :secret-key])]
+          (when-not (some #(= peer (topo/endpoint-url % (:s3-port test 9000))) (:nodes test))
+            (let [resp (admin/site-replication-add!
+                        (merge credentials {:http h :endpoint ep
+                                            :sites [(assoc credentials :name "site-a" :endpoints ep)
+                                                    (assoc credentials :name "site-b" :endpoints peer)]}))]
+              (when (admin/site-replication-response-ok? resp)
+                (swap! state assoc :site-peer-endpoint peer :site-peer-bucket bucket))))))
       (s3/ensure-bucket! c bucket
                          :object-lock? (#{:worm :lifecycle-expiration} domain)
                          :versioned? (#{:worm :bucket-replication :lifecycle-expiration
@@ -170,28 +270,11 @@
           (swap! state assoc :tag-lifecycle-configured? true)
           (catch Throwable _))
 
-        :lifecycle-transition
-        (let [tier-name (or (:transition-storage-class test) "JEPSEN-COLD")
-              cold-bkt (str bucket "-cold-tier")]
-          (try
-            (s3/ensure-bucket! c cold-bkt :versioned? false)
-            (let [tresp (admin/add-s3-tier! {:http h :endpoint ep :tier-name tier-name
-                                             :target-endpoint ep :target-bucket cold-bkt
-                                             :prefix "cold/" :target-access-key (:access-key test)
-                                             :target-secret-key (:secret-key test)
-                                             :access-key (:access-key test) :secret-key (:secret-key test)})]
-              (when (or (<= 200 (:status tresp) 299) (= 409 (:status tresp)))
-                (s3/put-bucket-lifecycle-rules!
-                 c bucket
-                 [{:id "jepsen-cold-transition"
-                   :prefix "cold-"
-                   :transition-days 0
-                   :transition-storage-class tier-name}])
-                (swap! state assoc :transition-tier tier-name :cold-bucket cold-bkt)))
-            (catch Throwable _)))
+        (:lifecycle-transition :tiering :tiered-restore)
+        (setup-remote-tier! domain test bucket state c h ep)
 
         :bucket-replication
-        (let [target-ep (or (:replication-target-endpoint test) ep)
+        (let [target-ep (or (:replication-target-endpoint test) (:peer-endpoint test) ep)
               target-bkt (or (:replication-target-bucket test) (str bucket "-replica"))
               tc (s3/make-client {:endpoint target-ep
                                   :access-key (:access-key test)
@@ -529,9 +612,25 @@
             (catch Throwable e
               (read-err op e))))
 
+        :tier-check
+        (try
+          (assoc op :type :ok :value (tier-removal-observation conn http test bucket endpoint @state))
+          (catch Throwable e (read-err op e)))
+
+        :track-restore
+        (try
+          (track-restore! conn bucket state)
+          (assoc op :type :ok)
+          (catch Throwable e (write-err op e)))
+
+        :restore-check
+        (try
+          (assoc op :type :ok :value (restore-observation conn bucket @state))
+          (catch Throwable e (read-err op e)))
+
         :site-snapshot
-        (let [peer-endpoint (:site-peer-endpoint test)
-              peer-bucket (:site-peer-bucket test)
+        (let [peer-endpoint (or (:site-peer-endpoint test) (:site-peer-endpoint @state))
+              peer-bucket (or (:site-peer-bucket test) (:site-peer-bucket @state))
               expected (into {} (map (fn [[key put]] [key (:sha256 put)])) (:puts @state))]
           (try
             (let [resp (signed-admin-get http test endpoint (:site-repl-info admin/paths))]
@@ -737,7 +836,7 @@
 
         (:expansion-verify :decommission-verify
          :rebalance-verify
-         :audit-verify :tier-check :restore-check
+         :audit-verify
          :table-verify)
         (try
           (let [admin-path (get admin/paths
@@ -745,7 +844,6 @@
                                   (:expansion-verify :decommission-verify) :pool-status
                                   :rebalance-verify :rebalance-status
                                   :audit-verify :audit-targets
-                                  (:tier-check :restore-check) :tier
                                   :table-verify :s3-tables-config
                                   :info))
                 resp (signed-admin-get http test endpoint admin-path)]
@@ -1007,7 +1105,7 @@
                  (let [i (swap! n inc)]
                    {:type :invoke :f :put :value {:key (str "tier-" (mod i 4)) :body (str "cold-" i)}}))
                (fn [_ _]
-                 {:type :invoke :f :restore-object :value {:key (str "tier-" (rand-int 4)) :days 2}})])
+                 {:type :invoke :f :track-restore})])
      (echeck/tiered-restore-checker)
      :final-op :restore-check)))
 

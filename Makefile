@@ -1,4 +1,4 @@
-.PHONY: test cli-help lint up-4x4 up-3x2 up-4x2 up-dual-3x2 run-4x4 run-3x2 run-4x2 run-dual-3x2 run-scanner-full down
+.PHONY: test cli-help lint up-4x4 up-3x2 up-4x2 up-dual-3x2 run-4x4 run-3x2 run-4x2 run-dual-3x2 run-scanner-full up-6x2 up-2site run-6x2 run-2site down
 
 test:
 	lein test
@@ -35,6 +35,12 @@ run-dual-3x2:
 
 run-scanner-full:
 	./scripts/run-suite.sh dual-3x2 scanner-full
+
+up-6x2 up-2site:
+	./scripts/up.sh $(@:up-%=%)
+
+run-6x2 run-2site:
+	./scripts/run-suite.sh $(@:run-%=%)
 
 down:
 	./scripts/down.sh

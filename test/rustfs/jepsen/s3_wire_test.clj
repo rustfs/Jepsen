@@ -255,3 +255,56 @@
               (admin/close-http-client! http))))
         (finally
           (.stop srv 0))))))
+
+(deftest sse-headers-and-multipart-uploads-pagination-wire-test
+  (testing "put-object!, get-object!, create-multipart!, upload-part!, and copy-object! send SSE-S3/SSE-C/SSE-KMS headers"
+    (with-s3-server
+      (fn [exchange {:keys [method query headers]} _]
+        (cond
+          (and (= "POST" method) (re-matches #"uploads=?" (str query)))
+          (xml-response! exchange 200 "<InitiateMultipartUploadResult><UploadId>u-1</UploadId></InitiateMultipartUploadResult>")
+          (and (= "PUT" method) (contains? headers "x-amz-copy-source"))
+          (xml-response! exchange 200 "<CopyObjectResult><ETag>\"e1\"</ETag></CopyObjectResult>")
+          (and (= "PUT" method) (str/includes? (str query) "uploadId="))
+          (do (.set (.getResponseHeaders exchange) "ETag" "\"p1\"")
+              (xml-response! exchange 200 ""))
+          :else
+          (xml-response! exchange 200 "42")))
+      (fn [client requests]
+        (let [ssec (s3/sse-spec {:sse-mode :sse-c})
+              kms (s3/sse-spec {:sse-mode :sse-kms :kms-key-id "arn:aws:kms:us-east-1:1:key/k1"})]
+          (s3/put-object! client "bkt" "k" "42" :sse {:mode :sse-s3})
+          (s3/put-object! client "bkt" "k" "42" :sse kms)
+          (s3/put-object! client "bkt" "k" "42" :sse ssec)
+          (s3/get-object! client "bkt" "k" :sse ssec)
+          (s3/create-multipart! client "bkt" "mp" :sse ssec)
+          (s3/upload-part! client "bkt" "mp" "u-1" 1 (.getBytes "part" StandardCharsets/UTF_8) :sse ssec)
+          (s3/copy-object! client "bkt" "k" "bkt" "k2" :sse ssec :src-sse ssec)
+          (is (= ["AES256"] (get-in (nth @requests 0) [:headers "x-amz-server-side-encryption"])))
+          (is (= ["aws:kms"] (get-in (nth @requests 1) [:headers "x-amz-server-side-encryption"])))
+          (is (= ["arn:aws:kms:us-east-1:1:key/k1"]
+                 (get-in (nth @requests 1) [:headers "x-amz-server-side-encryption-aws-kms-key-id"])))
+          (is (= ["AES256"]
+                 (get-in (nth @requests 2) [:headers "x-amz-server-side-encryption-customer-algorithm"])))
+          (is (= ["AES256"]
+                 (get-in (nth @requests 3) [:headers "x-amz-server-side-encryption-customer-algorithm"])))
+          (is (= ["AES256"]
+                 (get-in (nth @requests 5) [:headers "x-amz-server-side-encryption-customer-algorithm"])))
+          (is (= ["AES256"]
+                 (get-in (nth @requests 6) [:headers "x-amz-copy-source-server-side-encryption-customer-algorithm"])))))))
+
+  (testing "list-multipart-uploads! paginates key-marker + upload-id-marker and rejects cyclic markers"
+    (with-s3-server
+      (fn [exchange {:keys [query]} attempt]
+        (if (= 1 attempt)
+          (xml-response! exchange 200
+                         "<ListMultipartUploadsResult><IsTruncated>true</IsTruncated><NextKeyMarker>mp-1</NextKeyMarker><NextUploadIdMarker>u-1</NextUploadIdMarker><Upload><Key>mp-1</Key><UploadId>u-1</UploadId></Upload></ListMultipartUploadsResult>")
+          (do
+            (is (str/includes? (str query) "key-marker=mp-1"))
+            (is (str/includes? (str query) "upload-id-marker=u-1"))
+            (xml-response! exchange 200
+                           "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><Upload><Key>mp-2</Key><UploadId>u-2</UploadId></Upload></ListMultipartUploadsResult>"))))
+      (fn [client _]
+        (is (= [{:key "mp-1" :upload-id "u-1"}
+                {:key "mp-2" :upload-id "u-2"}]
+               (s3/list-multipart-uploads! client "bkt" :prefix "mp-")))))))

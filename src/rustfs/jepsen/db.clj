@@ -25,6 +25,10 @@
 (def secret-key-file (str runtime-dir "/secret-key"))
 (def log-file "/var/log/rustfs/rustfs.log")
 
+(def default-sse-s3-master-key
+  "32-byte Base64 master key enabling SSE-S3 (`AES256`) without external KMS."
+  "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=")
+
 (def release-assets
   "Pinned SHA-256 digests from the official RustFS 1.0.7 GitHub release."
   {"1.0.7"
@@ -46,7 +50,8 @@
 
 (defn install-release!
   [test]
-  (if-let [local-bin (:local-binary test)]
+  (if-let [local-bin (or (when (= :rolling-upgrade (:workload test)) (:upgrade-from-binary test))
+                         (:local-binary test))]
     (do
       (info "Uploading local RustFS binary" local-bin)
       (c/upload local-bin binary-path)
@@ -194,22 +199,20 @@
                           :RUSTFS_CONSOLE_ENABLE "false"
                           :RUSTFS_REGION "us-east-1"
                           :RUST_LOG (:rust-log test "info")}
+                   (= :sse-s3 (:sse-mode test))
+                   (assoc :RUSTFS_SSE_S3_MASTER_KEY default-sse-s3-master-key)
                    bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))]
     (-> base-env
         (apply-env-layer (:workload-db-env test))
         (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
         (apply-env-layer (:rustfs-env test)))))
 
-(defn start-node!
-  [test node]
-  (let [pools (active-pool-count test)
-        active-nodes (active-cluster-nodes test)
-        volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools)
-        bypass? (should-bypass-disk-check? (data-device-ids! test))
+(defn- start-node-with-volumes! [test node volumes]
+  (let [bypass? (should-bypass-disk-check? (data-device-ids! test))
         final-env (build-node-env test node volumes bypass?)]
     (when bypass?
       (info node "data directories share one device; enabling RUSTFS_UNSAFE_BYPASS_DISK_CHECK for this local layout"))
-    (info node "starting rustfs server with pools=" pools
+    (info node "starting rustfs server"
           (when (topo/dual-site? (:topology test))
             (str "site=" (name (or (topo/node-site test node) :site-a))))
           "RUSTFS_VOLUMES=" volumes)
@@ -223,6 +226,13 @@
         :make-pidfile? true}
        binary-path
        "server"))))
+
+(defn start-node!
+  [test node]
+  (let [pools (active-pool-count test)
+        active-nodes (active-cluster-nodes test)
+        volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools)]
+    (start-node-with-volumes! test node volumes)))
 
 (defn- signal-node!
   [& args]
@@ -245,36 +255,61 @@
     (catch Throwable _)))
 
 (defn wait-ready!
-  [test node]
-  (let [endpoint (topo/endpoint-url node (:s3-port test))
-        client (s3/make-client {:endpoint endpoint
-                                :access-key (:access-key test)
-                                :secret-key (:secret-key test)
-                                :timeout-ms 2000})
-        deadline (+ (System/currentTimeMillis) (* 1000 (:ready-timeout-sec test 60)))]
-    (try
-      (loop []
-        (let [ok? (try
-                    (s3/list-objects! client (:bucket test))
-                    true
-                    (catch Throwable e
-                      (let [cls (:class (s3/classify-exception e))]
-                        ;; 404 NoSuchBucket means S3 API is up and answering!
-                        (= cls :not-found))))]
-          (cond
-            ok?
-            (info node "RustFS S3 API ready at" endpoint)
+  ([test node]
+   (wait-ready! test node (:ready-timeout-sec test 60)))
+  ([test node timeout-sec]
+   (let [endpoint (topo/endpoint-url node (:s3-port test))
+         client (s3/make-client {:endpoint endpoint
+                                 :access-key (:access-key test)
+                                 :secret-key (:secret-key test)
+                                 :timeout-ms 2000})
+         deadline (+ (System/currentTimeMillis) (* 1000 (long timeout-sec)))]
+     (try
+       (loop []
+         (let [ok? (s3/check-reachable! client (:bucket test))]
+           (cond
+             ok?
+             (info node "RustFS S3 API ready at" endpoint)
 
-            (> (System/currentTimeMillis) deadline)
-            (throw (ex-info "Timed out waiting for RustFS S3 readiness."
-                            {:node node :endpoint endpoint}))
+             (> (System/currentTimeMillis) deadline)
+             (throw (ex-info "Timed out waiting for RustFS S3 readiness."
+                             {:node node :endpoint endpoint}))
 
-            :else
-            (do
-              (Thread/sleep 500)
-              (recur)))))
-      (finally
-        (s3/close-client! client)))))
+             :else
+             (do
+               (Thread/sleep 500)
+               (recur)))))
+       (finally
+         (s3/close-client! client))))))
+
+(defn binary-sha256 [path]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+    (with-open [in (java.io.BufferedInputStream. (java.io.FileInputStream. (str path)))]
+      (let [buf (byte-array 65536)]
+        (loop []
+          (let [n (.read in buf)]
+            (when (pos? n) (.update md buf 0 n) (recur))))))
+    (apply str (map #(format "%02x" (bit-and 255 %)) (.digest md)))))
+
+(defn deploy-binary-and-restart! [test node local-bin old-sha target-sha]
+  (c/on-nodes test [node]
+    (fn [t n]
+      (c/su
+       (let [staged (str binary-path ".jepsen-next")
+             digest (fn [path] (first (str/split (c/exec :sha256sum path) #"\s+")))]
+         (when-not (= old-sha (digest binary-path))
+           (throw (ex-info "Unexpected binary before roll" {:node n :expected old-sha})))
+         (try
+           (c/upload local-bin staged)
+           (when-not (= target-sha (digest staged))
+             (throw (ex-info "Staged binary checksum mismatch" {:node n})))
+           (c/exec :chmod "0755" staged)
+           (stop-node! t n)
+           (c/exec :mv :-f staged binary-path)
+           (start-node! t n)
+           (finally (c/exec :rm :-f staged)))))))
+  (wait-ready! test node)
+  {:node node :from old-sha :to target-sha})
 
 (defn reconfigure-and-restart-cluster!
   "Update `:dynamic-env-atom` with `env-updates` (merging by default, or
@@ -328,6 +363,34 @@
                   (wait-ready! t n)))
     :expanded))
 
+(defn- auxiliary-clusters [test]
+  (let [port (:s3-port test)
+        peers (:peer-nodes test)
+        tier (:tier-node test)
+        secret (:rpc-secret test default-rpc-secret)]
+    (concat
+     (when (seq peers)
+       [{:nodes peers :volumes (topo/volumes-arg peers (:topology test) port 1)
+         :rpc-secret (str secret "-peer")}])
+     (when (seq tier)
+       [{:nodes [tier] :volumes (topo/data-dir 1) :rpc-secret (str secret "-tier")}]))))
+
+(defn- auxiliary-lifecycle! [test start?]
+  (doseq [{:keys [nodes volumes rpc-secret]} (auxiliary-clusters test)]
+    ;; Jepsen maintains cached control sessions only for primary test nodes.
+    ;; These dedicated fixture hosts are outside the client and fault scheduler.
+    (doseq [n nodes]
+      (c/on n
+        (c/su
+         (if start?
+           (let [t (assoc test :rpc-secret rpc-secret)]
+             (install-release! t)
+             (prepare-drives! t)
+             (start-node-with-volumes! t n volumes))
+           (stop-node! test n)))))
+    (when start?
+      (doseq [n nodes] (wait-ready! test n)))))
+
 (defn db
   "Construct the Jepsen DB implementation for RustFS."
   []
@@ -340,9 +403,11 @@
        (when (node-in-active-pools? test node)
          (start-node! test node)))
       (when (node-in-active-pools? test node)
-        (wait-ready! test node)))
+        (wait-ready! test node))
+      (when (= node (first (:nodes test))) (auxiliary-lifecycle! test true)))
 
     (teardown! [_ test node]
+      (when (= node (first (:nodes test))) (auxiliary-lifecycle! test false))
       (c/su
        (stop-node! test node)
        (let [drives (:drives-per-node (get topo/topologies (:topology test)))]

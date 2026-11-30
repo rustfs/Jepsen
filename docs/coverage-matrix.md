@@ -1,6 +1,6 @@
 # RustFS Jepsen workload coverage
 
-The suite registers 39 workloads across core (5), storage (6), enterprise (19), scanner (7), and composite (2) checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
+The suite registers 42 workloads across core (6), storage (6), enterprise (19), scanner (9), and composite (2) checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
 
 ## Core Workloads (`--suite core`)
 
@@ -11,6 +11,7 @@ The suite registers 39 workloads across core (5), storage (6), enterprise (19), 
 | `versioned` | `versioned-checker` | Non-empty unique `VersionId`, zero lost/resurrected versions, single `isLatest`, exact SHA-256 (including `:info` PUTs), hard version delete, cross-node `ListObjectVersions` convergence |
 | `multipart` | `multipart-checker` | ≥5 MiB out-of-order multipart all-or-nothing visibility, explicit `AbortMultipartUpload` non-visibility, mid-run real-time freshness, cross-node post-heal SHA-256 |
 | `list` | `list-consistency-checker` | Complete cross-node `ListObjectsV2` convergence over overwrites & nested prefixes, zero deleted resurrections, zero phantom or duplicate keys |
+| `rolling-upgrade` | Knossos, multipart and rolling-upgrade checkers | Register histories and multipart integrity across upgrade and rollback waves using two supplied Linux binaries |
 
 ## Storage Engine Chaos Workloads (`--suite storage`)
 
@@ -41,13 +42,13 @@ The suite registers 39 workloads across core (5), storage (6), enterprise (19), 
 | 12 | `oidc` | `oidc-checker` | Fail-closed rejection of forged/expired/wrong-aud/revoked/retired-kid tokens; JWKS rotation & outage caching |
 | 13 | `notification` | `notification-checker` | At-least-once event delivery per prefix/suffix filter; S3 data path never blocked by target outage |
 | 14 | `audit` | `audit-checker` | Zero missing audit entries, intact tamper-evident hash chain, zero credential/secret leaks |
-| 15 | `tiering` | `tiering-checker` | In-use remote tier deletion rejected (`TierInUse`); credential rotation preserves stub readability |
+| 15 | `tiering` | `tiering-checker` | A seed object reports the configured storage class, deleting the in-use tier returns the expected guard error, and the object remains readable with its original digest |
 | 16 | `tiered-restore` | `tiered-restore-checker` | Bit-exact `RestoreObject`, anti-rollback (`#3074`), and TTL cache expiry preserving cold stub |
 | 17 | `s3-tables` | `s3-tables-checker` | Strictly single winner per Iceberg `versionToken` CAS, unbroken snapshot lineage, non-empty namespace protection |
 | 18 | `quota` | `quota-checker` | `HARD` quota limit enforced across PUT/CopyObject/multipart; zero byte leaks; WORM-safe `FIFO` eviction |
 | 19 | `on-demand-migration` | `on-demand-migration-checker` | Bit-exact lazy pull-through; local overwrite & delete tombstones strictly shadow legacy source (zero resurrection) |
 
-## Scanner-Centric Issue-Driven Workloads (`--suite scanner`, 7 Workloads)
+## Scanner-Centric Issue-Driven Workloads (`--suite scanner`)
 
 The scanner checkers evaluate observed scanner and data-plane evidence. Admin HTTP success alone does not demonstrate a scan, failover, recovery or repair.
 
@@ -61,11 +62,14 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 | S6 | `scanner-ilm-repl-coupling` | `scanner-ilm-repl-coupling-checker` | `#8620`, `#8454`, `#8768`, `#9354`, `#9670`, `#8834`, `#8758`, `#9434`, `#8321`, `#7959`: deleted ILM stays stopped after restart, benign already-deleted expiry, replication backfill & zero HEAD-405 heal loops, atomic restore copy-back, tierless no-op & corrupt skip |
 | S7 | `scanner-pool-fence` | `scanner-pool-fence-checker` | `#8456`, `#8961`, `#8477`, `#9469`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`, `backlog#2932`, `#2147`: bounded cache working set, dynamic concurrency recovery, transient drive recovery, non-blocking status reads, >64 part probe, zero decommission `FileCorrupt` / cleanup orphans |
 
+The scanner suite also registers `scanner-all-responsibilities` and `scanner-foreground-sla` for six-duty coverage and foreground latency/throughput checks.
+
 ## Live fixtures
 
 | Workload | Required evidence |
 |---|---|
-| `site-replication` | Configure replication and a separate S3 peer in advance. Set `--site-peer-endpoint` and `--site-peer-bucket` with access for the test credentials. The harness compares acknowledged object digests on both sites. |
+| `site-replication` | Use `--peer-endpoint` to bootstrap a separate site, or configure replication and a separate S3 peer in advance. For a preconfigured peer, set `--site-peer-endpoint` and `--site-peer-bucket` with access for the test credentials. The harness compares acknowledged object digests on both sites. |
+| `tiering`, `tiered-restore` | Supply `--tier-endpoint` or use `2site`. The restore checker requires a completed restore with an observed expiry time, a newer current version, and a read of the original version after expiry. Short runs usually return `:unknown`. |
 | `on-demand-migration` | Configure and enable migration for the test bucket. Supply `--migration-fixture-key` and `--migration-fixture-sha256` for an object present only on the source. The harness checks an increase in inline or background pull counters and an exact read of that fixture. |
 | `lifecycle-transition` | Configure a transition rule and provide `--transition-storage-class`. Evidence includes a matching storage class and the acknowledged payload. |
 | `decommission-safety`, `rebalance-safety` | The fixture must expose the active and completed states of the same movement. The test verifies acknowledged object payloads after completion. |

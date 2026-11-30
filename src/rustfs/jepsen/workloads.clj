@@ -7,8 +7,11 @@
     - :multipart -> All-or-nothing multipart upload atomicity, abort & out-of-order parts
     - :list      -> Read-after-write & cross-node ListObjectsV2 convergence"
   (:require [clojure.string :as str]
+            [clojure.tools.logging :refer [info warn]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.nemesis :as nemesis]
+            [rustfs.jepsen.db :as rdb]
             [jepsen.generator :as gen]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
@@ -53,88 +56,89 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
-    (let [key (get op :register-key key)]
-      (case (:f op)
-        :read
-        ;; Keep HTTP GET separate from strict EDN parsing so HTTP 200 silent
-        ;; corruption or 0-byte truncation is recorded as an `:ok` corrupt
-        ;; sentinel (which Knossos immediately rejects) instead of being
-        ;; swallowed into a `:fail` read or misread as 404 `nil`.
-        (let [fetched (try
-                        {:ok? true :resp (s3/get-object! conn bucket key)}
-                        (catch Throwable e
-                          {:ok? false :error e}))]
-          (if (:ok? fetched)
-            (let [{:keys [body sha256]} (:resp fetched)
-                  parsed (s3/parse-strict-edn body)]
-              (if (:ok? parsed)
-                (assoc op :type :ok :value (:value parsed))
-                (assoc op :type :ok :value (assoc parsed :sha256 sha256))))
-            (let [e (:error fetched)
-                  {:keys [class]} (s3/classify-exception e)]
-              (if (= class :not-found)
-                (assoc op :type :ok :value nil)
-                (handle-read-err op e)))))
+  (invoke! [_ test op]
+    (binding [s3/*sse* (s3/sse-spec test)]
+      (let [key (get op :register-key key)]
+        (case (:f op)
+          :read
+          ;; Keep HTTP GET separate from strict EDN parsing so HTTP 200 silent
+          ;; corruption or 0-byte truncation is recorded as an `:ok` corrupt
+          ;; sentinel (which Knossos immediately rejects) instead of being
+          ;; swallowed into a `:fail` read or misread as 404 `nil`.
+          (let [fetched (try
+                          {:ok? true :resp (s3/get-object! conn bucket key)}
+                          (catch Throwable e
+                            {:ok? false :error e}))]
+            (if (:ok? fetched)
+              (let [{:keys [body sha256]} (:resp fetched)
+                    parsed (s3/parse-strict-edn body)]
+                (if (:ok? parsed)
+                  (assoc op :type :ok :value (:value parsed))
+                  (assoc op :type :ok :value (assoc parsed :sha256 sha256))))
+              (let [e (:error fetched)
+                    {:keys [class]} (s3/classify-exception e)]
+                (if (= class :not-found)
+                  (assoc op :type :ok :value nil)
+                  (handle-read-err op e)))))
 
-        :write
-        (try
-          (s3/put-object! conn bucket key (pr-str (:value op)))
-          (assoc op :type :ok)
-          (catch Throwable e
-            (handle-write-err op e)))
+          :write
+          (try
+            (s3/put-object! conn bucket key (pr-str (:value op)))
+            (assoc op :type :ok)
+            (catch Throwable e
+              (handle-write-err op e)))
 
-        :delete
-        (try
-          (s3/delete-object! conn bucket key)
-          (assoc op :type :ok)
-          (catch Throwable e
-            (handle-write-err op e)))
+          :delete
+          (try
+            (s3/delete-object! conn bucket key)
+            (assoc op :type :ok)
+            (catch Throwable e
+              (handle-write-err op e)))
 
-        :cas
-        (let [[expected replacement] (:value op)]
-          ;; Only the conditional PUT is a write. A failed read means the PUT was
-          ;; never sent, so the CAS definitely did not happen. Recording that as
-          ;; :info lets Knossos explain an illegal later read as "the CAS landed".
-          (if (nil? expected)
-            (try
-              (s3/put-object! conn bucket key (pr-str replacement) :if-none-match "*")
-              (assoc op :type :ok)
-              (catch Throwable e
-                (handle-write-err op e)))
-            (let [observed (try
-                             (let [{:keys [body etag sha256]} (s3/get-object! conn bucket key)
-                                   parsed (s3/parse-strict-edn body)]
-                               (if (:ok? parsed)
-                                 {:value (:value parsed) :etag etag}
-                                 {:corrupt? true :corrupt (assoc parsed :sha256 sha256)}))
-                             (catch Throwable e
-                               (let [classified (s3/classify-exception e)]
-                                 (if (= :not-found (:class classified))
-                                   :absent
-                                   {:read-failed? true :classified classified}))))]
-              (cond
-                (:corrupt? observed)
-                ;; Surface HTTP 200 payload corruption explicitly so checkers fail closed!
-                (assoc op :type :ok :value (:corrupt observed))
+          :cas
+          (let [[expected replacement] (:value op)]
+            ;; Only the conditional PUT is a write. A failed read means the PUT was
+            ;; never sent, so the CAS definitely did not happen. Recording that as
+            ;; :info lets Knossos explain an illegal later read as "the CAS landed".
+            (if (nil? expected)
+              (try
+                (s3/put-object! conn bucket key (pr-str replacement) :if-none-match "*")
+                (assoc op :type :ok)
+                (catch Throwable e
+                  (handle-write-err op e)))
+              (let [observed (try
+                               (let [{:keys [body etag sha256]} (s3/get-object! conn bucket key)
+                                     parsed (s3/parse-strict-edn body)]
+                                 (if (:ok? parsed)
+                                   {:value (:value parsed) :etag etag}
+                                   {:corrupt? true :corrupt (assoc parsed :sha256 sha256)}))
+                               (catch Throwable e
+                                 (let [classified (s3/classify-exception e)]
+                                   (if (= :not-found (:class classified))
+                                     :absent
+                                     {:read-failed? true :classified classified}))))]
+                (cond
+                  (:corrupt? observed)
+                  ;; Surface HTTP 200 payload corruption explicitly so checkers fail closed!
+                  (assoc op :type :ok :value (:corrupt observed))
 
-                (= observed :absent)
-                (assoc op :type :fail :error :not-found)
+                  (= observed :absent)
+                  (assoc op :type :fail :error :not-found)
 
-                (:read-failed? observed)
-                (let [{:keys [class status code message]} (:classified observed)]
-                  (assoc op :type :fail :error [:cas-read-not-attempted class status code message]))
+                  (:read-failed? observed)
+                  (let [{:keys [class status code message]} (:classified observed)]
+                    (assoc op :type :fail :error [:cas-read-not-attempted class status code message]))
 
-                (not= (:value observed) expected)
-                (assoc op :type :fail :error :cas-value-mismatch)
+                  (not= (:value observed) expected)
+                  (assoc op :type :fail :error :cas-value-mismatch)
 
-                :else
-                (try
-                  (s3/put-object! conn bucket key (pr-str replacement)
-                                  :if-match (str "\"" (:etag observed) "\""))
-                  (assoc op :type :ok)
-                  (catch Throwable e
-                    (handle-write-err op e))))))))))
+                  :else
+                  (try
+                    (s3/put-object! conn bucket key (pr-str replacement)
+                                    :if-match (str "\"" (:etag observed) "\""))
+                    (assoc op :type :ok)
+                    (catch Throwable e
+                      (handle-write-err op e)))))))))))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
@@ -190,61 +194,62 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
-    (let [[[mop k v]] (:value op)
-          obj-key (str "elle-k-" k)]
-      (case mop
-        :r
-        (let [fetched (try
-                        {:ok? true :resp (s3/get-object! conn bucket obj-key)}
-                        (catch Throwable e
-                          {:ok? false :error e}))]
-          (if (:ok? fetched)
-            (let [{:keys [body sha256]} (:resp fetched)
-                  parsed (s3/parse-strict-edn body)]
-              (if (and (:ok? parsed) (vector? (:value parsed)))
-                (assoc op :type :ok :value [[:r k (:value parsed)]])
-                (assoc op :type :ok :value [[:r k {:corrupt-body body
-                                                   :reason (or (:reason parsed) :non-vector-list)
-                                                   :sha256 sha256}]])))
-            (let [e (:error fetched)
-                  {:keys [class]} (s3/classify-exception e)]
-              (if (= class :not-found)
-                (assoc op :type :ok :value [[:r k nil]])
-                (handle-read-err op e)))))
+  (invoke! [_ test op]
+    (binding [s3/*sse* (s3/sse-spec test)]
+      (let [[[mop k v]] (:value op)
+            obj-key (str "elle-k-" k)]
+        (case mop
+          :r
+          (let [fetched (try
+                          {:ok? true :resp (s3/get-object! conn bucket obj-key)}
+                          (catch Throwable e
+                            {:ok? false :error e}))]
+            (if (:ok? fetched)
+              (let [{:keys [body sha256]} (:resp fetched)
+                    parsed (s3/parse-strict-edn body)]
+                (if (and (:ok? parsed) (vector? (:value parsed)))
+                  (assoc op :type :ok :value [[:r k (:value parsed)]])
+                  (assoc op :type :ok :value [[:r k {:corrupt-body body
+                                                     :reason (or (:reason parsed) :non-vector-list)
+                                                     :sha256 sha256}]])))
+              (let [e (:error fetched)
+                    {:keys [class]} (s3/classify-exception e)]
+                (if (= class :not-found)
+                  (assoc op :type :ok :value [[:r k nil]])
+                  (handle-read-err op e)))))
 
-        :append
-        (let [existing (try
-                         (let [{:keys [body etag sha256]} (s3/get-object! conn bucket obj-key)
-                               parsed (s3/parse-strict-edn body)]
-                           (if (and (:ok? parsed) (vector? (:value parsed)))
-                             {:list (:value parsed) :etag etag}
-                             {:corrupt? true :corrupt {:corrupt-body body
-                                                       :reason (or (:reason parsed) :non-vector-list)
-                                                       :sha256 sha256}}))
-                         (catch Throwable e
-                           (let [classified (s3/classify-exception e)]
-                             (if (= :not-found (:class classified))
-                               :absent
-                               {:read-failed? true :classified classified}))))]
-          (cond
-            (:corrupt? existing)
-            (assoc op :type :ok :value [[:r k (:corrupt existing)]])
+          :append
+          (let [existing (try
+                           (let [{:keys [body etag sha256]} (s3/get-object! conn bucket obj-key)
+                                 parsed (s3/parse-strict-edn body)]
+                             (if (and (:ok? parsed) (vector? (:value parsed)))
+                               {:list (:value parsed) :etag etag}
+                               {:corrupt? true :corrupt {:corrupt-body body
+                                                         :reason (or (:reason parsed) :non-vector-list)
+                                                         :sha256 sha256}}))
+                           (catch Throwable e
+                             (let [classified (s3/classify-exception e)]
+                               (if (= :not-found (:class classified))
+                                 :absent
+                                 {:read-failed? true :classified classified}))))]
+            (cond
+              (:corrupt? existing)
+              (assoc op :type :ok :value [[:r k (:corrupt existing)]])
 
-            (:read-failed? existing)
-            (let [{:keys [class status code message]} (:classified existing)]
-              (assoc op :type :fail :error [:append-read-not-attempted class status code message]))
+              (:read-failed? existing)
+              (let [{:keys [class status code message]} (:classified existing)]
+                (assoc op :type :fail :error [:append-read-not-attempted class status code message]))
 
-            :else
-            (try
-              (if (= existing :absent)
-                (s3/put-object! conn bucket obj-key (pr-str [v]) :if-none-match "*")
-                (let [updated (conj (vec (:list existing)) v)]
-                  (s3/put-object! conn bucket obj-key (pr-str updated)
-                                  :if-match (str "\"" (:etag existing) "\""))))
-              (assoc op :type :ok :value [[:append k v]])
-              (catch Throwable e
-                (handle-write-err op e))))))))
+              :else
+              (try
+                (if (= existing :absent)
+                  (s3/put-object! conn bucket obj-key (pr-str [v]) :if-none-match "*")
+                  (let [updated (conj (vec (:list existing)) v)]
+                    (s3/put-object! conn bucket obj-key (pr-str updated)
+                                    :if-match (str "\"" (:etag existing) "\""))))
+                (assoc op :type :ok :value [[:append k v]])
+                (catch Throwable e
+                  (handle-write-err op e)))))))))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
@@ -277,83 +282,84 @@
         (s3/ensure-bucket! c bucket :versioned? true)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
-    (case (:f op)
-      :put-version
-      (let [{:keys [key body]} (:value op)]
-        (try
-          (let [{:keys [version-id sha256]} (s3/put-object! conn bucket key body)]
-            (when version-id
-              (swap! recorded update :versions conj {:key key :version-id version-id :sha256 sha256}))
-            (assoc op :type :ok :value {:key key :version-id version-id :sha256 sha256}))
-          (catch Throwable e
-            (handle-write-err op e))))
-
-      :get-version
-      (if-let [sample (when-let [items (seq (:versions @recorded))] (rand-nth items))]
-        (try
-          (let [{:keys [sha256]} (s3/get-object! conn bucket (:key sample)
-                                                 :version-id (:version-id sample))]
-            (assoc op :type :ok :value (assoc sample :found? true :sha256 sha256)))
-          (catch Throwable e
-            (let [{:keys [class]} (s3/classify-exception e)]
-              (if (= class :not-found)
-                (assoc op :type :ok :value (assoc sample :found? false))
-                (handle-read-err op e)))))
-        (assoc op :type :fail :error :no-recorded-versions-yet))
-
-      :delete-marker
-      (let [k (get-in op [:value :key])]
-        ;; The key is chosen when the operation is invoked so an indeterminate
-        ;; result still names the object. Otherwise a committed delete marker
-        ;; whose response was lost looks like a lost current version.
-        (if (str/blank? k)
-          (assoc op :type :fail :error :no-recorded-versions-yet)
+  (invoke! [_ test op]
+    (binding [s3/*sse* (s3/sse-spec test)]
+      (case (:f op)
+        :put-version
+        (let [{:keys [key body]} (:value op)]
           (try
-            (let [{:keys [version-id delete-marker?]}
-                  (s3/delete-object! conn bucket k)]
-              (when (and delete-marker? version-id)
-                (swap! recorded update :markers conj {:key k :version-id version-id}))
-              (assoc op :type :ok
-                     :value {:key k
-                             :version-id version-id
-                             :delete-marker? (boolean delete-marker?)}))
+            (let [{:keys [version-id sha256]} (s3/put-object! conn bucket key body)]
+              (when version-id
+                (swap! recorded update :versions conj {:key key :version-id version-id :sha256 sha256}))
+              (assoc op :type :ok :value {:key key :version-id version-id :sha256 sha256}))
             (catch Throwable e
-              (handle-write-err op e)))))
+              (handle-write-err op e))))
 
-      :delete-version
-      ;; Hard-delete either an older recorded version or a delete marker (testing
-      ;; both permanent version removal non-resurrection and delete-marker removal).
-      (let [k (get-in op [:value :key])
-            vid (get-in op [:value :version-id])]
-        (if (or (str/blank? k) (str/blank? vid))
-          (assoc op :type :fail :error :no-recorded-versions-yet)
+        :get-version
+        (if-let [sample (when-let [items (seq (:versions @recorded))] (rand-nth items))]
           (try
-            (s3/delete-object! conn bucket k :version-id vid)
-            (assoc op :type :ok :value {:key k :version-id vid})
+            (let [{:keys [sha256]} (s3/get-object! conn bucket (:key sample)
+                                                   :version-id (:version-id sample))]
+              (assoc op :type :ok :value (assoc sample :found? true :sha256 sha256)))
             (catch Throwable e
-              (handle-write-err op e)))))
+              (let [{:keys [class]} (s3/classify-exception e)]
+                (if (= class :not-found)
+                  (assoc op :type :ok :value (assoc sample :found? false))
+                  (handle-read-err op e)))))
+          (assoc op :type :fail :error :no-recorded-versions-yet))
 
-      (:final-list-versions :final-get-current)
-      (try
-        (case (:f op)
-          :final-list-versions
-          (let [res (s3/list-versions! conn bucket :prefix "ver-")]
-            (assoc op :type :ok :value res))
-
-          :final-get-current
-          (let [k (get-in op [:value :key])]
+        :delete-marker
+        (let [k (get-in op [:value :key])]
+          ;; The key is chosen when the operation is invoked so an indeterminate
+          ;; result still names the object. Otherwise a committed delete marker
+          ;; whose response was lost looks like a lost current version.
+          (if (str/blank? k)
+            (assoc op :type :fail :error :no-recorded-versions-yet)
             (try
-              (let [{:keys [sha256 version-id]} (s3/get-object! conn bucket k)]
-                (assoc op :type :ok :value {:key k :found? true :sha256 sha256
-                                            :version-id version-id}))
+              (let [{:keys [version-id delete-marker?]}
+                    (s3/delete-object! conn bucket k)]
+                (when (and delete-marker? version-id)
+                  (swap! recorded update :markers conj {:key k :version-id version-id}))
+                (assoc op :type :ok
+                       :value {:key k
+                               :version-id version-id
+                               :delete-marker? (boolean delete-marker?)}))
               (catch Throwable e
-                (let [{:keys [class]} (s3/classify-exception e)]
-                  (if (= class :not-found)
-                    (assoc op :type :ok :value {:key k :found? false})
-                    (handle-read-err op e)))))))
-        (catch Throwable e
-          (handle-read-err op e)))))
+                (handle-write-err op e)))))
+
+        :delete-version
+        ;; Hard-delete either an older recorded version or a delete marker (testing
+        ;; both permanent version removal non-resurrection and delete-marker removal).
+        (let [k (get-in op [:value :key])
+              vid (get-in op [:value :version-id])]
+          (if (or (str/blank? k) (str/blank? vid))
+            (assoc op :type :fail :error :no-recorded-versions-yet)
+            (try
+              (s3/delete-object! conn bucket k :version-id vid)
+              (assoc op :type :ok :value {:key k :version-id vid})
+              (catch Throwable e
+                (handle-write-err op e)))))
+
+        (:final-list-versions :final-get-current)
+        (try
+          (case (:f op)
+            :final-list-versions
+            (let [res (s3/list-versions! conn bucket :prefix "ver-")]
+              (assoc op :type :ok :value res))
+
+            :final-get-current
+            (let [k (get-in op [:value :key])]
+              (try
+                (let [{:keys [sha256 version-id]} (s3/get-object! conn bucket k)]
+                  (assoc op :type :ok :value {:key k :found? true :sha256 sha256
+                                              :version-id version-id}))
+                (catch Throwable e
+                  (let [{:keys [class]} (s3/classify-exception e)]
+                    (if (= class :not-found)
+                      (assoc op :type :ok :value {:key k :found? false})
+                      (handle-read-err op e)))))))
+          (catch Throwable e
+            (handle-read-err op e))))))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
@@ -392,7 +398,155 @@
 ;; 4. Multipart Upload Atomicity, Explicit Abort & Out-of-Order Parts Workload
 ;; ---------------------------------------------------------------------------
 
-(defrecord MultipartClient [conn bucket]
+(defn- upload-three-parts-parallel!
+  "Upload `>= 3` parts out-of-order and in parallel via `future`s, optionally
+  overwriting part 2 once before returning the canonical part receipts."
+  [conn bucket key uid seed part1-size part2-size part3-size overwrite-part? sse]
+  (let [parts-spec {1 (s3/multipart-part-bytes seed 1 part1-size)
+                    2 (s3/multipart-part-bytes seed 2 part2-size)
+                    3 (s3/multipart-part-bytes seed 3 part3-size)}
+        shuffled-order (shuffle [3 1 2])
+        futs (mapv (fn [pn]
+                     (future
+                       (when (and overwrite-part? (= pn 2))
+                         (let [decoy (s3/multipart-part-bytes (+ (long seed) 1000000) 2 part2-size)]
+                           (s3/upload-part! conn bucket key uid 2 decoy :sse sse)))
+                       (s3/upload-part! conn bucket key uid pn (get parts-spec pn) :sse sse)))
+                   shuffled-order)]
+    (mapv deref futs)))
+
+(defn- try-abort-or-track!
+  [conn bucket key uid pending-aborts]
+  (try
+    (s3/abort-multipart! conn bucket key uid)
+    (catch Throwable _
+      (when pending-aborts
+        (swap! pending-aborts conj [key uid])))))
+
+(defn- invoke-multipart-op!
+  [conn bucket pending-aborts sse op]
+  (case (:f op)
+    :complete-multipart
+    (let [{:keys [key seed part1-size part2-size part3-size overwrite-part?]} (:value op)
+          p2-sz (or part2-size part1-size)
+          p3-sz (or part3-size 2048)
+          upload-id (atom nil)
+          complete-attempted? (atom false)]
+      (try
+        (let [uid (s3/create-multipart! conn bucket key :sse sse)
+              _ (reset! upload-id uid)
+              receipts (upload-three-parts-parallel!
+                        conn bucket key uid seed part1-size p2-sz p3-sz (boolean overwrite-part?) sse)]
+          (reset! complete-attempted? true)
+          (let [res (s3/complete-multipart! conn bucket key uid receipts)]
+            (assoc op :type :ok :value (merge (:value op) res {:upload-id uid}))))
+        (catch Throwable e
+          (let [e' (if (instance? java.util.concurrent.ExecutionException e)
+                     (or (.getCause e) e)
+                     e)
+                classified (s3/classify-exception e')
+                cls (:class classified)]
+            ;; Abort only when CompleteMultipartUpload was not attempted, or
+            ;; when it was definitely rejected.
+            (when (and @upload-id
+                       (or (not @complete-attempted?)
+                           (#{:definite-fail :precondition :not-found} cls)))
+              (try-abort-or-track! conn bucket key @upload-id pending-aborts))
+            (if @complete-attempted?
+              (handle-write-err op e')
+              (assoc op :type :fail :error [:multipart-before-complete cls
+                                            (:status classified) (:code classified)
+                                            (:message classified)]))))))
+
+    :abort-multipart
+    (let [{:keys [key seed part1-size part2-size part3-size]} (:value op)
+          upload-id (atom nil)]
+      (try
+        (let [uid (s3/create-multipart! conn bucket key :sse sse)]
+          (reset! upload-id uid)
+          (upload-three-parts-parallel! conn bucket key uid seed part1-size part2-size part3-size false sse)
+          (s3/abort-multipart! conn bucket key uid)
+          (assoc op :type :ok :value (assoc (:value op) :upload-id uid :aborted? true)))
+        (catch Throwable e
+          (when @upload-id (swap! pending-aborts conj [key @upload-id]))
+          (handle-write-err op e))))
+
+    :race-abort-complete
+    (let [{:keys [key seed part1-size part2-size part3-size]} (:value op)
+          p2-sz (or part2-size part1-size)
+          p3-sz (or part3-size 2048)
+          upload-id (atom nil)]
+      (try
+        (let [uid (s3/create-multipart! conn bucket key :sse sse)
+              _ (reset! upload-id uid)
+              receipts (upload-three-parts-parallel!
+                        conn bucket key uid seed part1-size p2-sz p3-sz false sse)
+              comp-fut (future
+                         (try
+                           {:ok? true :res (s3/complete-multipart! conn bucket key uid receipts)}
+                           (catch Throwable e
+                             {:ok? false :classified (s3/classify-exception e) :err e})))
+              abort-fut (future
+                          (try
+                            (s3/abort-multipart! conn bucket key uid)
+                            {:ok? true}
+                            (catch Throwable e
+                              {:ok? false :classified (s3/classify-exception e)})))
+              comp-out @comp-fut
+              abort-out @abort-fut]
+          (cond
+            (:ok? comp-out)
+            (assoc op :type :ok :value (merge (:value op) (:res comp-out) {:outcome :completed :upload-id uid}))
+
+            (and (#{:not-found :definite-fail :precondition} (get-in comp-out [:classified :class]))
+                 (:ok? abort-out))
+            (assoc op :type :ok :value (assoc (:value op) :outcome :aborted :upload-id uid))
+
+            (#{:not-found :definite-fail :precondition} (get-in comp-out [:classified :class]))
+            (do
+              (try-abort-or-track! conn bucket key uid pending-aborts)
+              (assoc op :type :fail :error :complete-rejected))
+
+            :else
+            (assoc op :type :info :value (assoc (:value op) :outcome :indeterminate-complete))))
+        (catch Throwable e
+          (let [e' (if (instance? java.util.concurrent.ExecutionException e)
+                     (or (.getCause e) e)
+                     e)
+                classified (s3/classify-exception e')]
+            (when @upload-id
+              (try-abort-or-track! conn bucket key @upload-id pending-aborts))
+            (assoc op :type :fail :error [:multipart-race-setup-failed
+                                          (:class classified) (:status classified) (:code classified)])))))
+
+    (:get-object :final-get)
+    (let [k (get-in op [:value :key])]
+      (try
+        (let [{:keys [sha256]} (s3/get-object! conn bucket k :sse sse)]
+          (assoc op :type :ok :value {:key k :found? true :sha256 sha256}))
+        (catch Throwable e
+          (let [{:keys [class]} (s3/classify-exception e)]
+            (if (= class :not-found)
+              (assoc op :type :ok :value {:key k :found? false})
+              (handle-read-err op e))))))
+
+    :final-list-uploads
+    (try
+      ;; Drain any pre-complete uploads whose mid-fault abort timed out while partitioned
+      (when pending-aborts
+        (doseq [[k uid] @pending-aborts]
+          (try
+            (s3/abort-multipart! conn bucket k uid)
+            (swap! pending-aborts disj [k uid])
+            (catch Exception e
+              (when (= :not-found (:class (s3/classify-exception e)))
+                (swap! pending-aborts disj [k uid]))))))
+      (let [uploads (s3/list-multipart-uploads! conn bucket :prefix "mp-")]
+        (assoc op :type :ok :value {:uploads uploads}))
+      (catch Throwable e
+        (handle-read-err op e)))))
+
+(defrecord MultipartClient [conn bucket pending-aborts]
   client/Client
   (open! [this test node]
     (assoc this :conn (make-node-client test node)))
@@ -403,108 +557,61 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
-    (case (:f op)
-      :complete-multipart
-      (let [{:keys [key seed part1-size part2-size reverse-order?]} (:value op)
-            p1 (s3/multipart-part-bytes seed 1 part1-size)
-            p2 (s3/multipart-part-bytes seed 2 part2-size)
-            upload-id (atom nil)
-            complete-attempted? (atom false)]
-        (try
-          (let [uid (s3/create-multipart! conn bucket key)
-                _ (reset! upload-id uid)
-                ;; Exercise out-of-order part uploads (Part 2 before Part 1) on odd seeds
-                [r1 r2] (if reverse-order?
-                          (let [u2 (s3/upload-part! conn bucket key uid 2 p2)
-                                u1 (s3/upload-part! conn bucket key uid 1 p1)]
-                            [u1 u2])
-                          [(s3/upload-part! conn bucket key uid 1 p1)
-                           (s3/upload-part! conn bucket key uid 2 p2)])]
-            (reset! complete-attempted? true)
-            (let [res (s3/complete-multipart! conn bucket key uid [r1 r2])]
-              (assoc op :type :ok :value (merge (:value op) res))))
-          (catch Throwable e
-            (let [classified (s3/classify-exception e)
-                  cls (:class classified)]
-              ;; Abort only when CompleteMultipartUpload was not attempted, or
-              ;; when it was definitely rejected. An indeterminate complete may
-              ;; already be the visible object; aborting it races the commit.
-              (when (and @upload-id
-                         (or (not @complete-attempted?)
-                             (#{:definite-fail :precondition :not-found} cls)))
-                (try (s3/abort-multipart! conn bucket key @upload-id) (catch Throwable _)))
-              (if @complete-attempted?
-                (handle-write-err op e)
-                (assoc op :type :fail :error [:multipart-before-complete cls
-                                              (:status classified) (:code classified)
-                                              (:message classified)]))))))
-
-      :abort-multipart
-      ;; Upload real parts (targeting a live key!) then explicitly AbortMultipartUpload
-      ;; to verify aborted assemblies never become visible and never clobber existing data.
-      (let [{:keys [key seed part1-size part2-size]} (:value op)
-            p1 (s3/multipart-part-bytes seed 1 part1-size)
-            p2 (s3/multipart-part-bytes seed 2 part2-size)]
-        (try
-          (let [uid (s3/create-multipart! conn bucket key)]
-            (s3/upload-part! conn bucket key uid 1 p1)
-            (s3/upload-part! conn bucket key uid 2 p2)
-            (s3/abort-multipart! conn bucket key uid)
-            (assoc op :type :ok :value (assoc (:value op) :upload-id uid :aborted? true)))
-          (catch Throwable e
-            (handle-write-err op e))))
-
-      (:get-object :final-get)
-      (let [k (get-in op [:value :key])]
-        (try
-          (let [{:keys [sha256]} (s3/get-object! conn bucket k)]
-            (assoc op :type :ok :value {:key k :found? true :sha256 sha256}))
-          (catch Throwable e
-            (let [{:keys [class]} (s3/classify-exception e)]
-              (if (= class :not-found)
-                (assoc op :type :ok :value {:key k :found? false})
-                (handle-read-err op e))))))))
+  (invoke! [_ test op]
+    (invoke-multipart-op! conn bucket pending-aborts (s3/sse-spec test) op))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
+
+(defn- mk-multipart-op-value
+  [n key-count part1-size part2-size part3-size]
+  (let [k (str "mp-" (mod n key-count))
+        expected (s3/sha256-hex-chunks
+                  [(s3/multipart-part-bytes n 1 part1-size)
+                   (s3/multipart-part-bytes n 2 part2-size)
+                   (s3/multipart-part-bytes n 3 part3-size)])]
+    {:key k
+     :seed n
+     :part1-size part1-size
+     :part2-size part2-size
+     :part3-size part3-size
+     :overwrite-part? (even? n)
+     :expected-sha256 expected}))
 
 (defn multipart-workload
   [opts]
   (let [key-count (:key-count opts 3)
         seq-id (atom 0)
-        ;; S3 and RustFS require every non-final part to be at least 5 MiB.
-        ;; The part body is rebuilt from `seed` in the client so the history
-        ;; does not store multi-megabyte payloads.
+        pending-aborts (atom #{})
+        ;; S3 and RustFS require every non-final part (parts 1 and 2) to be >= 5 MiB.
         part1-size (max s3/s3-min-part-size (:multipart-part-bytes opts s3/s3-min-part-size))
-        part2-size 1024
-        mk-val (fn [n]
-                 (let [k (str "mp-" (mod n key-count))
-                       expected (s3/sha256-hex-chunks
-                                 [(s3/multipart-part-bytes n 1 part1-size)
-                                  (s3/multipart-part-bytes n 2 part2-size)])]
-                   {:key k
-                    :seed n
-                    :part1-size part1-size
-                    :part2-size part2-size
-                    :reverse-order? (odd? n)
-                    :expected-sha256 expected}))
+        part2-size part1-size
+        part3-size 2048
         mp-gen (fn [_ _]
-                 {:type :invoke :f :complete-multipart :value (mk-val (swap! seq-id inc))})
+                 (let [n (swap! seq-id inc)]
+                   {:type :invoke
+                    :f :complete-multipart
+                    :value (mk-multipart-op-value n key-count part1-size part2-size part3-size)}))
         abort-gen (fn [_ _]
-                    {:type :invoke :f :abort-multipart :value (mk-val (swap! seq-id inc))})
+                    {:type :invoke :f :abort-multipart
+                     :value (mk-multipart-op-value (swap! seq-id inc) key-count part1-size part2-size part3-size)})
+        race-gen (fn [_ _]
+                   (let [n (swap! seq-id inc)]
+                     {:type :invoke
+                      :f :race-abort-complete
+                      :value (mk-multipart-op-value n key-count part1-size part2-size part3-size)}))
         get-gen (fn [_ _]
                   {:type :invoke
                    :f :get-object
                    :value {:key (str "mp-" (rand-int key-count))}})
-        final-gen (map (fn [i]
-                         (gen/each-node
-                          (gen/once {:type :invoke :f :final-get :value {:key (str "mp-" i)}})))
-                       (range key-count))]
-    {:client (MultipartClient. nil (:bucket opts))
-     :generator (gen/mix [mp-gen mp-gen abort-gen get-gen get-gen])
+        final-gen (concat
+                   (map (fn [i] (gen/each-node (gen/once {:type :invoke :f :final-get :value {:key (str "mp-" i)}})))
+                        (range key-count))
+                   [{:type :invoke :f :final-list-uploads}])]
+    {:client (MultipartClient. nil (:bucket opts) pending-aborts)
+     :generator (gen/mix [mp-gen mp-gen abort-gen race-gen get-gen get-gen])
      :final-generator final-gen
-     :checker (rcheck/multipart-checker)}))
+     :checker (rcheck/multipart-checker {:require-list-uploads? true})}))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Read-After-Write & Cross-Node ListObjectsV2 Convergence Workload
@@ -521,37 +628,38 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
-    (case (:f op)
-      :put
-      (let [{:keys [key body]} (:value op)]
+  (invoke! [_ test op]
+    (binding [s3/*sse* (s3/sse-spec test)]
+      (case (:f op)
+        :put
+        (let [{:keys [key body]} (:value op)]
+          (try
+            (let [{:keys [sha256 etag]} (s3/put-object! conn bucket key body)]
+              (assoc op :type :ok :value {:key key :sha256 sha256 :etag etag}))
+            (catch Throwable e
+              (handle-write-err op e))))
+
+        :delete
+        (let [{:keys [key]} (:value op)]
+          (try
+            (s3/delete-object! conn bucket key)
+            (assoc op :type :ok :value {:key key})
+            (catch Throwable e
+              (handle-write-err op e))))
+
+        :mid-list
         (try
-          (let [{:keys [sha256 etag]} (s3/put-object! conn bucket key body)]
-            (assoc op :type :ok :value {:key key :sha256 sha256 :etag etag}))
+          (let [items (s3/list-objects! conn bucket :prefix "list-")]
+            (assoc op :type :ok :value {:count (count items)}))
           (catch Throwable e
-            (handle-write-err op e))))
+            (handle-read-err op e)))
 
-      :delete
-      (let [{:keys [key]} (:value op)]
+        :final-list
         (try
-          (s3/delete-object! conn bucket key)
-          (assoc op :type :ok :value {:key key})
+          (let [items (s3/list-objects! conn bucket :prefix "list-")]
+            (assoc op :type :ok :value items))
           (catch Throwable e
-            (handle-write-err op e))))
-
-      :mid-list
-      (try
-        (let [items (s3/list-objects! conn bucket :prefix "list-")]
-          (assoc op :type :ok :value {:count (count items)}))
-        (catch Throwable e
-          (handle-read-err op e)))
-
-      :final-list
-      (try
-        (let [items (s3/list-objects! conn bucket :prefix "list-")]
-          (assoc op :type :ok :value items))
-        (catch Throwable e
-          (handle-read-err op e)))))
+            (handle-read-err op e))))))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
@@ -579,12 +687,86 @@
      :final-generator (gen/each-node (gen/once {:type :invoke :f :final-list}))
      :checker (rcheck/list-consistency-checker)}))
 
+(defn rolling-upgrade-nemesis
+  "Performs sequential node-by-node rolling binary upgrades (`OLD -> NEW`) and
+  live rollbacks (`NEW -> OLD`) across the active RustFS cluster."
+  []
+  (reify
+    nemesis/Reflection
+    (fs [_] #{:rolling-upgrade-wave :rolling-rollback-wave})
+
+    nemesis/Nemesis
+    (setup! [this _test] this)
+
+    (invoke! [_ test op]
+      (let [from-bin (some-> (:upgrade-from-binary test) str/trim not-empty)
+            to-bin (some-> (:upgrade-to-binary test) str/trim not-empty)]
+        (if-not (and from-bin to-bin)
+          (assoc op :value {:unconfigured? true
+                            :reason "pass --upgrade-from-binary and --upgrade-to-binary"})
+          (let [forward? (= :rolling-upgrade-wave (:f op))
+                [source target] (if forward? [from-bin to-bin] [to-bin from-bin])
+                from (rdb/binary-sha256 source)
+                to (rdb/binary-sha256 target)
+                nodes (rdb/active-cluster-nodes test)]
+            (if (= from to)
+              (assoc op :value {:unconfigured? true :reason :identical-binaries})
+              (loop [[node & more] nodes, upgraded []]
+                (if node
+                  (let [result (try (rdb/deploy-binary-and-restart! test node target from to)
+                                    (catch Exception e {:node node :error (.getMessage e)}))]
+                    (if (:error result)
+                      (assoc op :value {:failed-nodes [result] :upgraded-nodes upgraded})
+                      (recur more (conj upgraded node))))
+                  (assoc op :value {:from from :to to :upgraded-nodes upgraded
+                                    :completed? (boolean (seq upgraded))}))))))))
+
+    (teardown! [_ _test])))
+
+(defn rolling-upgrade-nemesis-package
+  [opts]
+  (let [interval (max 10 (long (:nemesis-interval opts 15)))]
+    {:nemesis (rolling-upgrade-nemesis)
+     :generator (->> (cycle [{:type :info :f :rolling-upgrade-wave}
+                             {:type :info :f :rolling-rollback-wave}])
+                     (gen/stagger interval))
+     :perf #{{:name "rolling-upgrade"
+              :start #{:rolling-upgrade-wave}
+              :stop #{:rolling-rollback-wave}
+              :color "#2563EB"}}}))
+
+(defrecord RollingUpgradeClient [register multipart]
+  client/Client
+  (open! [this test node]
+    (assoc this :register (client/open! register test node)
+                :multipart (client/open! multipart test node)))
+  (setup! [_ test] (client/setup! register test))
+  (invoke! [_ test op]
+    (client/invoke! (if (#{:read :write :delete :cas} (:f op)) register multipart) test op))
+  (teardown! [_ test] (client/teardown! register test))
+  (close! [_ test]
+    (try (client/close! register test) (finally (client/close! multipart test)))))
+
+(defn rolling-upgrade-workload [opts]
+  (let [register (register-workload opts)
+        multipart (multipart-workload opts)]
+    {:client (->RollingUpgradeClient (:client register) (:client multipart))
+     :warmup-generator (:warmup-generator register)
+     :generator (gen/mix [(:generator register) (:generator multipart)])
+     :final-generator (:final-generator multipart)
+     :nemesis-package (rolling-upgrade-nemesis-package opts)
+     :checker (checker/compose
+               {:register (rcheck/filtered-register-checker (:checker register))
+                :multipart (:checker multipart)
+                :rolling-upgrade (rcheck/rolling-upgrade-checker)})}))
+
 (def core-workloads
   {:register register-workload
    :append append-workload
    :versioned versioned-workload
    :multipart multipart-workload
-   :list list-workload})
+   :list list-workload
+   :rolling-upgrade rolling-upgrade-workload})
 
 (def storage-workloads stwork/storage-workloads)
 
