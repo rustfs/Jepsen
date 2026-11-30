@@ -18,7 +18,8 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 41 (count workloads/workloads)))
+  (is (= 61 (count workloads/workloads)))
+  (is (= 20 (count workloads/gap-workloads)))
   (is (= 5 (count workloads/core-workloads)))
   (is (= 6 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
@@ -370,12 +371,17 @@
 
   (testing "#18 quota rejects over-limit HARD bucket and FIFO WORM eviction"
     (let [chk (ec/quota-checker)
-          good (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}])
+          good (mk-history [{:process 0 :type :ok :f :quota-concurrency :value {:attempts 8 :ok 8 :timeouts 0}}
+                            {:process 0 :type :ok :f :quota-release :value {:deleted-bytes 200 :bucket "b" :mode :hard :live-bytes 0 :limit-bytes 1000 :payload-bytes 8 :leaked-bytes 0 :put-ok? true}}
+                            {:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}])
           over (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 1200 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}])
           worm (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :fifo :used-bytes 900 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? true}}])]
       (is (true? (:valid? (checker/check chk nil good {}))))
       (is (false? (:valid? (checker/check chk nil over {}))))
-      (is (false? (:valid? (checker/check chk nil worm {}))))))
+      (is (false? (:valid? (checker/check chk nil worm {}))))
+      (let [release-missing (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}
+                                         {:process 0 :type :ok :f :quota-release :value {:unconfigured? true :reason :quota-stats-unavailable}}])]
+        (is (= :unknown (:valid? (checker/check chk nil release-missing {})))))))
 
   (testing "#19 on-demand-migration rejects tombstone resurrection and shadow clobber"
     (let [chk (ec/on-demand-migration-checker)
@@ -525,3 +531,15 @@
         (client/teardown! c1 opts)
         (client/teardown! c2 opts)
         (is (= 1 @stop-calls))))))
+
+(deftest quota-burst-puts-overlap
+  (let [opts {:nodes ["n1"] :bucket "q" :s3-port 9000}
+        c (:client (ew/quota-workload opts))
+        arrived (java.util.concurrent.CountDownLatch. 8)]
+    (with-redefs [s3/put-object! (fn [& _]
+                                   (.countDown arrived)
+                                   (when-not (.await arrived 2 java.util.concurrent.TimeUnit/SECONDS)
+                                     (throw (ex-info "PUTs did not overlap" {}))))]
+      (let [result (client/invoke! c opts {:type :invoke :f :quota-concurrency})]
+        (is (= 8 (get-in result [:value :ok])))
+        (is (= 0 (get-in result [:value :timeouts])))))))
