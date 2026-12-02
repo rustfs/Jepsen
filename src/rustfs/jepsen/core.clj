@@ -56,7 +56,7 @@
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
 
-   ["-w" "--workload NAME" "Workload to execute (5 core + 6 storage + 19 enterprise + 9 scanner + 2 composite + 10 advanced = 51 workloads)."
+   ["-w" "--workload NAME" "Named workload to execute."
     :default :register
     :parse-fn keyword
     :validate [rwork/workloads (str "Must be one of: " (str/join ", " (sort (map name (keys rwork/workloads)))))]]
@@ -66,11 +66,11 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be at least 1."]]
 
-   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, all)."
+   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, all)."
     :default :core
     :parse-fn keyword
-    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :all}
-               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, all."]]
+    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :identity-encryption :all}
+               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, all."]]
 
    [nil "--faults LIST" (str "Comma-separated nemesis faults ("
                              (str/join "," (sort (map name rnem/supported-faults)))
@@ -204,6 +204,16 @@
    [nil "--migration-fixture-sha256 HEX" "Expected SHA-256 of the source-only migration fixture."
     :validate [#(re-matches #"[0-9a-f]{64}" %) "Must be a lowercase SHA-256 digest."]]
 
+   [nil "--oidc-advertise-host HOST" "Hostname of the Jepsen control machine reachable from RustFS nodes for OIDC discovery."
+    :default "control"]
+
+   [nil "--cold-tier-endpoint URL" "External RustFS test tier reached by the Jepsen RustFS nodes using the test credentials."
+    :validate [s3-endpoint? "Use an HTTP or HTTPS origin without a path or embedded credentials."]]
+   [nil "--cold-tier-bucket NAME" "Dedicated bucket on the external RustFS test tier."]
+
+   [nil "--kms-key-id ID" "Configured KMS key ID for the encrypted version history workloads."
+    :validate [#(not (str/blank? %)) "Use a nonempty KMS key ID."]]
+
    [nil "--transition-storage-class CLASS" "Expected storage class of a preconfigured lifecycle transition."]
 
    ["-r" "--rate HZ" "Target client request rate in operations per second."
@@ -261,7 +271,7 @@
         ;; client threads are waiting for their current requests to complete.
         during-gen (if-let [nem-gen (:generator nem-pkg)]
                      (gen/nemesis (gen/time-limit (:time-limit opts') nem-gen) client-gen)
-                     client-gen)
+                     (gen/clients client-gen))
         recovery-gen (gen/phases
                       (gen/log "Healing all nemesis faults")
                       (when-let [final-nem (:final-generator nem-pkg)]
@@ -296,6 +306,7 @@
                                :timeline (timeline/html)
                                :workload (:checker workload)})
                     :generator full-gen}
+             (:db-fixture workload) (assoc :workload-db-fixture (:db-fixture workload))
              (:db-env workload) (assoc :workload-db-env (:db-env workload))
              (:silent-bitrot-buckets workload) (assoc :silent-bitrot-buckets (:silent-bitrot-buckets workload))))))
 
@@ -311,6 +322,7 @@
                    :composite (sort (keys rwork/composite-workloads))
                    :upgrade (sort (keys rwork/upgrade-workloads))
                    :advanced (sort (keys rwork/advanced-workloads))
+                   :identity-encryption (sort (keys rwork/identity-and-encryption-workloads))
                    :all (sort (keys rwork/workloads)))]
     (for [w selected]
       (rustfs-test (assoc opts :workload w)))))

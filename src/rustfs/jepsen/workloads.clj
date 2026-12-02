@@ -14,6 +14,8 @@
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
             [rustfs.jepsen.enterprise-workloads :as ework]
+            [rustfs.jepsen.encrypted-versions :as enc]
+            [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-all-in-one :as saio]
             [rustfs.jepsen.scanner-workloads :as swork]
@@ -591,6 +593,11 @@
 
 (def enterprise-workloads ework/enterprise-workloads)
 
+(def identity-and-encryption-workloads
+  {:encrypted-version-history (partial enc/workload false)
+   :encrypted-tier-history (partial enc/workload true)
+   :oidc-jwks-rotation oidc-rotation/workload})
+
 (def scanner-workloads
   (merge swork/scanner-workloads saio/scanner-all-in-one-workloads))
 
@@ -609,4 +616,5 @@
 (def advanced-workloads awork/advanced-workloads)
 
 (def workloads
-  (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads advanced-workloads))
+  (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads advanced-workloads
+         identity-and-encryption-workloads))

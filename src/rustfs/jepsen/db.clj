@@ -334,6 +334,8 @@
   (reify
     db/DB
     (setup! [_ test node]
+      (when-let [fixture (:workload-db-fixture test)]
+        (db/setup! fixture test node))
       (c/su
        (install-release! test)
        (prepare-drives! test)
@@ -343,6 +345,8 @@
         (wait-ready! test node)))
 
     (teardown! [_ test node]
+      (when-let [fixture (:workload-db-fixture test)]
+        (db/teardown! fixture test node))
       (c/su
        (stop-node! test node)
        (let [drives (:drives-per-node (get topo/topologies (:topology test)))]

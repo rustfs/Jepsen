@@ -1,6 +1,16 @@
 # RustFS Jepsen workload coverage
 
-The suite registers 51 workloads across core (5), storage (6), enterprise (19), scanner (9), composite (2), and advanced/upgrade (10) checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
+The suite registers 54 workloads across core (5), storage (6), enterprise (19), scanner (9), composite (2), advanced/upgrade (10), and identity/encryption (3) checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
+
+## Identity and encryption histories (`--suite identity-encryption`)
+
+| Workload | Required observations |
+|---|---|
+| `encrypted-version-history` | Two acknowledged SSE-KMS versions, a load sample, and exact full/range/current reads on every configured node after recovery. |
+| `encrypted-tier-history` | The old version is observed on the named remote tier before overwrite, the transition is retried, and post-recovery historical reads still return those bytes. |
+| `oidc-jwks-rotation` | Per-node issuance checks across JWKS rotation, discovery outage and recovery. |
+
+See [encrypted history requirements](encrypted-history.md) and [OIDC rotation](oidc-rotation.md).
 
 ## Core Workloads (`--suite core`)
 
