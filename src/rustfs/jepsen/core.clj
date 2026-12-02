@@ -271,7 +271,7 @@
         ;; client threads are waiting for their current requests to complete.
         during-gen (if-let [nem-gen (:generator nem-pkg)]
                      (gen/nemesis (gen/time-limit (:time-limit opts') nem-gen) client-gen)
-                     client-gen)
+                     (gen/clients client-gen))
         recovery-gen (gen/phases
                       (gen/log "Healing all nemesis faults")
                       (when-let [final-nem (:final-generator nem-pkg)]

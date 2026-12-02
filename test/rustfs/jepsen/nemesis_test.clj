@@ -45,6 +45,16 @@
       (is (= :started (db/start! (rdb/db) {} "n2")))
       (is (= ["n2"] @started)))))
 
+(deftest no-fault-load-only-uses-client-workers
+  (let [opts {:workload :register :topology :3x2 :host-template "n%d" :pools 1
+              :nodes ["n1" "n2" "n3"] :rate 20 :time-limit 3 :faults #{}}
+        complete (fn [_ op] (-> op (assoc :type :ok) (update :time + 1000000000)))]
+    (with-redefs [workloads/workloads {:register (constantly {:generator (gen/repeat {:type :invoke :f :read})})}]
+      (let [test (core/rustfs-test opts)
+            ops (gtest/invocations (gtest/simulate test gtest/default-context (:generator test) complete))]
+        (is (< 2 (count ops)))
+        (is (every? (comp number? :process) ops))))))
+
 (deftest a-late-fault-does-not-end-the-client-window-early
   (let [opts {:workload :register :topology :3x2 :host-template "n%d" :pools 1
               :nodes ["n1" "n2" "n3"] :rate 20 :time-limit 5 :faults #{:partition}}
