@@ -255,3 +255,30 @@
               (admin/close-http-client! http))))
         (finally
           (.stop srv 0))))))
+
+(deftest encrypted-version-round-trip-uses-the-version-query-and-response-headers
+  (with-s3-server
+    (fn [exchange req _]
+      (let [^HttpExchange exchange exchange
+            headers (.getResponseHeaders exchange)
+            partial? (some? (get-in req [:headers "range"]))
+            body (.getBytes (if partial? "bc" "abcd") StandardCharsets/UTF_8)]
+        (doseq [[k v] {"x-amz-version-id" "historical-1" "x-amz-server-side-encryption" "aws:kms"
+                       "x-amz-server-side-encryption-aws-kms-key-id" "key-1"}] (.set headers k v))
+        (if (= "PUT" (:method req))
+          (.sendResponseHeaders exchange 200 -1)
+          (do (when partial? (.set headers "Content-Range" "bytes 1-2/4"))
+              (.sendResponseHeaders exchange (if partial? 206 200) (alength body))
+              (with-open [out (.getResponseBody exchange)] (.write out body))))))
+    (fn [client seen]
+      (let [p (s3/put-object! client "bucket" "key" "abcd" :kms-key-id "key-1")
+            g (s3/get-object! client "bucket" "key" :version-id "historical-1")
+            r (s3/get-object-range! client "bucket" "key" 1 2 :version-id "historical-1")
+            [put get range-get] @seen]
+        (is (= ["aws:kms"] (get-in put [:headers "x-amz-server-side-encryption"])))
+        (is (= ["key-1"] (get-in put [:headers "x-amz-server-side-encryption-aws-kms-key-id"])))
+        (is (every? #(and (= "historical-1" (:version-id %)) (= "aws:kms" (:encryption %)) (= "key-1" (:kms-key-id %))) [p g r]))
+        (is (= ["versionId=historical-1" "versionId=historical-1"] (mapv :query [get range-get])))
+        (is (= ["bytes=1-2"] (get-in range-get [:headers "range"])))
+        (is (= [(s3/sha256-hex "abcd") (s3/sha256-hex "bc") 206 "bytes 1-2/4"]
+               [(:sha256 g) (:sha256 r) (:status r) (:content-range r)]))))))

@@ -456,13 +456,15 @@
                    :timeout-ms timeout-ms}))
 
 (defn add-s3-tier!
-  "Register a remote S3 cold storage tier via `PUT /rustfs/admin/v3/tier`."
+  "Register a remote S3 or RustFS cold storage tier via `PUT /rustfs/admin/v3/tier`."
   [{:keys [http endpoint tier-name target-endpoint target-bucket prefix target-access-key target-secret-key
-           region access-key secret-key timeout-ms]
-    :or {prefix "cold/" region "us-east-1" timeout-ms 10000}}]
-  (let [body (format (str "{\"type\":\"s3\",\"s3\":{\"name\":\"%s\",\"endpoint\":\"%s\","
+           region access-key secret-key timeout-ms tier-type]
+    :or {prefix "cold/" region "us-east-1" tier-type :s3 timeout-ms 10000}}]
+  (let [provider (case tier-type :s3 "s3" :rustfs "rustfs")
+        body (format (str "{\"type\":\"%s\",\"%s\":{\"name\":\"%s\",\"endpoint\":\"%s\","
                           "\"accessKey\":\"%s\",\"secretKey\":\"%s\",\"bucket\":\"%s\","
                           "\"prefix\":\"%s\",\"region\":\"%s\"}}")
+                     provider provider
                      (json-escape tier-name)
                      (json-escape target-endpoint)
                      (json-escape target-access-key)

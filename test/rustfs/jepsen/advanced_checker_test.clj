@@ -36,7 +36,9 @@
                    :bucket "test-bkt" :s3-port 9000 :access-key "k" :secret-key "s"}]
     (is (= 1 (count (core/all-tests (assoc base-opts :suite :upgrade)))))
     (is (= 10 (count (core/all-tests (assoc base-opts :suite :advanced)))))
-    (is (= 51 (count (core/all-tests (assoc base-opts :suite :all)))))))
+    (is (= (set (keys workloads/workloads)) (set (map :workload (core/all-tests (assoc base-opts :suite :all))))))
+    (is (= #{:encrypted-version-history :encrypted-tier-history :oidc-jwks-rotation}
+           (set (map :workload (core/all-tests (assoc base-opts :suite :identity-encryption))))))))
 
 (deftest extract-held-unverified-legacy-count-test
   (testing "returns nil on non-2xx or unrelated payloads (anti-vacuous)"

@@ -334,18 +334,23 @@
 (defn put-object!
   "Put UTF-8 string or byte-array `body` at `bucket`/`key` with optional
   `if-match` or `if-none-match` conditional headers."
-  [^S3Client client bucket key body & {:keys [if-match if-none-match]}]
+  [^S3Client client bucket key body & {:keys [if-match if-none-match kms-key-id]}]
   (let [bytes (if (bytes? body)
                 body
                 (.getBytes (str body) StandardCharsets/UTF_8))
         b (-> (PutObjectRequest/builder)
               (.bucket bucket)
               (.key key))
+        _ (when kms-key-id
+            (.serverSideEncryption b "aws:kms")
+            (.ssekmsKeyId b ^String kms-key-id))
         _ (when if-match (.ifMatch b if-match))
         _ (when if-none-match (.ifNoneMatch b if-none-match))
         resp (.putObject client (.build b) (RequestBody/fromBytes bytes))]
     {:etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
+     :encryption (.serverSideEncryptionAsString resp)
+     :kms-key-id (.ssekmsKeyId resp)
      :sha256 (sha256-hex bytes)}))
 
 (defn get-object!
@@ -363,6 +368,10 @@
      :bytes raw
      :etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
+     :encryption (.serverSideEncryptionAsString resp)
+     :kms-key-id (.ssekmsKeyId resp)
+     :length (alength raw)
+     :status (.statusCode (.sdkHttpResponse resp))
      :storage-class (.storageClassAsString resp)
      :sha256 (sha256-hex raw)}))
 
@@ -637,6 +646,10 @@
      :etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
      :content-range (.contentRange resp)
+     :status (.statusCode (.sdkHttpResponse resp))
+     :encryption (.serverSideEncryptionAsString resp)
+     :kms-key-id (.ssekmsKeyId resp)
+     :storage-class (.storageClassAsString resp)
      :sha256 (sha256-hex raw)}))
 
 (defn get-object-retention!
