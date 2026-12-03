@@ -94,7 +94,7 @@
     (assoc opts :expansion-gate? true :expansion-policy (expansion/policy topology expansion-scenario))))
 
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, dual-3x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, 4x8, dual-3x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
@@ -312,16 +312,21 @@
                                  expand-single? 1
                                  :else pools))
         dynamic-env-atom (atom {})
-        nodes (topo/resolve-nodes (:nodes opts) (:topology opts) (:host-template opts) pools)
+        nodes (if expansion?
+                (topo/resolve-node-count (:nodes opts)
+                                         (expansion/required-nodes (:topology opts) (:expansion-scenario opts))
+                                         (:host-template opts))
+                (topo/resolve-nodes (:nodes opts) (:topology opts) (:host-template opts) pools))
         db-impl (rdb/db)
         opts' (cond-> (assoc opts
-                            :pools pools
-                            :active-pools-atom active-pools-atom
-                            :dynamic-env-atom dynamic-env-atom
-                            :nodes nodes
-                            :db db-impl)
+                             :pools pools
+                             :active-pools-atom active-pools-atom
+                             :dynamic-env-atom dynamic-env-atom
+                             :nodes nodes
+                             :db db-impl)
                 expansion?
-                (assoc :active-expansion-nodes
+                (assoc :node-drives (expansion/node-drives-map nodes (:topology opts) (:expansion-scenario opts))
+                       :active-expansion-nodes
                        (atom (if (pos? @active-pools-atom)
                                (subvec nodes 0 (:nodes (topo/topologies (:topology opts))))
                                []))))

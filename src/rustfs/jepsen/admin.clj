@@ -215,6 +215,7 @@
    :pool-maintenance-exit   "/rustfs/admin/v3/pools/maintenance/exit"
    :pool-config-check       "/rustfs/admin/v3/pools/config/check"
    :pool-preflight          "/rustfs/admin/v3/pools/preflight"
+   :pool-reload             "/rustfs/admin/v3/pools/reload"
    :pool-decommission-start "/rustfs/admin/v3/pools/decommission"
    :pool-cancel             "/rustfs/admin/v3/pools/cancel"
    :pool-clear              "/rustfs/admin/v3/pools/clear"
@@ -1202,6 +1203,54 @@
           :else
           (throw (ex-info "Failed to start RustFS pool rebalance."
                           {:path path :status (:status resp) :body (:body resp)})))))))
+
+(defn rebalance-status!
+  "Fetch `GET /rustfs/admin/v3/rebalance/status`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 10000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:rebalance-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn stop-pool-rebalance!
+  "Trigger `POST /rustfs/admin/v3/rebalance/stop`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 15000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "POST"
+                   :path (:rebalance-stop paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn cancel-pool-decommission!
+  "Trigger `POST /rustfs/admin/v3/pools/cancel?pool=<pool-id>&by-id=true`."
+  [{:keys [http endpoint pool-id access-key secret-key timeout-ms]
+    :or {pool-id 0 timeout-ms 15000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "POST"
+                   :path (format "%s?pool=%d&by-id=true" (:pool-cancel paths) (long pool-id))
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn clear-pool-decommission!
+  "Trigger `POST /rustfs/admin/v3/pools/clear?pool=<pool-id>&by-id=true`."
+  [{:keys [http endpoint pool-id access-key secret-key timeout-ms]
+    :or {pool-id 0 timeout-ms 15000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "POST"
+                   :path (format "%s?pool=%d&by-id=true" (:pool-clear paths) (long pool-id))
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
 
 (defn health-cluster!
   "Probe `/minio/health/cluster` (or `/minio/health/cluster/read` when `:read? true`)."

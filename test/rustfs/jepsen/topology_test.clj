@@ -9,9 +9,24 @@
       (is (= 4 (:nodes s)))
       (is (= 4 (:drives-per-node s)))
       (is (= 16 (:drives s)))
+      (is (= 1 (:set-count s)))
+      (is (= 16 (:set-size s)))
       (is (= 4 (:parity s)))
       (is (= 12 (:read-quorum s)))
       (is (= 12 (:write-quorum s)))
+      (is (true? (:survives-one-node-loss? s)))))
+
+  (testing "4x8 multi-set topology matches RustFS 32-drive 2x16 EC:4 quorums"
+    (let [s (:4x8 topo/topologies)]
+      (is (= 4 (:nodes s)))
+      (is (= 8 (:drives-per-node s)))
+      (is (= 32 (:drives s)))
+      (is (= 2 (:set-count s)))
+      (is (= 16 (:set-size s)))
+      (is (= 4 (:parity s)))
+      (is (= 12 (:read-quorum s)))
+      (is (= 12 (:write-quorum s)))
+      (is (= 1 (:max-tolerable-node-faults s)))
       (is (true? (:survives-one-node-loss? s)))))
 
   (testing "3x2 topology matches RustFS 6-drive EC:3 quorums (W=4 prevents split-brain)"
@@ -54,8 +69,16 @@
       (is (true? (:survives-one-node-loss? s))))))
 
 (deftest volumes-ellipsis-expansion-test
+  (is (= "http://n1:9000/var/lib/rustfs/data{1...1}"
+         (topo/volumes-arg ["n1"] :1x1 9000)))
+  (is (= "http://n1:9000/var/lib/rustfs/data{1...1} http://n2:9000/var/lib/rustfs/data{1...1}"
+         (topo/volumes-arg ["n1" "n2"] :1x1 9000 2)))
   (is (= "http://n{1...4}:9000/var/lib/rustfs/data{1...4}"
          (topo/volumes-arg ["n1" "n2" "n3" "n4"] :4x4 9000)))
+  (is (= "http://n{1...4}:9000/var/lib/rustfs/data{1...8}"
+         (topo/volumes-arg ["n1" "n2" "n3" "n4"] :4x8 9000)))
+  (is (= ["n1" "n2" "n3"]
+         (topo/resolve-node-count topo/default-jepsen-nodes 3 "n%d")))
   (is (= "http://n{1...3}.jepsen.local:9000/var/lib/rustfs/data{1...2}"
          (topo/volumes-arg ["n1.jepsen.local" "n2.jepsen.local" "n3.jepsen.local"] :3x2 9000)))
   (is (= "http://n{1...3}:9000/var/lib/rustfs/data1"

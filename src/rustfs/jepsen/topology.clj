@@ -8,11 +8,12 @@
     - write_quorum: data + 1 if data == parity else data
 
   Supported topologies:
-    - :4x4      -> 4 nodes x 4 drives = 16 drives (EC:4, data=12, R=12, W=12)
-    - :3x2      -> 3 nodes x 2 drives =  6 drives (EC:3, data=3,  R=3,  W=4)
-    - :4x2      -> 4 nodes x 2 drives =  8 drives (EC:4, data=4,  R=4,  W=5)
-    - :3x1      -> 3 nodes x 1 drive  =  3 drives (EC:1, data=2,  R=2,  W=2)
-    - :4x1      -> 4 nodes x 1 drive  =  4 drives (EC:2, data=2,  R=2,  W=3)
+    - :4x8      -> 4 nodes x 8 drives = 32 drives (2 sets x 16, EC:4, data=12, R=12, W=12)
+    - :4x4      -> 4 nodes x 4 drives = 16 drives (1 set  x 16, EC:4, data=12, R=12, W=12)
+    - :3x2      -> 3 nodes x 2 drives =  6 drives (1 set  x  6, EC:3, data=3,  R=3,  W=4)
+    - :4x2      -> 4 nodes x 2 drives =  8 drives (1 set  x  8, EC:4, data=4,  R=4,  W=5)
+    - :3x1      -> 3 nodes x 1 drive  =  3 drives (1 set  x  3, EC:1, data=2,  R=2,  W=2)
+    - :4x1      -> 4 nodes x 1 drive  =  4 drives (1 set  x  4, EC:2, data=2,  R=2,  W=3)
     - :dual-3x2 -> 2 independent 3x2 sites (Site A a1..a3 x 2 + Site B b1..b3 x 2,
                    EC:3 per site, R=3, W=4) for self-contained site & bucket replication"
   (:require [clojure.string :as str]))
@@ -38,37 +39,53 @@
     (<= drive-count 7) 3
     :else 4))
 
+(defn default-set-size
+  "Compute RustFS's default erasure-set stripe width `W` for `total` drives.
+  Single sets span up to 16 drives; larger pools partition evenly into sets of
+  at most 16 drives (e.g., 32 drives -> 2 sets x 16)."
+  [total]
+  (if (<= total 16)
+    total
+    (or (first (filter #(zero? (mod total %)) (range 16 3 -1)))
+        total)))
+
 (defn topology-spec
   "Compute a complete topology map from node count and drives per node."
   [kw nodes drives-per-node summary]
   (let [total (* nodes drives-per-node)
-        parity (default-parity-count total)
-        data (- total parity)
+        set-size (default-set-size total)
+        set-count (quot total set-size)
+        parity (default-parity-count set-size)
+        data (- set-size parity)
         read-q data
-        write-q (if (= data parity) (inc data) data)]
+        write-q (if (= data parity) (inc data) data)
+        per-node-per-set (max 1 (quot set-size nodes))]
     {:id kw
      :nodes nodes
      :drives-per-node drives-per-node
      :drives total
-     :set-size total
+     :set-count set-count
+     :set-size set-size
      :parity parity
      :data-shards data
      :read-quorum read-q
      :write-quorum write-q
      :lock-quorum (inc (quot nodes 2))
      :max-tolerable-drive-faults parity
-     :max-tolerable-node-faults (quot (- total write-q) drives-per-node)
-     :survives-one-node-loss? (>= (- total drives-per-node) write-q)
+     :max-tolerable-node-faults (quot (- set-size write-q) per-node-per-set)
+     :survives-one-node-loss? (>= (- set-size per-node-per-set) write-q)
      :summary summary}))
 
 (def topologies
-  {:1x1 (topology-spec :1x1 1 1 "Standalone SNSD (no erasure coding).")
+  {:1x1 (topology-spec :1x1 1 1 "Single-node single-drive pool (1 drive, W=1, EC:0).")
    :1x2 (topology-spec :1x2 1 2 "Single-node erasure pool (2 drives, EC:1).")
    :1x4 (topology-spec :1x4 1 4 "Single-node erasure pool (4 drives, EC:2).")
    :2x2 (topology-spec :2x2 2 2 "Two-node erasure pool (4 drives, EC:2, R=2, W=3).")
    :2x4 (topology-spec :2x4 2 4 "Two-node erasure pool (8 drives, default EC:4).")
    :4x4 (topology-spec :4x4 4 4
-                       "4x4 (16 drives, EC:4, R=12, W=12): tolerates 1 full node loss; 2-2 split halts writes safely.")
+                       "4x4 (16 drives, 1x16, EC:4, R=12, W=12): tolerates 1 full node loss; 2-2 split halts writes safely.")
+   :4x8 (topology-spec :4x8 4 8
+                       "4x8 (32 drives, 2x16, EC:4, R=12, W=12): two 16-drive erasure sets; matches 4x4 stripe width W=16.")
    :3x2 (topology-spec :3x2 3 2
                        "3x2 (6 drives, EC:3, R=3, W=4): 2-node majority (4 drives) retains R/W quorum; isolated node cannot read or write.")
    :4x2 (topology-spec :4x2 4 2
@@ -233,6 +250,24 @@
        (let [total-nodes (* (:nodes spec 0) pools)]
          (mapv #(format host-template %) (range 1 (inc total-nodes))))))))
 
+(defn resolve-node-count
+  "Resolve an explicit node count (used by variable-shape multi-pool expansion
+  plans such as 1x4 + 2x2 = 3 nodes or 4x4 + 4x8 = 8 nodes)."
+  [requested expected host-template]
+  (let [names (mapv node-name requested)]
+    (cond
+      (= names default-jepsen-nodes)
+      (mapv #(format host-template %) (range 1 (inc expected)))
+
+      (>= (count names) expected)
+      (vec (take expected names))
+
+      :else
+      (throw (ex-info "Requested node count is smaller than the scenario requirement."
+                      {:expected expected
+                       :actual (count names)
+                       :nodes names})))))
+
 (defn resolve-nodes
   "Use explicit `-n` nodes when they match `topology * pools`; replace Jepsen's
   untouched default 5-node list with the canonical hostnames."
@@ -307,11 +342,9 @@
      (when-not (= (count nodes) expected)
        (throw (ex-info "Node count mismatch when building RUSTFS_VOLUMES."
                        {:topology topology :pools pools :expected expected :actual (count nodes)})))
-     (if (and (= :1x1 topology) (= 1 pools))
-       (data-dir 1)
-       (->> (partition per-pool nodes)
-            (map #(single-pool-ellipsis % spec port))
-            (str/join " "))))))
+     (->> (partition per-pool nodes)
+          (map #(single-pool-ellipsis % spec port))
+          (str/join " ")))))
 
 (defn site-volumes-arg
   "Build `RUSTFS_VOLUMES` for `node-or-site` (`:site-a`, `:site-b`, or a node name).

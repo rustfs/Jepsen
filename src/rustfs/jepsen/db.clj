@@ -82,18 +82,28 @@
             (c/exec :rm :-rf tmp))))
       (info "Installed RustFS" version arch "to" binary-path))))
 
+(defn node-drives
+  "Number of data drives expected on `node`, supporting variable-shape multi-pool
+  scenarios (such as 4x4 + 4x8 or 1x4 + 2x2) via `:node-drives`."
+  [test node]
+  (or (when (some? node)
+        (get (:node-drives test) (topo/node-name node)))
+      (:drives-per-node (get topo/topologies (:topology test)))))
+
 (defn prepare-drives!
-  [test]
-  (let [drives (:drives-per-node (get topo/topologies (:topology test)))]
-    (c/exec :id :-u daemon-user (c/lit "||")
-            :useradd :--system :--no-create-home :--shell "/usr/sbin/nologin" daemon-user)
-    (c/exec :install :-d :-o daemon-user :-m "0755"
-            "/var/log/rustfs" "/var/lib/rustfs" runtime-dir)
-    (c/exec :rm :-f log-file)
-    (doseq [i (range 1 (inc drives))]
-      (let [dir (topo/data-dir i)]
-        (c/exec :install :-d :-o daemon-user :-m "0755" dir)
-        (c/exec :find dir :-mindepth 1 :-delete)))))
+  ([test]
+   (prepare-drives! test nil))
+  ([test node]
+   (let [drives (node-drives test node)]
+     (c/exec :id :-u daemon-user (c/lit "||")
+             :useradd :--system :--no-create-home :--shell "/usr/sbin/nologin" daemon-user)
+     (c/exec :install :-d :-o daemon-user :-m "0755"
+             "/var/log/rustfs" "/var/lib/rustfs" runtime-dir)
+     (c/exec :rm :-f log-file)
+     (doseq [i (range 1 (inc drives))]
+       (let [dir (topo/data-dir i)]
+         (c/exec :install :-d :-o daemon-user :-m "0755" dir)
+         (c/exec :find dir :-mindepth 1 :-delete))))))
 
 (defn write-credentials!
   [test]
@@ -121,11 +131,13 @@
 
 (defn data-device-ids!
   "GNU `stat` device id (`st_dev`) for each topology data directory."
-  [test]
-  (let [drives (:drives-per-node (get topo/topologies (:topology test)))]
-    (mapv (fn [i]
-            (str/trim (str (c/exec :stat :-c "%d" (topo/data-dir i)))))
-          (range 1 (inc drives)))))
+  ([test]
+   (data-device-ids! test nil))
+  ([test node]
+   (let [drives (node-drives test node)]
+     (mapv (fn [i]
+             (str/trim (str (c/exec :stat :-c "%d" (topo/data-dir i)))))
+           (range 1 (inc drives))))))
 
 (defn active-pool-count
   [test]
@@ -257,38 +269,61 @@
     {:pid (parse-long pid)
      :start-ticks (str/trim (c/exec :awk "{print $22}" (str "/proc/" pid "/stat")))}))
 
+(defn expansion-start-spec
+  "Build the expansion-gate daemon launch specification for `node`.
+  Never parses or merges `jepsen-expansion.env` into child environment variables:
+  strips every topology key from `:env`, passes only `RUSTFS_CONFIG_FILE`, and
+  sources `$RUSTFS_CONFIG_FILE` directly on the node before `exec`ing `rustfs server`
+  so every boot/restart genuinely proves RustFS persisted and reloads from disk."
+  [test node bypass?]
+  (let [env (-> (build-node-env test node "" bypass?)
+                (#(apply dissoc % topology-env-keys))
+                (assoc :RUSTFS_CONFIG_FILE expansion-config-file))]
+    {:env env
+     :bin "/bin/sh"
+     :args ["-ec" (str "set -a; . \"$RUSTFS_CONFIG_FILE\"; set +a; exec " binary-path " server")]}))
+
 (defn start-node!
   [test node]
   (let [pools (active-pool-count test)
         active-nodes (active-cluster-nodes test)
-        persisted (when (:expansion-gate? test) (expansion-config!))
-        volumes (or (:RUSTFS_VOLUMES persisted)
-                    (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools))
-        device-ids (data-device-ids! test)
+        expansion-gate? (boolean (:expansion-gate? test))
+        device-ids (data-device-ids! test node)
         bypass? (should-bypass-disk-check? device-ids)
-        _ (when (and (:expansion-gate? test) (not (:expansion-smoke? test))
+        _ (when (and expansion-gate? (not (:expansion-smoke? test))
                      (not= (count device-ids) (count (distinct device-ids))))
             (throw (ex-info "Expansion gate requires independently mounted drives on each node."
-                            {:node node :device-ids device-ids})))
-        final-env (cond-> (build-node-env test node volumes bypass?)
-                    persisted (as-> env (assoc (merge (apply dissoc env topology-env-keys) persisted)
-                                              :RUSTFS_CONFIG_FILE expansion-config-file)))]
+                            {:node node :device-ids device-ids})))]
     (when bypass?
       (info node "data directories share one device; enabling RUSTFS_UNSAFE_BYPASS_DISK_CHECK for this local layout"))
-    (info node "starting rustfs server with pools=" pools
-          (when (topo/dual-site? (:topology test))
-            (str "site=" (name (or (topo/node-site test node) :site-a))))
-          "RUSTFS_VOLUMES=" volumes)
     (write-credentials! test)
-    (c/sudo daemon-user
-      (cu/start-daemon!
-       {:env final-env
-        :logfile log-file
-        :pidfile pid-file
-        :chdir "/var/lib/rustfs"
-        :make-pidfile? true}
-       binary-path
-       "server"))))
+    (if expansion-gate?
+      (let [{:keys [env bin args]} (expansion-start-spec test node bypass?)]
+        (info node "starting rustfs server via RUSTFS_CONFIG_FILE=" expansion-config-file)
+        (c/sudo daemon-user
+          (apply cu/start-daemon!
+                 {:env env
+                  :logfile log-file
+                  :pidfile pid-file
+                  :chdir "/var/lib/rustfs"
+                  :make-pidfile? true}
+                 bin
+                 args)))
+      (let [volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools)
+            final-env (build-node-env test node volumes bypass?)]
+        (info node "starting rustfs server with pools=" pools
+              (when (topo/dual-site? (:topology test))
+                (str "site=" (name (or (topo/node-site test node) :site-a))))
+              "RUSTFS_VOLUMES=" volumes)
+        (c/sudo daemon-user
+          (cu/start-daemon!
+           {:env final-env
+            :logfile log-file
+            :pidfile pid-file
+            :chdir "/var/lib/rustfs"
+            :make-pidfile? true}
+           binary-path
+           "server"))))))
 
 (defn- signal-node!
   [& args]
@@ -403,7 +438,7 @@
         (db/setup! fixture test node))
       (c/su
        (install-release! test)
-       (prepare-drives! test)
+       (prepare-drives! test node)
        (when (:expansion-gate? test)
          (let [topology (:topology test)
                initial (take (:nodes (topo/topologies topology)) (:nodes test))]
@@ -420,7 +455,10 @@
         (db/teardown! fixture test node))
       (c/su
        (stop-node! test node)
-       (let [drives (:drives-per-node (get topo/topologies (:topology test)))]
+       (try (c/exec :chmod "0755" "/var/lib/rustfs") (catch Throwable _))
+       (try (c/exec :chmod "0644" expansion-config-file) (catch Throwable _))
+       (try (c/exec :rm :-f expansion-config-file (str expansion-config-file ".staged")) (catch Throwable _))
+       (let [drives (node-drives test node)]
          (doseq [i (range 1 (inc drives))]
            (let [dir (topo/data-dir i)]
              (try (c/exec :chmod "0755" dir) (catch Throwable _))
