@@ -388,13 +388,14 @@
 
 (defn list-objects!
   "List all keys in `bucket` (optional `prefix`) using paginated ListObjectsV2."
-  [^S3Client client bucket & {:keys [prefix]}]
+  [^S3Client client bucket & {:keys [prefix max-keys]}]
   (loop [token nil
          seen-tokens #{}
          acc []]
     (let [b (-> (ListObjectsV2Request/builder)
                 (.bucket bucket))
           _ (when prefix (.prefix b prefix))
+          _ (when max-keys (.maxKeys b (int max-keys)))
           _ (when token (.continuationToken b token))
           resp (.listObjectsV2 client (.build b))
           page (mapv (fn [obj]
@@ -430,7 +431,7 @@
   ListObjectVersions returns at most 1,000 entries per response. A single page
   drops acknowledged versions once a versioned key is overwritten enough times,
   which the durability checker would report as data loss."
-  [^S3Client client bucket & {:keys [prefix]}]
+  [^S3Client client bucket & {:keys [prefix max-keys] :or {max-keys 1000}}]
   (loop [key-marker nil
          version-marker nil
          seen-markers #{}
@@ -438,7 +439,7 @@
          delete-markers []]
     (let [b (-> (ListObjectVersionsRequest/builder)
                 (.bucket bucket)
-                (.maxKeys (int 1000)))
+                (.maxKeys (int max-keys)))
           _ (when prefix (.prefix b prefix))
           _ (when key-marker (.keyMarker b key-marker))
           _ (when version-marker (.versionIdMarker b version-marker))

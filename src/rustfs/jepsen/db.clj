@@ -24,6 +24,7 @@
 (def access-key-file (str runtime-dir "/access-key"))
 (def secret-key-file (str runtime-dir "/secret-key"))
 (def log-file "/var/log/rustfs/rustfs.log")
+(def expansion-config-file "/var/lib/rustfs/jepsen-expansion.env")
 
 (def release-assets
   "Pinned SHA-256 digests from the official RustFS 1.0.7 GitHub release."
@@ -50,6 +51,11 @@
     (do
       (info "Uploading local RustFS binary" local-bin)
       (c/upload local-bin binary-path)
+      (when-let [expected (:candidate-sha256 test)]
+        (let [actual (first (str/split (c/exec :sha256sum binary-path) #"\s+"))]
+          (when-not (= expected actual)
+            (throw (ex-info "Uploaded RustFS candidate does not match its pinned SHA-256."
+                            {:expected expected :actual actual})))))
       (c/exec :chmod :+x binary-path))
     (let [version (:version test)
           arch (detect-arch!)
@@ -200,13 +206,71 @@
         (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
         (apply-env-layer (:rustfs-env test)))))
 
+(def ^:private topology-env-keys
+  #{:RUSTFS_VOLUMES :RUSTFS_ERASURE_SET_DRIVE_COUNT :RUSTFS_STORAGE_CLASS_STANDARD})
+
+(defn parse-expansion-config
+  "Read the topology keys from the daemon's startup file without executing it."
+  [contents]
+  (let [pairs (keep (fn [line]
+                      (when-let [[_ key quoted bare]
+                                 (re-matches #"(?:export\s+)?([A-Z_]+)\s*=\s*(?:\"([^\"]*)\"|([^\s#]+))\s*" (str/trim line))]
+                        (let [key (keyword key)]
+                          (when (topology-env-keys key) [key (or quoted bare)]))))
+                    (str/split-lines contents))
+        values (into {} pairs)]
+    (when-not (and (= (count values) (count pairs)) (seq (:RUSTFS_VOLUMES values)))
+      (throw (ex-info "Startup configuration is missing volumes or repeats a topology key."
+                      {:keys (mapv first pairs)})))
+    values))
+
+(defn expansion-config!
+  []
+  (parse-expansion-config (c/exec :cat expansion-config-file)))
+
+(defn write-expansion-config!
+  [volumes policy]
+  (let [temporary (str expansion-config-file ".staged")
+        topology-env (assoc policy :RUSTFS_VOLUMES volumes)]
+    (doseq [[key value] topology-env]
+      (when-not (and (topology-env-keys key) (re-matches #"[a-zA-Z0-9:/.,{} _-]+" value))
+        (throw (ex-info "Unsupported fixture startup configuration value." {:key key}))))
+    (c/sudo daemon-user
+      (cu/write-file! (str/join "\n" (for [[key value] (sort-by key topology-env)]
+                                       (str (name key) "=\"" value "\""))) temporary)
+      (c/exec :sync :-f temporary)
+      (c/exec :mv :-f temporary expansion-config-file)
+      (c/exec :sync :-f "/var/lib/rustfs"))))
+
+(defn stage-expansion-config!
+  [test nodes volumes policy]
+  (c/on-nodes test nodes
+              (fn [_ _] (c/su (write-expansion-config! volumes policy)))))
+
+(defn node-process!
+  []
+  (let [pid (str/trim (c/exec :cat pid-file))]
+    (when-not (re-matches #"[1-9][0-9]*" pid)
+      (throw (ex-info "Invalid RustFS PID file." {:pid pid})))
+    {:pid (parse-long pid)
+     :start-ticks (str/trim (c/exec :awk "{print $22}" (str "/proc/" pid "/stat")))}))
+
 (defn start-node!
   [test node]
   (let [pools (active-pool-count test)
         active-nodes (active-cluster-nodes test)
-        volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools)
-        bypass? (should-bypass-disk-check? (data-device-ids! test))
-        final-env (build-node-env test node volumes bypass?)]
+        persisted (when (:expansion-gate? test) (expansion-config!))
+        volumes (or (:RUSTFS_VOLUMES persisted)
+                    (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools))
+        device-ids (data-device-ids! test)
+        bypass? (should-bypass-disk-check? device-ids)
+        _ (when (and (:expansion-gate? test) (not (:expansion-smoke? test))
+                     (not= (count device-ids) (count (distinct device-ids))))
+            (throw (ex-info "Expansion gate requires independently mounted drives on each node."
+                            {:node node :device-ids device-ids})))
+        final-env (cond-> (build-node-env test node volumes bypass?)
+                    persisted (as-> env (assoc (merge (apply dissoc env topology-env-keys) persisted)
+                                              :RUSTFS_CONFIG_FILE expansion-config-file)))]
     (when bypass?
       (info node "data directories share one device; enabling RUSTFS_UNSAFE_BYPASS_DISK_CHECK for this local layout"))
     (info node "starting rustfs server with pools=" pools
@@ -309,7 +373,7 @@
       :env @env-atom})))
 
 (defn expand-cluster-pools!
-  "Live-expand a running single-pool RustFS cluster (`Pool 0`) to `target-pools`
+  "Cold-expand a running single-pool RustFS cluster (`Pool 0`) to `target-pools`
   (`Pool 0 + Pool 1 ...`) by updating `:active-pools-atom`, restarting Pool 0
   nodes alongside newly added pool nodes with multi-pool `RUSTFS_VOLUMES`, and
   waiting for S3 readiness across every node."
@@ -319,10 +383,9 @@
   (let [target-nodes (active-cluster-nodes test)]
     (info "Expanding RustFS cluster to" target-pools "pools across nodes" target-nodes)
     (c/on-nodes test target-nodes
-                (fn [t n]
-                  (c/su
-                   (stop-node! t n)
-                   (start-node! t n))))
+                (fn [t n] (c/su (stop-node! t n))))
+    (c/on-nodes test target-nodes
+                (fn [t n] (c/su (start-node! t n))))
     (c/on-nodes test target-nodes
                 (fn [t n]
                   (wait-ready! t n)))
@@ -339,6 +402,12 @@
       (c/su
        (install-release! test)
        (prepare-drives! test)
+       (when (:expansion-gate? test)
+         (let [topology (:topology test)
+               initial (take (:nodes (topo/topologies topology)) (:nodes test))]
+           (write-expansion-config!
+            (topo/volumes-arg initial topology (:s3-port test) 1)
+            (:expansion-policy test))))
        (when (node-in-active-pools? test node)
          (start-node! test node)))
       (when (node-in-active-pools? test node)
