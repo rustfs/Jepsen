@@ -75,11 +75,7 @@
                    local-binary candidate-sha256 (= 2 (:pools opts))
                    (>= (long (:concurrency opts)) 2)
                    (empty? rustfs-env)
-                   (or (not (#{:width-mismatch :parity-mismatch} expansion-scenario)) (= :3x2 topology))
-                   (or (not (expansion/startup-scenarios expansion-scenario))
-                       (and (= :cold expansion-mode)
-                            (= topology (expansion/startup-scenarios expansion-scenario))))
-                   (or (not= expansion-scenario :inline) (= :hot expansion-mode)))
+                   (expansion/scenario-supported? topology expansion-mode expansion-scenario))
       (throw (ex-info "Expansion gate requires a pinned candidate, two pools, at least two client threads and an explicit supported mode/profile. Geometry and environment are owned by the gate fixture."
                       {:topology topology :mode expansion-mode :scenario expansion-scenario
                        :candidate-pinned? (boolean (and local-binary candidate-sha256))})))
@@ -89,7 +85,7 @@
     (assoc opts :expansion-gate? true :expansion-policy (expansion/policy topology expansion-scenario))))
 
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x4, 2x2, 3x2, 3x1, 4x1, 4x2, 4x4, dual-3x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, dual-3x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
@@ -309,12 +305,17 @@
         dynamic-env-atom (atom {})
         nodes (topo/resolve-nodes (:nodes opts) (:topology opts) (:host-template opts) pools)
         db-impl (rdb/db)
-        opts' (assoc opts
-                     :pools pools
-                     :active-pools-atom active-pools-atom
-                     :dynamic-env-atom dynamic-env-atom
-                     :nodes nodes
-                     :db db-impl)
+        opts' (cond-> (assoc opts
+                            :pools pools
+                            :active-pools-atom active-pools-atom
+                            :dynamic-env-atom dynamic-env-atom
+                            :nodes nodes
+                            :db db-impl)
+                expansion?
+                (assoc :active-expansion-nodes
+                       (atom (if (pos? @active-pools-atom)
+                               (subvec nodes 0 (:nodes (topo/topologies (:topology opts))))
+                               []))))
         workload ((get cli-workloads (:workload opts')) opts')
         nem-pkg (rnem/build-nemesis-package opts')
         full-nemesis (if (:final-generator nem-pkg)

@@ -110,6 +110,14 @@ Jepsen stores every run under `store/rustfs-<topology>-<workload>/latest/`:
 - `latency-raw.png` / `rate.png` — latency & throughput plots annotated with nemesis windows
 - `n*/rustfs.log` — collected RustFS server logs from every cluster node
 
+### Expansion release gate
+
+Run the [Jepsen Expansion Release Gate](.github/workflows/expansion-gate.yml) with the candidate URL and SHA-256. The workflow accepts a Linux executable or Debian package and records the executable digest in the evidence. The hosted harness provisions isolated SSH nodes and separate device mounts.
+
+The matrix uses CLI topology and RustFS STANDARD parity rules. Fresh two- and three-drive erasure sets start with EC1. The six-drive profile starts with EC3 and permits explicit EC0 and EC1 when configured. A standalone single-drive node starts with EC0 and rejects single-drive pool append. An eight-drive pool can append a four-drive pool with shared EC2, while shared EC4 exceeds the smaller pool's capacity. A separate case rejects parity drift between existing and joining members.
+
+Each supported append runs through both RustFS hot reload and cold restart. The gate stages each node's startup file before the hot cutover, checks retained process identity and live S3 writes, then validates the persisted configuration, disk format membership, object versions, paginated listing, and decommissioned pool removal. The `2x2` and `3x2` cases also check the distinct read and write outcomes when one node is stopped. Per-lane histories and comparison results stay available when a case fails.
+
 ## Documentation
 
 - [Workload Coverage Matrix and Fixture Requirements](docs/coverage-matrix.md)

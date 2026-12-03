@@ -64,22 +64,29 @@ compare_lanes() {
   fi
 }
 
-for gate_topology in 1x1 1x4 2x2 3x2; do
+for gate_topology in 1x2 1x4 2x2 3x2; do
   run_lane "$gate_topology" hot append
   run_lane "$gate_topology" cold append
   compare_lanes "$gate_topology" append
 done
 
-for gate_scenario in width-mismatch parity-mismatch; do
-  run_lane 3x2 hot "$gate_scenario"
-  run_lane 3x2 cold "$gate_scenario"
-  compare_lanes 3x2 "$gate_scenario"
-done
+run_lane 1x1 hot snsd-append
+run_lane 1x1 cold snsd-append
+compare_lanes 1x1 snsd-append
 
-run_lane 3x2 hot inline
+for gate_scenario in mixed-width parity-capacity; do
+  run_lane 2x4 hot "$gate_scenario"
+  run_lane 2x4 cold "$gate_scenario"
+  compare_lanes 2x4 "$gate_scenario"
+done
+run_lane 3x2 hot parity-drift
+run_lane 3x2 cold parity-drift
+compare_lanes 3x2 parity-drift
+
 run_lane 1x4 cold startup-1x2
 run_lane 1x4 cold startup-1x3
 run_lane 2x2 cold startup-2x1
 run_lane 3x2 cold startup-3x1
 run_lane 3x2 cold startup-low-parity
+run_lane 3x2 cold startup-zero-parity
 exit "$gate_failed"

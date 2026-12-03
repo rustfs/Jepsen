@@ -135,10 +135,12 @@
 
 (defn active-cluster-nodes
   [test]
-  (if-let [spec (get topo/topologies (:topology test))]
-    (let [cnt (* (:nodes spec) (active-pool-count test))]
-      (vec (take cnt (:nodes test))))
-    (vec (:nodes test))))
+  (if-let [nodes (:active-expansion-nodes test)]
+    @nodes
+    (if-let [spec (get topo/topologies (:topology test))]
+      (let [cnt (* (:nodes spec) (active-pool-count test))]
+        (vec (take cnt (:nodes test))))
+      (vec (:nodes test)))))
 
 (defn node-in-active-pools?
   [test node]

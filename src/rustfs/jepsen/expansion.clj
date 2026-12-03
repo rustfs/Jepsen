@@ -13,33 +13,60 @@
             [rustfs.jepsen.topology :as topo]))
 
 (def profiles
-  {:1x1 {:width 1 :parity 0}
-   :1x4 {:width 4 :parity 2}
-   :2x2 {:width 4 :parity 2}
-   :3x2 {:width 6 :parity 2}})
+  {:1x1 {:width 1 :parity 0 :nodes 1}
+   :1x2 {:width 2 :parity 1 :nodes 1}
+   :1x4 {:width 4 :parity 2 :nodes 1}
+   :2x2 {:width 4 :parity 2 :nodes 2}
+   :2x4 {:width 8 :parity 4 :nodes 2}
+   :3x2 {:width 6 :parity 3 :nodes 3}})
+
+;; Pinned admission-policy revision. Hot and cold evidence must record the same value.
+(def admission-policy-commit "7aac2a2c5b7c882e68c1ce017d8256be2feea27f")
 
 (def startup-scenarios
   {:startup-1x2 :1x4
    :startup-1x3 :1x4
    :startup-2x1 :2x2
    :startup-3x1 :3x2
-   :startup-low-parity :3x2})
+   :startup-low-parity :3x2
+   :startup-zero-parity :3x2})
 
-(def scenarios
-  (into #{:append :inline :width-mismatch :parity-mismatch} (keys startup-scenarios)))
+(def ^:private scenario-topologies
+  (merge startup-scenarios {:snsd-append :1x1 :mixed-width :2x4
+                            :parity-capacity :2x4 :parity-drift :3x2}))
+
+(def scenarios (conj (set (keys scenario-topologies)) :append))
+
+(defn scenario-supported? [topology mode scenario]
+  (if (= :append scenario)
+    (#{:1x2 :1x4 :2x2 :3x2} topology)
+    (and (= topology (scenario-topologies scenario))
+         (or (not (startup-scenarios scenario)) (= :cold mode)))))
 
 (defn- negative-scenario? [scenario]
-  (or (startup-scenarios scenario) (#{:width-mismatch :parity-mismatch} scenario)))
+  (#{:snsd-append :parity-capacity :parity-drift} scenario))
 
 (defn policy
+  "Fixture override. Otherwise exercise CLI topology and RustFS STANDARD parity."
   [topology scenario]
-  (let [{:keys [width parity]} (profiles topology)]
-    (when-not width
-      (throw (ex-info "Unsupported expansion-gate topology." {:topology topology})))
-    (cond-> {}
-      (pos? parity) (assoc :RUSTFS_STORAGE_CLASS_STANDARD (str "EC:" parity))
-      (and (pos? parity) (not= :width-mismatch scenario))
-      (assoc :RUSTFS_ERASURE_SET_DRIVE_COUNT (str width)))))
+  (when-not (profiles topology)
+    (throw (ex-info "Unsupported expansion-gate topology." {:topology topology})))
+  (case scenario
+    :mixed-width {:RUSTFS_STORAGE_CLASS_STANDARD "EC:2"}
+    :parity-capacity {:RUSTFS_STORAGE_CLASS_STANDARD "EC:4"}
+    :startup-low-parity {:RUSTFS_STORAGE_CLASS_STANDARD "EC:1"}
+    :startup-zero-parity {:RUSTFS_STORAGE_CLASS_STANDARD "EC:0"}
+    {}))
+
+(defn node-loss-expectation [{:keys [width parity nodes]}]
+  (let [data (- width parity)
+        write-quorum (+ data (if (= data parity) 1 0))
+        remaining (- width (quot width nodes))]
+    {:remaining remaining :read-quorum data :write-quorum write-quorum
+     :read-available? (>= remaining data) :write-available? (>= remaining write-quorum)}))
+
+(defn- directed-quorum? [test]
+  (and (= :append (:expansion-scenario test)) (#{:2x2 :3x2} (:topology test))))
 
 (defn- require! [condition message evidence]
   (when-not condition (throw (ex-info message evidence))))
@@ -75,20 +102,21 @@
 (defn- volumes-vector [volumes]
   (vec (str/split volumes #"\s+")))
 
-(defn- geometry-valid? [doc volumes {:keys [width parity]}]
+(defn- geometry-valid? [doc volumes geometry]
   (let [expected (volumes-vector volumes)
         entries (pools doc)]
     (and (= expected (get doc "activeVolumes"))
-         (== (count expected) (get doc "activePoolCount" 0) (count entries))
+         (== (count expected) (get doc "activePoolCount" 0) (count entries) (count geometry))
          (every? true?
                  (map-indexed
                   (fn [index pool]
-                    (and (== index (get pool "poolIndex" -1))
-                         (= (nth expected index) (get pool "cmdLine"))
-                         (== 1 (get pool "setCount" 0))
-                         (== width (get pool "endpointCount" 0) (get pool "drivesPerSet" 0))
-                         (== parity (get pool "parityDrives" -1))
-                         (== (- width parity) (get pool "dataDrives" -1))))
+                    (let [{:keys [width parity]} (nth geometry index)]
+                      (and (== index (get pool "poolIndex" -1))
+                           (= (nth expected index) (get pool "cmdLine"))
+                           (== 1 (get pool "setCount" 0))
+                           (== width (get pool "endpointCount" 0) (get pool "drivesPerSet" 0))
+                           (== parity (get pool "parityDrives" -1))
+                           (== (- width parity) (get pool "dataDrives" -1)))))
                   entries)))))
 
 (defn- clean-topology? [doc]
@@ -123,13 +151,13 @@
               {:nodes nodes :expected expected :observations observations})
     observations))
 
-(defn- format-snapshot! [test nodes]
-  (let [drive-count (:drives-per-node (topo/topologies (:topology test)))]
-    (c/on-nodes
+(defn- format-snapshot! [test nodes by-node]
+  (c/on-nodes
      test nodes
-     (fn [_ _]
+     (fn [_ node]
        (c/su
-        (mapv (fn [i]
+        (let [{:keys [drive-count]} (get by-node node)]
+          (mapv (fn [i]
                 (let [dir (topo/data-dir i)
                       doc (admin/response-json {:status 200
                                                :body (c/exec :cat (str dir "/.rustfs.sys/format.json"))})
@@ -140,19 +168,21 @@
                             "Invalid on-disk format identity."
                             {:dir dir :id (get doc "id") :disk disk :sets sets})
                   {:id (get doc "id") :disk disk :sets sets}))
-              (range 1 (inc drive-count))))))))
+                (range 1 (inc drive-count))))))))
 
-(defn- require-formats! [formats nodes-per-pool width deployment]
+(defn- require-formats! [formats by-node deployment]
   (let [all-disks (mapcat val formats)]
-    (require! (and (= (count all-disks) (count (set (map :disk all-disks))))
-                   (every? (fn [[_ disks]]
-                             (and (= (quot width nodes-per-pool) (count disks))
-                                  (every? #(and (= deployment (:id %))
-                                                (= [width] (mapv count (:sets %))))
-                                          disks)))
+    (require! (and (= (set (keys formats)) (set (keys by-node)))
+                   (= (count all-disks) (count (set (map :disk all-disks))))
+                   (every? (fn [[node disks]]
+                             (let [{:keys [width drive-count]} (get by-node node)]
+                               (and (= drive-count (count disks))
+                                    (every? #(and (= deployment (:id %))
+                                                  (= [width] (mapv count (:sets %))))
+                                            disks))))
                            formats))
               "The retained or added disk format differs from deployed geometry."
-              {:formats formats :width width :deployment deployment})))
+              {:formats formats :expected by-node :deployment deployment})))
 
 (defn- boot!
   [test nodes]
@@ -209,30 +239,26 @@
 
 (defn- hot-expand! [trace test http old-nodes new-nodes before after policy]
   (let [coordinator (first old-nodes)
-        inline? (= :inline (:expansion-scenario test))
-        body (if inline? (str "{\"volumesSpec\":" (pr-str after) "}") "{}")
-        apply-body (if inline?
-                     (str "{\"apply\":true,\"volumesSpec\":" (pr-str after) "}")
-                     "{\"apply\":true}")]
+        target-nodes (into old-nodes new-nodes)]
     (begin! trace test http coordinator "expand")
-    ;; Inline acceptance leaves all running nodes' baseline files untouched so
-    ;; any restart survival has to come from the RustFS control path itself.
-    (db/stage-expansion-config! test (if inline? new-nodes (:nodes test)) after policy)
+    (db/stage-expansion-config! test target-nodes after policy)
     (require-document!
-     (record-response! trace test http coordinator :pool-config-check body)
+     (record-response! trace test http coordinator :pool-config-check "{}")
      #(true? (get % "valid")) "Hot expansion configuration check failed.")
     (boot! test new-nodes)
-    (await-preflight! trace test http coordinator body)
-    (let [result (reload! trace test http coordinator apply-body
+    (await-preflight! trace test http coordinator "{}")
+    (let [result (reload! trace test http coordinator "{\"apply\":true}"
                           (count (volumes-vector before)) (count (volumes-vector after)) "expand")]
       (reset! (:active-pools-atom test) (count (volumes-vector after)))
-      (ready! test (:nodes test))
+      (reset! (:active-expansion-nodes test) target-nodes)
+      (ready! test target-nodes)
       result)))
 
 (defn- cold-expand! [test old-nodes target-nodes after policy]
   (stop! test old-nodes)
   (db/stage-expansion-config! test target-nodes after policy)
   (reset! (:active-pools-atom test) (count (volumes-vector after)))
+  (reset! (:active-expansion-nodes test) target-nodes)
   (boot! test target-nodes)
   (ready! test target-nodes))
 
@@ -296,8 +322,11 @@
 (defn- evidence! [trace test http nodes volumes geometry config]
   (let [live (snapshot! trace test http nodes volumes geometry)
         deployment (get (first (vals live)) "deploymentId")
-        formats (format-snapshot! test nodes)]
-    (require-formats! formats (:nodes (topo/topologies (:topology test))) (:width geometry) deployment)
+        by-node (zipmap nodes (mapcat (fn [{:keys [nodes width] :as pool}]
+                                       (repeat nodes (assoc pool :drive-count (quot width nodes))))
+                                     geometry))
+        formats (format-snapshot! test nodes by-node)]
+    (require-formats! formats by-node deployment)
     {:deployment deployment
      :geometry (pools (first (vals live)))
      :topology-generations (into {} (map (fn [[n doc]] [n (get doc "topologyGeneration")]) live))
@@ -371,30 +400,34 @@
         topology (:topology test)
         port (:s3-port test)
         old (db/active-cluster-nodes test)
-        joining (filterv (complement (set old)) (:nodes test))
+        new-topology (if (#{:mixed-width :parity-capacity} scenario) :1x4 topology)
+        joining (vec (take (:nodes (topo/topologies new-topology))
+                           (remove (set old) (:nodes test))))
         before (topo/volumes-arg old topology port 1)
-        target (topo/volumes-arg (:nodes test) topology port 2)]
-    (case scenario
-      :width-mismatch (let [joining (subvec joining 0 2)]
-                        {:before before :retained old :joining joining
-                         :after (str before " " (topo/volumes-arg joining :2x2 port 1))})
-      {:before before :retained old :joining joining :after target})))
+        added (if (= :snsd-append scenario)
+                (str (node-endpoint test (first joining)) "/var/lib/rustfs/data{1...1}")
+                (topo/volumes-arg joining new-topology port 1))
+        parity (if (= :mixed-width scenario) 2 (:parity (profiles topology)))
+        baseline (assoc (profiles topology) :parity parity)
+        new-pool (assoc (profiles new-topology) :parity parity)]
+    {:before before :retained old :joining joining :added added
+     :baseline-geometry [baseline] :target-geometry [baseline new-pool]
+     :after (str before " " added)}))
 
 (defn- append!
   [trace test http state]
-  (let [{:keys [before retained joining after]} (target-config test)
-        nodes (:nodes test)
+  (let [{:keys [before retained joining after baseline-geometry target-geometry] :as target} (target-config test)
+        nodes (into retained joining)
         scenario (:expansion-scenario test)
-        geometry (profiles (:topology test))
         config (:expansion-policy test)
-        baseline (evidence! trace test http retained before geometry config)
+        baseline (evidence! trace test http retained before baseline-geometry config)
         seeds (:seeds @state)
         marker (:marker @state)
         mode (:expansion-mode test)
         reload (if (= :hot mode)
                  (hot-expand! trace test http retained joining before after config)
                  (cold-expand! test retained nodes after config))
-        expanded (evidence! trace test http nodes after geometry config)
+        expanded (evidence! trace test http nodes after target-geometry config)
         retained-processes (select-keys (:processes expanded) retained)]
     (compare-durable! baseline expanded)
     (if (= :hot mode)
@@ -403,19 +436,19 @@
                 "Hot cutover restarted a retained process or left an old generation." {:expanded expanded})
       (require! (different-processes? (:processes baseline) retained-processes)
                 "Cold expansion did not restart every retained process." {:expanded expanded}))
-    (swap! state assoc :expanded expanded :target-volumes after)
+    (swap! state assoc :expanded expanded :target target)
     {:scenario scenario :mode mode :baseline baseline :expanded expanded
      :objects (versioned-evidence! test nodes seeds marker)}))
 
 (defn- verify-restart! [trace test http state]
-  (let [{:keys [expanded target-volumes seeds marker canaries]} @state
-        geometry (profiles (:topology test))
-        nodes (:nodes test)
+  (let [{:keys [expanded target seeds marker canaries]} @state
+        {:keys [after target-geometry]} target
+        nodes (db/active-cluster-nodes test)
         config (:expansion-policy test)]
-    (require! (and expanded target-volumes) "Restart requires a verified expansion." {})
+    (require! (and expanded after) "Restart requires a verified expansion." {})
     ;; Consume the file left by the selected control path on each node.
     (restart! test nodes)
-    (let [restarted (evidence! trace test http nodes target-volumes geometry config)
+    (let [restarted (evidence! trace test http nodes after target-geometry config)
           objects (versioned-evidence! test nodes (into seeds canaries) marker)]
       (compare-durable! expanded restarted)
       (require! (and (= (:geometry expanded) (:geometry restarted))
@@ -427,10 +460,9 @@
 
 (defn- rejection-pattern [scenario]
   (case scenario
-    :width-mismatch #"(?is)(different|mismatch|inconsistent|same|uniform).{0,70}(strip|set.width|drives.per.set|erasure.geometry)|(strip|set.width|drives.per.set|erasure.geometry).{0,70}(mismatch|different|inconsistent|same|uniform)"
-    :parity-mismatch #"(?is)(different|mismatch|inconsistent|same|uniform).{0,70}(parity|storage.class)|(parity|storage.class).{0,70}(different|mismatch|inconsistent|same|uniform)"
-    :startup-low-parity #"(?is)(parity|storage.class|EC).{0,60}(minimum|at least|>=|below)|(minimum|at least|>=|below).{0,60}(parity|storage.class)"
-    #"(?is)(drives|endpoints|set.width|stripe).{0,80}(at least|minimum|too few|below)|(at least|minimum|too few|below).{0,80}(drives|endpoints|set.width|stripe)"))
+    :snsd-append #"(?is)single.drive.{0,100}(unsupported|cannot|not supported|not permitted)|unsupported.{0,100}single.drive|not supported.{0,100}single.drive|all args must have ellipses.{0,50}pool expansion"
+    :parity-capacity #"(?is)parity.{0,120}(less than or equal to|exceeds|max(imum)?|greater than.{0,10}half)|(?:exceeds|max(imum)?).{0,80}parity"
+    :parity-drift #"(?is)(different|mismatch|inconsistent).{0,90}(parity|storage.class)|(parity|storage.class).{0,90}(different|mismatch|inconsistent)"))
 
 (defn- rejected-by-policy? [scenario text]
   (boolean (and (string? text) (re-find (rejection-pattern scenario) text))))
@@ -438,14 +470,25 @@
 (defn- hot-reject!
   [trace test http coordinator scenario]
   (let [check (record-response! trace test http coordinator :pool-config-check "{}")
-        preflight (record-response! trace test http coordinator :pool-preflight "{}")
+        deadline (+ (System/nanoTime) (* 45 1000000000))
+        preflight (loop []
+                    (let [reply (record-response! trace test http coordinator :pool-preflight "{}")
+                          document (admin/response-json reply)]
+                      (if (or (not= :parity-drift scenario)
+                              (true? (get document "readyForHotReload"))
+                              (rejected-by-policy? scenario (:body reply))
+                              (>= (System/nanoTime) deadline))
+                        reply
+                        (do (Thread/sleep 750) (recur)))))
         apply-response (record-response! trace test http coordinator :pool-maintenance-exit "{\"apply\":true}")
         check-doc (admin/response-json check)
         preflight-doc (admin/response-json preflight)]
-    (require! (and (false? (get check-doc "valid"))
+    (require! (and (if (= :parity-drift scenario)
+                     (rejected-by-policy? scenario (str/join "\n" (get preflight-doc "errors")))
+                     (and (false? (get check-doc "valid"))
+                          (rejected-by-policy? scenario (str/join "\n" (get check-doc "errors")))))
                    (false? (get preflight-doc "ready"))
                    (false? (get preflight-doc "readyForHotReload"))
-                   (rejected-by-policy? scenario (str/join "\n" (get check-doc "errors")))
                    (#{400 409 422} (:status apply-response))
                    (rejected-by-policy? scenario (:body apply-response)))
               "The invalid topology did not produce a concrete RustFS policy rejection."
@@ -484,58 +527,72 @@
 
           :else (do (Thread/sleep 1000) (recur)))))))
 
-(defn- fresh-start-reject! [trace test]
+(defn- fresh-start! [trace test http]
   (let [scenario (:expansion-scenario test)
         topology (:topology test)
-        {:keys [nodes drives-per-node]} (topo/topologies topology)
+        {:keys [nodes]} (topo/topologies topology)
         nodes (subvec (:nodes test) 0 nodes)
         volumes (topo/volumes-arg nodes topology (:s3-port test) 1)
-        [volumes config] (case scenario
-                           :startup-1x2 [(str/replace volumes "data{1...4}" "data{1...2}") {}]
-                           :startup-1x3 [(str/replace volumes "data{1...4}" "data{1...3}") {}]
-                           (:startup-2x1 :startup-3x1) [(str/replace volumes "data{1...2}" "data1") {}]
-                           :startup-low-parity [volumes (assoc (:expansion-policy test) :RUSTFS_STORAGE_CLASS_STANDARD "EC:1")])]
+        config (:expansion-policy test)
+        [volumes width] (case scenario
+                          :startup-1x2 [(str/replace volumes "data{1...4}" "data{1...2}") 2]
+                          :startup-1x3 [(str/replace volumes "data{1...4}" "data{1...3}") 3]
+                          (:startup-2x1 :startup-3x1) [(str/replace volumes "data{1...2}" "data1") (count nodes)]
+                          (:startup-low-parity :startup-zero-parity) [volumes 6])
+        parity (if (= :startup-zero-parity scenario) 0 1)
+        geometry [{:width width :parity parity :nodes (count nodes)}]]
     (db/stage-expansion-config! test nodes volumes config)
-    (boot-expecting-rejection! trace test nodes scenario)
-    (stop! test nodes)
-    (let [formats (c/on-nodes test nodes
-                              (fn [_ _]
-                                (c/su (apply c/exec :find (concat (map topo/data-dir (range 1 (inc drives-per-node)))
-                                                                  [:-name "format.json" :-print])))))]
-      (require! (and (= (set nodes) (set (keys formats))) (every? str/blank? (vals formats)))
-                "A rejected fresh topology left a formatted disk." {:formats formats})
-      {:startup-rejection (last @trace) :volumes volumes :config config :formats formats})))
+    (boot! test nodes)
+    (ready! test nodes)
+    (let [startup (evidence! trace test http nodes volumes geometry config)
+          seeds (seeds! test)
+          marker (delete-seed! test (first nodes))]
+      (versioned-evidence! test nodes seeds marker)
+      (restart! test nodes)
+      (let [restarted (evidence! trace test http nodes volumes geometry config)]
+        (compare-durable! startup restarted)
+        (require! (different-processes? (:processes startup) (:processes restarted))
+                  "Fresh-start restart did not replace each process." {:restarted restarted})
+        {:baseline startup :restarted restarted
+         :objects (versioned-evidence! test nodes seeds marker)}))))
 
 (defn- reject!
   [trace test http state]
-  (let [{:keys [before retained joining after]} (target-config test)
+  (let [{:keys [before retained joining after baseline-geometry]} (target-config test)
         nodes (into retained joining)
         coordinator (first retained)
         config (:expansion-policy test)
         scenario (:expansion-scenario test)
-        geometry (profiles (:topology test))
-        bad-config (cond-> config
-                     (= scenario :parity-mismatch) (assoc :RUSTFS_STORAGE_CLASS_STANDARD "EC:3"))
-        baseline (evidence! trace test http retained before geometry config)]
+        drift? (= scenario :parity-drift)
+        joining-config (cond-> config drift? (assoc :RUSTFS_STORAGE_CLASS_STANDARD "EC:2"))
+        baseline (evidence! trace test http retained before baseline-geometry config)]
     (if (= :hot (:expansion-mode test))
-      (do
-        (begin! trace test http coordinator "expand")
-        (db/stage-expansion-config! test nodes after bad-config)
-        (hot-reject! trace test http coordinator scenario)
-        (db/stage-expansion-config! test retained before config)
-        (require-document!
-         (record-response! trace test http coordinator :pool-maintenance-exit "{\"apply\":false}")
-         #(and (true? (get % "aborted")) (true? (get % "maintenanceExited")))
-         "Rejected hot expansion could not exit maintenance cleanly."))
+      (if (= :snsd-append scenario)
+        (let [reply (record-response! trace test http coordinator :pool-maintenance-enter "{\"mode\":\"expand\"}")]
+          (require! (and (#{400 409 422 501} (:status reply)) (rejected-by-policy? scenario (:body reply)))
+                    "Singleton deployment did not reject hot expansion." {:response reply}))
+        (do
+          (begin! trace test http coordinator "expand")
+          (db/stage-expansion-config! test retained after config)
+          (db/stage-expansion-config! test joining after joining-config)
+          (when drift? (boot! test joining))
+          (hot-reject! trace test http coordinator scenario)
+          (when drift? (stop! test joining))
+          (db/stage-expansion-config! test retained before config)
+          (require-document!
+           (record-response! trace test http coordinator :pool-maintenance-exit "{\"apply\":false}")
+           #(and (true? (get % "aborted")) (true? (get % "maintenanceExited")))
+           "Rejected hot expansion could not exit maintenance cleanly.")))
       (do
         (stop! test retained)
-        (db/stage-expansion-config! test nodes after bad-config)
+        (db/stage-expansion-config! test retained after config)
+        (db/stage-expansion-config! test joining after joining-config)
         (boot-expecting-rejection! trace test nodes scenario)
         (stop! test nodes)
         (db/stage-expansion-config! test retained before config)
         (boot! test retained)
         (ready! test retained)))
-    (let [restored (evidence! trace test http retained before geometry config)]
+    (let [restored (evidence! trace test http retained before baseline-geometry config)]
       (compare-durable! baseline restored)
       (when (= :hot (:expansion-mode test))
         (require! (= (:processes baseline) (:processes restored))
@@ -546,12 +603,12 @@
 
 (defn- retire! [trace test http state]
   (require! (:expanded? @state) "Retirement requires a verified expansion and restart." {})
-  (let [nodes (:nodes test)
-        n (:nodes (topo/topologies (:topology test)))
-        survivors (subvec nodes n)
-        volumes (topo/volumes-arg survivors (:topology test) (:s3-port test) 1)
+  (let [{:keys [joining added target-geometry]} (:target @state)
+        nodes (db/active-cluster-nodes test)
+        survivors joining
+        volumes added
         config (:expansion-policy test)
-        geometry (profiles (:topology test))
+        geometry [(last target-geometry)]
         retired (retirement! trace test http nodes survivors volumes geometry config)
         objects (into (:seeds @state) (:canaries @state))
         preserved (versioned-evidence! test survivors objects (:marker @state))]
@@ -571,6 +628,36 @@
               "Acknowledged live write was not readable by version." {:key key})
     {:key key :version-id version-id :sha256 sha256}))
 
+(defn- verify-quorum! [test conn state]
+  (let [nodes (db/active-cluster-nodes test)
+        stopped (peek nodes)
+        bucket (:bucket test)
+        {:keys [key version-id sha256]} (first (:seeds @state))
+        expected (node-loss-expectation (profiles (:topology test)))
+        write-key "one-node-down"
+        body "acknowledgment-under-one-node-loss"]
+    (stop! test [stopped])
+    (try
+      (let [observed (:sha256 (s3/get-object! conn bucket key :version-id version-id))
+            write-result (try {:accepted (s3/put-object! conn bucket write-key body)}
+                              (catch Exception error
+                                {:rejection (select-keys (s3/classify-exception error) [:status :code])}))]
+        (require! (= sha256 observed)
+                  "One-node loss changed or lost a readable object." {:stopped stopped :expected expected})
+        (if (:write-available? expected)
+          (let [{:keys [version-id sha256] :as result} (:accepted write-result)]
+            (require! (and (seq version-id) (= sha256 (:sha256 (s3/get-object! conn bucket write-key :version-id version-id))))
+                      "One-node loss prevented a quorum-backed write." {:stopped stopped :expected expected :write write-result})
+            (swap! state update :canaries (fnil conj []) (assoc result :key write-key)))
+          (let [{:keys [status code]} (:rejection write-result)]
+            (require! (and (= 503 status) (#{"SlowDown" "XMinioWriteQuorum" "XMinioInsufficientWriteQuorum"} code))
+                      "Below-quorum write did not receive a structured write rejection."
+                      {:stopped stopped :expected expected :write write-result})))
+        {:stopped stopped :quorum expected :read-hash observed :write write-result})
+      (finally
+        (boot! test [stopped])
+        (ready! test nodes)))))
+
 (defrecord ExpansionClient [conn http node state]
   client/Client
   (open! [this test node]
@@ -585,11 +672,12 @@
     (let [trace (atom [])]
       (try
         (let [value (case (:f op)
+                      :verify-expansion-quorum (verify-quorum! test conn state)
                       :expansion-canary (let [result (canary! test conn op)]
                                           (swap! state update :canaries (fnil conj []) result)
                                           result)
                       :expand (cond
-                                (startup-scenarios (:expansion-scenario test)) (fresh-start-reject! trace test)
+                                (startup-scenarios (:expansion-scenario test)) (fresh-start! trace test http)
                                 (negative-scenario? (:expansion-scenario test)) (reject! trace test http state)
                                 :else (append! trace test http state))
                       :expansion-probe (let [probe (start-client test node)
@@ -620,8 +708,9 @@
             restart (get by-op :verify-expansion-restart)
             retire (get by-op :retire)
             canary (get by-op :expansion-canary)
+            quorum (get by-op :verify-expansion-quorum)
             scenario (:expansion-scenario test)
-            negative? (negative-scenario? scenario)
+            append? (not (or (negative-scenario? scenario) (startup-scenarios scenario)))
             hot? (= :hot (:expansion-mode test))
             transition-start (first (filter #(and (= :invoke (:type %)) (= :expand (:f %))) history))
             transition-end (first expand)
@@ -629,37 +718,43 @@
                                      (:time %) (<= (:time transition-start) (:time %) (:time transition-end)))
                                canary)
             errors (cond-> []
+                     (and (directed-quorum? test)
+                          (not (and (= 1 (count quorum)) (= :ok (:type (first quorum)))
+                                    (= (node-loss-expectation (profiles (:topology test)))
+                                       (get-in (first quorum) [:value :quorum])))))
+                     (conj {:type :one-node-loss-quorum-not-proven :operations (vec quorum)})
                      (not (and (= 1 (count expand)) (= :ok (:type (first expand)))
-                               (if (startup-scenarios scenario)
-                                 (seq (get-in (first expand) [:value :startup-rejection :diagnostics]))
-                                 (seq (get-in (first expand) [:value :objects])))))
+                               (seq (get-in (first expand) [:value :objects]))))
                      (conj {:type :missing-or-failed-expansion :operations (vec expand)})
-                     (and (not negative?)
+                     (and append?
                           (not (and (= 1 (count restart)) (= :ok (:type (first restart)))
                                     (seq (get-in (first restart) [:value :objects])))))
                      (conj {:type :missing-or-failed-restart :operations (vec restart)})
-                     (and (not negative?)
+                     (and append?
                           (not (and (= 1 (count retire)) (= :ok (:type (first retire)))
                                     (seq (get-in (first retire) [:value :objects])))))
                      (conj {:type :missing-or-failed-retirement :operations (vec retire)})
                      (some #(true? (get-in % [:error :data :corrupt?])) (get by-op :expansion-probe))
                      (conj {:type :corrupted-object-under-chaos})
-                     (and hot? (not negative?)
+                     (and hot? append?
                           (or (not-any? #(= :ok (:type %)) concurrent)
                               (some #(not= :ok (:type %)) canary)))
                      (conj {:type :live-io-not-proven :concurrent (count concurrent)
                             :failures (vec (remove #(= :ok (:type %)) canary))}))]
         {:valid? (empty? errors)
+         :admission-policy-commit admission-policy-commit
          :candidate-sha256 (:candidate-sha256 test)
          :evidence-tier (if (:expansion-smoke? test) :smoke :independent-devices)
          :scenario (:expansion-scenario test)
          :mode (:expansion-mode test)
+         :node-loss-quorum (get-in (first quorum) [:value :quorum])
          :canary-operations (count canary)
          :concurrent-canary-operations (count concurrent)
          :logical-topologies {:baseline (get-in (first expand) [:value :baseline :geometry])
                               :expanded (get-in (first expand) [:value :expanded :geometry])
                               :restored (get-in (first expand) [:value :restored :geometry])
-                              :restarted (get-in (first restart) [:value :restarted :geometry])
+                              :restarted (or (get-in (first restart) [:value :restarted :geometry])
+                                             (get-in (first expand) [:value :restarted :geometry]))
                               :survivors (get-in (first retire) [:value :final :geometry])}
          :fixture-digests (when-let [objects (get-in (first expand) [:value :objects])]
                             (frequencies
@@ -670,14 +765,16 @@
   [candidate scenario hot cold]
   (let [h (:workload hot)
         c (:workload cold)
-        negative? (#{:width-mismatch :parity-mismatch} scenario)
+        negative? (negative-scenario? scenario)
         stages (if negative? [:baseline :restored] [:baseline :expanded :restarted :survivors])]
     (require! (and (every? :valid? [hot cold h c])
                    (every? #(true? (:valid? %)) [hot cold h c])
                    (= :hot (:mode h)) (= :cold (:mode c))
                    (#{:independent-devices :smoke} (:evidence-tier h))
                    (= (:evidence-tier h) (:evidence-tier c))
+                   (= admission-policy-commit (:admission-policy-commit h) (:admission-policy-commit c))
                    (= scenario (:scenario h) (:scenario c))
+                   (= (:node-loss-quorum h) (:node-loss-quorum c))
                    (= candidate (:candidate-sha256 h) (:candidate-sha256 c))
                    (every? #(seq (get-in h [:logical-topologies %])) stages)
                    (= (:logical-topologies h) (:logical-topologies c))
@@ -685,7 +782,7 @@
                    (= (:fixture-digests h) (:fixture-digests c)))
               "Hot and cold expansion did not prove the same logical result for the pinned candidate."
               {:candidate candidate :scenario scenario :hot h :cold c})
-    {:valid? true :candidate-sha256 candidate :scenario scenario
+    {:valid? true :candidate-sha256 candidate :scenario scenario :admission-policy-commit admission-policy-commit
      :evidence-tier (:evidence-tier h) :logical-topologies (:logical-topologies h)}))
 
 (defn -main [candidate scenario hot-results cold-results]
@@ -696,7 +793,8 @@
 (defn workload [opts]
   (let [state (atom {})
         counter (atom 0)
-        negative? (negative-scenario? (:expansion-scenario opts))
+        scenario (:expansion-scenario opts)
+        append? (not (or (negative-scenario? scenario) (startup-scenarios scenario)))
         hot? (= :hot (:expansion-mode opts))]
     {:client (->ExpansionClient nil nil nil state)
      :checker (expansion-checker)
@@ -708,17 +806,19 @@
              probe (->> (gen/repeat {:type :invoke :f :expansion-probe})
                         (gen/stagger (/ 1.0 (:rate test)))
                         (gen/time-limit (:time-limit test)))
-             chaos (when (and (not negative?) (:generator nemesis))
+             chaos (when (and append? (:generator nemesis))
                      (gen/nemesis (gen/time-limit (:time-limit test) (:generator nemesis)) probe))
-             transition (if (and hot? (not negative?))
+             transition (if (and hot? append?)
                           (gen/reserve 1 expand
                                        (->> canary (gen/stagger (/ 1.0 (:rate test)))
                                             (gen/time-limit (min (:time-limit test) 10))))
                           expand)]
-         (gen/phases (gen/clients transition)
+         (gen/phases (when (directed-quorum? test)
+                       (gen/clients (gen/once {:type :invoke :f :verify-expansion-quorum})))
+                     (gen/clients transition)
                      chaos
                      (when chaos recovery)
-                     (when-not negative?
+                     (when append?
                        (gen/clients
                         (gen/phases (gen/once {:type :invoke :f :verify-expansion-restart})
                                     (gen/once {:type :invoke :f :retire})))))))}))
