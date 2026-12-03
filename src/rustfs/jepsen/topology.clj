@@ -62,7 +62,12 @@
      :summary summary}))
 
 (def topologies
-  {:4x4 (topology-spec :4x4 4 4
+  {:1x1 (topology-spec :1x1 1 1 "Standalone SNSD (no erasure coding).")
+   :1x2 (topology-spec :1x2 1 2 "Single-node erasure pool (2 drives, EC:1).")
+   :1x4 (topology-spec :1x4 1 4 "Single-node erasure pool (4 drives, EC:2).")
+   :2x2 (topology-spec :2x2 2 2 "Two-node erasure pool (4 drives, EC:2, R=2, W=3).")
+   :2x4 (topology-spec :2x4 2 4 "Two-node erasure pool (8 drives, default EC:4).")
+   :4x4 (topology-spec :4x4 4 4
                        "4x4 (16 drives, EC:4, R=12, W=12): tolerates 1 full node loss; 2-2 split halts writes safely.")
    :3x2 (topology-spec :3x2 3 2
                        "3x2 (6 drives, EC:3, R=3, W=4): 2-node majority (4 drives) retains R/W quorum; isolated node cannot read or write.")
@@ -275,13 +280,16 @@
           drive-seg (if (= 1 drives)
                       "data1"
                       (format "data{1...%d}" drives))]
-      (format "http://%s{%d...%d}%s:%d/var/lib/rustfs/%s"
-              (:prefix first-h)
-              (:number first-h)
-              (:number last-h)
-              (:suffix first-h)
-              port
-              drive-seg))))
+      (if (= 1 expected-nodes)
+        (format "http://%s:%d/var/lib/rustfs/%s"
+                (:host first-h) port (if (= 1 drives) "data{1...1}" drive-seg))
+        (format "http://%s{%d...%d}%s:%d/var/lib/rustfs/%s"
+                (:prefix first-h)
+                (:number first-h)
+                (:number last-h)
+                (:suffix first-h)
+                port
+                drive-seg)))))
 
 (defn volumes-arg
   "Build single-pool or multi-pool space-separated RustFS ellipsis volume arguments, e.g.:
@@ -299,9 +307,11 @@
      (when-not (= (count nodes) expected)
        (throw (ex-info "Node count mismatch when building RUSTFS_VOLUMES."
                        {:topology topology :pools pools :expected expected :actual (count nodes)})))
-     (->> (partition per-pool nodes)
-          (map #(single-pool-ellipsis % spec port))
-          (str/join " ")))))
+     (if (and (= :1x1 topology) (= 1 pools))
+       (data-dir 1)
+       (->> (partition per-pool nodes)
+            (map #(single-pool-ellipsis % spec port))
+            (str/join " "))))))
 
 (defn site-volumes-arg
   "Build `RUSTFS_VOLUMES` for `node-or-site` (`:site-a`, `:site-b`, or a node name).

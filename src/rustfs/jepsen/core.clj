@@ -2,6 +2,7 @@
   "CLI entry point for the official RustFS Jepsen verification suite."
   (:gen-class)
   (:require [clojure.string :as str]
+            [clojure.java.io :as io]
             [jepsen.checker :as checker]
             [jepsen.checker.timeline :as timeline]
             [jepsen.cli :as cli]
@@ -12,10 +13,13 @@
             [jepsen.tests :as tests]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.db :as rdb]
+            [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as rwork])
-  (:import [java.net URI]))
+  (:import [java.net URI]
+           [java.security MessageDigest]
+           [java.util HexFormat]))
 
 (defn parse-csv-keywords
   [s]
@@ -48,10 +52,49 @@
 
 (def ^:private expand-from-single-pool-workloads
   #{:expansion-decommission-all-features
-    :expansion-rebalance-all-features})
+    :expansion-rebalance-all-features
+    :expansion-gate})
+
+(def ^:private cli-workloads
+  (merge rwork/workloads rwork/explicitly-configured-workloads))
+
+(defn- file-sha256 [path]
+  (let [digest (MessageDigest/getInstance "SHA-256")
+        buffer (byte-array 65536)]
+    (with-open [stream (io/input-stream path)]
+      (loop []
+        (let [n (.read stream buffer)]
+          (when (pos? n)
+            (.update digest buffer 0 n)
+            (recur)))))
+    (.formatHex (HexFormat/of) (.digest digest))))
+
+(defn binary-swap-requested?
+  "True when the run would replace the pinned candidate executable."
+  [{:keys [faults upgrade-from-binary]}]
+  (or (contains? (set faults) :rolling-upgrade)
+      (not (str/blank? upgrade-from-binary))))
+
+(defn- expansion-options [opts]
+  (let [{:keys [topology expansion-mode expansion-scenario candidate-sha256 local-binary rustfs-env]} opts]
+    (when-not (and (expansion/profiles topology) (#{:hot :cold} expansion-mode)
+                   local-binary candidate-sha256 (= 2 (:pools opts))
+                   (>= (long (:concurrency opts)) 2)
+                   (empty? rustfs-env)
+                   (expansion/scenario-supported? topology expansion-mode expansion-scenario))
+      (throw (ex-info "Expansion gate requires a pinned candidate, two pools, at least two client threads and an explicit supported mode/profile. Geometry and environment are owned by the gate fixture."
+                      {:topology topology :mode expansion-mode :scenario expansion-scenario
+                       :candidate-pinned? (boolean (and local-binary candidate-sha256))})))
+    (when (binary-swap-requested? opts)
+      (throw (ex-info "Expansion gate evidence must stay on the pinned candidate. Remove rolling-upgrade and upgrade-from-binary."
+                      {:faults (:faults opts) :upgrade-from-binary (:upgrade-from-binary opts)})))
+    (let [actual (file-sha256 local-binary)]
+      (when-not (= candidate-sha256 actual)
+        (throw (ex-info "Local RustFS candidate SHA-256 mismatch." {:expected candidate-sha256 :actual actual}))))
+    (assoc opts :expansion-gate? true :expansion-policy (expansion/policy topology expansion-scenario))))
 
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2, 3x1, 4x1, dual-3x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, dual-3x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
@@ -59,7 +102,7 @@
    ["-w" "--workload NAME" "Named workload to execute."
     :default :register
     :parse-fn keyword
-    :validate [rwork/workloads (str "Must be one of: " (str/join ", " (sort (map name (keys rwork/workloads)))))]]
+    :validate [cli-workloads (str "Must be one of: " (str/join ", " (sort (map name (keys cli-workloads)))))]]
 
    [nil "--pools COUNT" "Number of erasure pools in the cluster (e.g. 2 for 3x2->6x2 or 4x4->8x4 expansion)."
     :default 1
@@ -165,6 +208,21 @@
    [nil "--local-binary PATH" "Path to a locally built Linux rustfs binary to deploy instead of downloading a release."
     :default nil]
 
+   [nil "--candidate-sha256 SHA" "Required SHA-256 of the --local-binary used for expansion-gate."
+    :validate [#(re-matches #"[0-9a-f]{64}" %) "Use a lowercase SHA-256 digest."]]
+
+   [nil "--expansion-mode MODE" "Expansion gate path: hot or cold."
+    :parse-fn keyword
+    :validate [#{:hot :cold} "Use hot or cold."]]
+
+   [nil "--expansion-scenario SCENARIO" "Expansion or invalid fresh-start fixture identifier."
+    :default :append
+    :parse-fn keyword
+    :validate [expansion/scenarios (str "Use " (str/join ", " (sort (map name expansion/scenarios))) ".")]]
+
+   [nil "--expansion-smoke" "Permit directory-only drives and label the expansion evidence smoke."
+    :default false]
+
    [nil "--upgrade-from-binary PATH" "Optional second Linux rustfs binary path for :rolling-upgrade / rollback nemesis cycles."
     :default nil]
 
@@ -243,21 +301,31 @@
   "Construct a complete Jepsen test map for RustFS (invoking the workload
   constructor exactly once)."
   [opts]
-  (let [expand-single? (contains? expand-from-single-pool-workloads (:workload opts))
+  (let [expansion? (= :expansion-gate (:workload opts))
+        opts (if expansion? (expansion-options opts) opts)
+        expand-single? (contains? expand-from-single-pool-workloads (:workload opts))
         pools (if expand-single?
                 (max 2 (long (:pools opts 2)))
                 (long (:pools opts 1)))
-        active-pools-atom (atom (if expand-single? 1 pools))
+        active-pools-atom (atom (cond
+                                 (and expansion? (expansion/startup-scenarios (:expansion-scenario opts))) 0
+                                 expand-single? 1
+                                 :else pools))
         dynamic-env-atom (atom {})
         nodes (topo/resolve-nodes (:nodes opts) (:topology opts) (:host-template opts) pools)
         db-impl (rdb/db)
-        opts' (assoc opts
-                     :pools pools
-                     :active-pools-atom active-pools-atom
-                     :dynamic-env-atom dynamic-env-atom
-                     :nodes nodes
-                     :db db-impl)
-        workload ((get rwork/workloads (:workload opts')) opts')
+        opts' (cond-> (assoc opts
+                            :pools pools
+                            :active-pools-atom active-pools-atom
+                            :dynamic-env-atom dynamic-env-atom
+                            :nodes nodes
+                            :db db-impl)
+                expansion?
+                (assoc :active-expansion-nodes
+                       (atom (if (pos? @active-pools-atom)
+                               (subvec nodes 0 (:nodes (topo/topologies (:topology opts))))
+                               []))))
+        workload ((get cli-workloads (:workload opts')) opts')
         nem-pkg (rnem/build-nemesis-package opts')
         full-nemesis (if (:final-generator nem-pkg)
                        (nemesis/compose
@@ -291,7 +359,9 @@
                      (gen/phases warmup during-gen recovery-gen)))]
     (merge tests/noop-test
            opts'
-           (cond-> {:name (str "rustfs-" (name (:topology opts')) "-" (name (:workload opts')))
+           (cond-> {:name (str "rustfs-" (name (:topology opts')) "-" (name (:workload opts'))
+                              (when expansion? (str "-" (name (:expansion-mode opts'))
+                                                     "-" (name (:expansion-scenario opts')))))
                     :os (if (:skip-os-setup opts') os/noop debian/os)
                     :db db-impl
                     :client (:client workload)

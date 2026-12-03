@@ -13,6 +13,7 @@
             [rustfs.jepsen.advanced-workloads :as awork]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
+            [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
@@ -618,3 +619,6 @@
 (def workloads
   (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads advanced-workloads
          identity-and-encryption-workloads))
+
+(def explicitly-configured-workloads
+  {:expansion-gate expansion/workload})

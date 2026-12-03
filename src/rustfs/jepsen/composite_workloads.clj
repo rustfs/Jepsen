@@ -8,7 +8,7 @@
     1. Boot Pool 0 (`3x2` or `4x4`) as a single-pool cluster and seed baseline
        objects across 4 buckets (S3 CRUD/Copy/CAS/Multipart, Versioned, WORM
        COMPLIANCE + LegalHold, and Tagged objects).
-    2. Live-expand the cluster to Pool 0 + Pool 1 (`6x2` or `8x4`) via
+    2. Cold-expand the cluster to Pool 0 + Pool 1 (`6x2` or `8x4`) via
        `db/expand-cluster-pools!` and verify `/rustfs/admin/v3/pools/list`.
     3. Trigger background Pool 0 Decommission (`/rustfs/admin/v3/pools/decommission`)
        or Cross-Pool Rebalance (`/rustfs/admin/v3/rebalance/start`).
@@ -136,7 +136,7 @@
               (s3/put-object-tagging! conn (:tag bkts) k tags)
               (swap! state assoc-in [:tags k] {:sha256 sha256 :tags tags})))
 
-          ;; Phase 2: Live expand cluster to Pool 0 + Pool 1 (`3x2 -> 6x2` or `4x4 -> 8x4`)
+          ;; Phase 2: Cold expand to Pool 0 + Pool 1 (`3x2 -> 6x2` or `4x4 -> 8x4`).
           (let [target-pools (max 2 (long (:pools test 2)))]
             (when (> (count (:nodes test))
                      (:nodes (get topo/topologies (:topology test))))
