@@ -52,6 +52,7 @@ jobs:
         with:
           repository: rustfs/Jepsen
           ref: ${{ inputs.jepsen_ref || github.sha }}
+          persist-credentials: false
 
       - name: Fetch pinned candidate and run live gate
         env:
