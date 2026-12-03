@@ -69,6 +69,12 @@
             (recur)))))
     (.formatHex (HexFormat/of) (.digest digest))))
 
+(defn binary-swap-requested?
+  "True when the run would replace the pinned candidate executable."
+  [{:keys [faults upgrade-from-binary]}]
+  (or (contains? (set faults) :rolling-upgrade)
+      (not (str/blank? upgrade-from-binary))))
+
 (defn- expansion-options [opts]
   (let [{:keys [topology expansion-mode expansion-scenario candidate-sha256 local-binary rustfs-env]} opts]
     (when-not (and (expansion/profiles topology) (#{:hot :cold} expansion-mode)
@@ -79,6 +85,9 @@
       (throw (ex-info "Expansion gate requires a pinned candidate, two pools, at least two client threads and an explicit supported mode/profile. Geometry and environment are owned by the gate fixture."
                       {:topology topology :mode expansion-mode :scenario expansion-scenario
                        :candidate-pinned? (boolean (and local-binary candidate-sha256))})))
+    (when (binary-swap-requested? opts)
+      (throw (ex-info "Expansion gate evidence must stay on the pinned candidate. Remove rolling-upgrade and upgrade-from-binary."
+                      {:faults (:faults opts) :upgrade-from-binary (:upgrade-from-binary opts)})))
     (let [actual (file-sha256 local-binary)]
       (when-not (= candidate-sha256 actual)
         (throw (ex-info "Local RustFS candidate SHA-256 mismatch." {:expected candidate-sha256 :actual actual}))))

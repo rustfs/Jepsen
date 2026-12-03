@@ -7,6 +7,7 @@
             [jepsen.client :as client]
             [jepsen.control :as c]
             [jepsen.generator :as gen]
+            [jepsen.util :as util]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.db :as db]
             [rustfs.jepsen.s3 :as s3]
@@ -247,12 +248,14 @@
      #(true? (get % "valid")) "Hot expansion configuration check failed.")
     (boot! test new-nodes)
     (await-preflight! trace test http coordinator "{}")
-    (let [result (reload! trace test http coordinator "{\"apply\":true}"
-                          (count (volumes-vector before)) (count (volumes-vector after)) "expand")]
+    (let [cutover-start (util/relative-time-nanos)
+          result (reload! trace test http coordinator "{\"apply\":true}"
+                          (count (volumes-vector before)) (count (volumes-vector after)) "expand")
+          cutover-end (util/relative-time-nanos)]
       (reset! (:active-pools-atom test) (count (volumes-vector after)))
       (reset! (:active-expansion-nodes test) target-nodes)
       (ready! test target-nodes)
-      result)))
+      (assoc result :cutover {:start cutover-start :end cutover-end}))))
 
 (defn- cold-expand! [test old-nodes target-nodes after policy]
   (stop! test old-nodes)
@@ -438,6 +441,7 @@
                 "Cold expansion did not restart every retained process." {:expanded expanded}))
     (swap! state assoc :expanded expanded :target target)
     {:scenario scenario :mode mode :baseline baseline :expanded expanded
+     :cutover (:cutover reload)
      :objects (versioned-evidence! test nodes seeds marker)}))
 
 (defn- verify-restart! [trace test http state]
@@ -628,6 +632,84 @@
               "Acknowledged live write was not readable by version." {:key key})
     {:key key :version-id version-id :sha256 sha256}))
 
+(def ^:private quorum-rejection-codes
+  #{"SlowDown" "XMinioWriteQuorum" "XMinioInsufficientWriteQuorum"})
+
+(defn- structured-quorum-rejection? [{:keys [status code]}]
+  (and (= 503 status) (contains? quorum-rejection-codes code)))
+
+(defn quorum-write-proof
+  "Prove a one-node-loss write from its classified attempt and the object state
+   observed after the stopped node returns. An indeterminate response stays
+   indeterminate until that read."
+  [expected attempt recovered body-sha]
+  (let [available? (:write-available? expected)
+        class (:class attempt)
+        acknowledged? (and (seq (:version-id attempt)) (= body-sha (:sha256 attempt)))
+        present? (true? (:present? recovered))
+        same? (and present? (= body-sha (:sha256 recovered)))
+        write (merge (select-keys attempt [:class :status :code :version-id :sha256])
+                     {:reconciled (cond
+                                    acknowledged? :acknowledged
+                                    present? :present
+                                    (false? (:present? recovered)) :absent
+                                    :else :unreadable)})
+        failure (fn [message] {:proven? false :message message :write write})]
+    (cond
+      (:read-error recovered)
+      (failure "Could not read one-node-down after recovery.")
+
+      available?
+      (cond
+        acknowledged?
+        {:proven? true :write write
+         :canary {:key "one-node-down" :version-id (:version-id attempt) :sha256 body-sha}}
+
+        (and (= :indeterminate class) same?)
+        {:proven? true
+         :write (assoc write :version-id (:version-id recovered) :sha256 body-sha)
+         :canary {:key "one-node-down" :version-id (:version-id recovered) :sha256 body-sha}}
+
+        (= :indeterminate class)
+        (failure "Indeterminate quorum write was not durable after recovery.")
+
+        :else
+        (failure "One-node loss prevented a quorum-backed write."))
+
+      acknowledged?
+      (failure "Below-quorum write was acknowledged.")
+
+      (and (= :indeterminate class) (false? (:present? recovered))
+           (or (nil? (:status attempt)) (structured-quorum-rejection? attempt)))
+      {:proven? true :write write}
+
+      (and (= :indeterminate class) present?)
+      (failure "Indeterminate below-quorum write became durable after recovery.")
+
+      :else
+      (failure "Below-quorum write did not receive a structured write rejection."))))
+
+(defn- observe-recovered-write [conn bucket key]
+  (let [listed (s3/list-versions! conn bucket :prefix key)
+        versions (filterv #(= key (:key %)) (:versions listed))
+        markers (filterv #(= key (:key %)) (:delete-markers listed))]
+    (cond
+      (seq versions)
+      (let [latest (or (first (filter :latest? versions)) (first versions))
+            object (s3/get-object! conn bucket key :version-id (:version-id latest))]
+        {:present? true
+         :version-id (:version-id latest)
+         :sha256 (:sha256 object)
+         :delete-markers markers})
+
+      (seq markers)
+      {:present? true
+       :version-id (:version-id (first markers))
+       :delete-markers markers}
+
+      :else
+      {:present? false :delete-markers []})))
+
 (defn- verify-quorum! [test conn state]
   (let [nodes (db/active-cluster-nodes test)
         stopped (peek nodes)
@@ -635,28 +717,42 @@
         {:keys [key version-id sha256]} (first (:seeds @state))
         expected (node-loss-expectation (profiles (:topology test)))
         write-key "one-node-down"
-        body "acknowledgment-under-one-node-loss"]
+        body "acknowledgment-under-one-node-loss"
+        body-sha (s3/sha256-hex body)]
     (stop! test [stopped])
-    (try
-      (let [observed (:sha256 (s3/get-object! conn bucket key :version-id version-id))
-            write-result (try {:accepted (s3/put-object! conn bucket write-key body)}
-                              (catch Exception error
-                                {:rejection (select-keys (s3/classify-exception error) [:status :code])}))]
-        (require! (= sha256 observed)
-                  "One-node loss changed or lost a readable object." {:stopped stopped :expected expected})
-        (if (:write-available? expected)
-          (let [{:keys [version-id sha256] :as result} (:accepted write-result)]
-            (require! (and (seq version-id) (= sha256 (:sha256 (s3/get-object! conn bucket write-key :version-id version-id))))
-                      "One-node loss prevented a quorum-backed write." {:stopped stopped :expected expected :write write-result})
-            (swap! state update :canaries (fnil conj []) (assoc result :key write-key)))
-          (let [{:keys [status code]} (:rejection write-result)]
-            (require! (and (= 503 status) (#{"SlowDown" "XMinioWriteQuorum" "XMinioInsufficientWriteQuorum"} code))
-                      "Below-quorum write did not receive a structured write rejection."
-                      {:stopped stopped :expected expected :write write-result})))
-        {:stopped stopped :quorum expected :read-hash observed :write write-result})
-      (finally
-        (boot! test [stopped])
-        (ready! test nodes)))))
+    (let [preliminary
+          (try
+            (let [observed (:sha256 (s3/get-object! conn bucket key :version-id version-id))
+                  attempt (try
+                            (let [put (s3/put-object! conn bucket write-key body)]
+                              (when (:write-available? expected)
+                                (let [read-back (s3/get-object! conn bucket write-key
+                                                               :version-id (:version-id put))]
+                                  (require! (= (:sha256 put) (:sha256 read-back))
+                                            "Acknowledged quorum write was not readable by version."
+                                            {:key write-key})))
+                              (select-keys put [:version-id :sha256]))
+                            (catch Exception error
+                              (s3/classify-exception error)))]
+              (require! (= sha256 observed)
+                        "One-node loss changed or lost a readable object."
+                        {:stopped stopped :expected expected})
+              {:observed observed :attempt attempt})
+            (finally
+              (boot! test [stopped])
+              (ready! test nodes)))
+          attempt (:attempt preliminary)
+          recovered (if (and (:write-available? expected) (seq (:version-id attempt)))
+                      {:present? false}
+                      (try (observe-recovered-write conn bucket write-key)
+                           (catch Exception error
+                             {:read-error (s3/classify-exception error)})))
+          proof (quorum-write-proof expected attempt recovered body-sha)]
+      (require! (:proven? proof) (:message proof)
+                {:stopped stopped :expected expected :attempt attempt :recovered recovered})
+      (when-let [canary (:canary proof)]
+        (swap! state update :canaries (fnil conj []) canary))
+      {:stopped stopped :quorum expected :read-hash (:observed preliminary) :write (:write proof)})))
 
 (defrecord ExpansionClient [conn http node state]
   client/Client
@@ -699,11 +795,33 @@
     (s3/close-client! conn)
     (admin/close-http-client! http)))
 
+(defn- canary-spans [history]
+  (loop [open {}
+         spans []
+         [op & more] (filter #(= :expansion-canary (:f %)) history)]
+    (if-not op
+      spans
+      (case (:type op)
+        :invoke (recur (assoc open (:process op) op) spans more)
+        (recur (dissoc open (:process op))
+               (conj spans {:invoke (get open (:process op)) :complete op})
+               more)))))
+
+(defn- spans-cutover? [{:keys [invoke complete]} start end]
+  (and invoke complete
+       (number? start) (number? end) (<= start end)
+       (= :ok (:type complete))
+       (number? (:time invoke))
+       (number? (:time complete))
+       (<= (:time invoke) end)
+       (>= (:time complete) start)))
+
 (defn expansion-checker
   []
   (reify checker/Checker
     (check [_ test history _]
-      (let [by-op (group-by :f (remove #(= :invoke (:type %)) history))
+      (let [spans (canary-spans history)
+            by-op (group-by :f (remove #(= :invoke (:type %)) history))
             expand (get by-op :expand)
             restart (get by-op :verify-expansion-restart)
             retire (get by-op :retire)
@@ -712,11 +830,10 @@
             scenario (:expansion-scenario test)
             append? (not (or (negative-scenario? scenario) (startup-scenarios scenario)))
             hot? (= :hot (:expansion-mode test))
-            transition-start (first (filter #(and (= :invoke (:type %)) (= :expand (:f %))) history))
-            transition-end (first expand)
-            concurrent (filter #(and (:time transition-start) (:time transition-end)
-                                     (:time %) (<= (:time transition-start) (:time %) (:time transition-end)))
-                               canary)
+            cutover (get-in (first expand) [:value :cutover])
+            cutover-start (:start cutover)
+            cutover-end (:end cutover)
+            spanning (filter #(spans-cutover? % cutover-start cutover-end) spans)
             errors (cond-> []
                      (and (directed-quorum? test)
                           (not (and (= 1 (count quorum)) (= :ok (:type (first quorum)))
@@ -737,10 +854,16 @@
                      (some #(true? (get-in % [:error :data :corrupt?])) (get by-op :expansion-probe))
                      (conj {:type :corrupted-object-under-chaos})
                      (and hot? append?
-                          (or (not-any? #(= :ok (:type %)) concurrent)
-                              (some #(not= :ok (:type %)) canary)))
-                     (conj {:type :live-io-not-proven :concurrent (count concurrent)
-                            :failures (vec (remove #(= :ok (:type %)) canary))}))]
+                          (or (not (and (number? cutover-start) (number? cutover-end)
+                                        (<= cutover-start cutover-end)))
+                              (empty? spanning)
+                              (some #(not= :ok (:type (:complete %))) spans)))
+                     (conj {:type :live-io-not-proven
+                            :cutover cutover
+                            :spanning (count spanning)
+                            :failures (vec (keep (fn [{:keys [complete]}]
+                                                   (when (not= :ok (:type complete)) complete))
+                                                 spans))}))]
         {:valid? (empty? errors)
          :admission-policy-commit admission-policy-commit
          :candidate-sha256 (:candidate-sha256 test)
@@ -749,7 +872,7 @@
          :mode (:expansion-mode test)
          :node-loss-quorum (get-in (first quorum) [:value :quorum])
          :canary-operations (count canary)
-         :concurrent-canary-operations (count concurrent)
+         :concurrent-canary-operations (count spanning)
          :logical-topologies {:baseline (get-in (first expand) [:value :baseline :geometry])
                               :expanded (get-in (first expand) [:value :expanded :geometry])
                               :restored (get-in (first expand) [:value :restored :geometry])
@@ -808,10 +931,12 @@
                         (gen/time-limit (:time-limit test)))
              chaos (when (and append? (:generator nemesis))
                      (gen/nemesis (gen/time-limit (:time-limit test) (:generator nemesis)) probe))
+             ;; Preflight can run much longer than the reload. Canaries stay up
+             ;; until :expand itself completes, which is the reload window.
              transition (if (and hot? append?)
-                          (gen/reserve 1 expand
-                                       (->> canary (gen/stagger (/ 1.0 (:rate test)))
-                                            (gen/time-limit (min (:time-limit test) 10))))
+                          (gen/until #(and (= :expand (:f %)) (not= :invoke (:type %)))
+                                     (gen/reserve 1 expand
+                                                  (->> canary (gen/stagger (/ 1.0 (:rate test))))))
                           expand)]
          (gen/phases (when (directed-quorum? test)
                        (gen/clients (gen/once {:type :invoke :f :verify-expansion-quorum})))
@@ -819,6 +944,7 @@
                      chaos
                      (when chaos recovery)
                      (when append?
-                       (gen/clients
-                        (gen/phases (gen/once {:type :invoke :f :verify-expansion-restart})
-                                    (gen/once {:type :invoke :f :retire})))))))}))
+                       (gen/synchronize
+                        (gen/clients
+                         (gen/phases (gen/once {:type :invoke :f :verify-expansion-restart})
+                                     (gen/once {:type :invoke :f :retire}))))))))}))
