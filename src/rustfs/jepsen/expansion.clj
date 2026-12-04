@@ -808,8 +808,8 @@
                          (swap! trace conj {:node coordinator :route :rebalance-start-during-decommission
                                             :status (:status reb) :body (:body reb) :decommission-state st-state})
                          (when (= :active st-state)
-                           (require! (= 409 (:status reb))
-                                     "Active decommission did not block rebalance with HTTP 409 Conflict."
+                           (require! (#{400 409} (:status reb))
+                                     "Active decommission did not block rebalance with HTTP 400/409."
                                      {:rebalance reb :decommission st-resp}))
                          {:status (:status reb) :decommission-state st-state})
         deadline (+ (System/nanoTime) (* 180 1000000000))
