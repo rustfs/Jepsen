@@ -312,8 +312,9 @@
                 (let [dir (topo/data-dir i)
                       doc (admin/response-json {:status 200
                                                 :body (c/exec :cat (str dir "/.rustfs.sys/format.json"))})
-                      disk (get-in doc ["erasure" "this"])
-                      sets (get-in doc ["erasure" "sets"])]
+                      xl (or (get doc "xl") (get doc "erasure"))
+                      disk (get xl "this")
+                      sets (get xl "sets")]
                   (require! (and (seq (get doc "id")) (seq disk) (seq sets)
                                  (= 1 (count (filter #{disk} (mapcat identity sets)))))
                             "Invalid on-disk format identity."
