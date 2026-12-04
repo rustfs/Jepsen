@@ -325,9 +325,8 @@
 (defn versioned-checker
   "Verifies S3 versioning guarantees across a Jepsen history:
     1. Every acknowledged PUT or delete marker has a unique, non-empty VersionId.
-    2. Reading by an acknowledged VersionId never returns :not-found unless that
-       exact [key VersionId] was explicitly deleted, and never resurrects after
-       an explicit :delete-version completed before the read started.
+    2. Acknowledged hard deletes allow :not-found only for reads that could
+       observe the deletion, and rule out resurrection in later reads.
     3. Reading by VersionId always matches the exact SHA-256 recorded on PUT.
     4. Final ListObjectVersions includes every live acknowledged version and
        delete marker, excludes explicitly deleted versions, has zero duplicates,
@@ -341,16 +340,15 @@
       (let [ok-ops (filter #(= :ok (:type %)) history)
             puts (filter #(= :put-version (:f %)) ok-ops)
             markers (filter #(= :delete-marker (:f %)) ok-ops)
-            del-version-ack-idx
-            (reduce (fn [acc op]
-                      (let [{:keys [key version-id]} (:value op)]
-                        (if (and key version-id)
-                          (update acc [key version-id]
-                                  #(if % (min % (:index op)) (:index op)))
-                          acc)))
-                    {}
-                    (filter #(= :delete-version (:f %)) ok-ops))
-            del-versions (set (keys del-version-ack-idx))
+            ;; A hard delete can expose an older version or remove the last one.
+            by-key-intervals (mutation-intervals history #{:put-version :delete-marker :delete-version})
+            deletes-by-version
+            (group-by (fn [{:keys [key value]}] [key (:version-id value)])
+                      (filter #(and (= :delete-version (:f %))
+                                    (= :ok (:type %))
+                                    (get-in % [:value :version-id]))
+                              (mapcat val by-key-intervals)))
+            del-versions (set (keys deletes-by-version))
             known-versions (reduce (fn [acc op]
                                      (let [{:keys [key version-id sha256]} (:value op)]
                                        (assoc acc [key version-id] sha256)))
@@ -393,16 +391,16 @@
             (for [op (paired-ok-ops history #{:get-version})
                   :let [{:keys [key version-id sha256 found?]} (:value op)
                         expected-sha (get known-versions [key version-id])
-                        del-idx (get del-version-ack-idx [key version-id])
-                        deleted-before-read? (and del-idx (< del-idx (:start op)))
-                        deleted? (some? del-idx)]
+                        deletes (get deletes-by-version [key version-id])
+                        deleted-before-read? (some #(< (:end %) (:start op)) deletes)
+                        delete-could-affect-read? (some #(< (:start %) (:index op)) deletes)]
                   :when expected-sha
                   :let [err (cond
                               (and found? deleted-before-read?)
                               {:type :resurrected-deleted-version
                                :key key :version-id version-id}
 
-                              (and (not found?) (not deleted?))
+                              (and (not found?) (not delete-could-affect-read?))
                               {:type :lost-acknowledged-version
                                :key key :version-id version-id}
 
@@ -412,10 +410,6 @@
                                :expected expected-sha :actual sha256})]]
               err)
 
-            ;; Include :delete-version in per-key current-state reasoning because
-            ;; deleting the latest delete-marker can legally restore an older version,
-            ;; and deleting the latest version can reveal a prior version or absence.
-            by-key-intervals (mutation-intervals history #{:put-version :delete-marker :delete-version})
             all-known-shas-by-key
             (reduce (fn [acc [[k _] sha]]
                       (if sha (update acc k (fnil conj #{}) sha) acc))
@@ -696,13 +690,16 @@
     3. Every key acknowledged deleted (and never re-PUT) MUST NOT appear in final ListObjectsV2.
     4. Each listed key appears once across the final paginated response.
     5. All cluster nodes return the exact same final key set post-heal.
-    6. Zero tracked mutations yields `:unknown` (never vacuous `true`)."
+    6. Missing final evidence from any configured node or zero tracked mutations yields `:unknown`."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [write-fates (track-put-fates history)
             by-key-intervals (mutation-intervals history #{:put :delete})
             final-lists (filter #(and (= :ok (:type %)) (= :final-list (:f %))) history)
+            expected-nodes (into #{} (map topo/node-name) (:nodes test))
+            observed-nodes (into #{} (keep :node) final-lists)
+            missing-nodes (set/difference expected-nodes observed-nodes)
             per-list-errors
             (for [op final-lists
                   :let [listed-counts (frequencies (map :key (:value op)))
@@ -740,10 +737,14 @@
             errors (vec (concat per-list-errors cross-node-errors))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? final-lists) (empty? by-key-intervals)) :unknown
+                   (or (seq missing-nodes)
+                       (empty? final-lists)
+                       (empty? by-key-intervals)) :unknown
                    :else true)
          :tracked-keys (count by-key-intervals)
          :final-list-checks (count final-lists)
+         :final-list-nodes observed-nodes
+         :missing-final-list-nodes missing-nodes
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
