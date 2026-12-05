@@ -621,4 +621,6 @@
          identity-and-encryption-workloads))
 
 (def explicitly-configured-workloads
-  {:expansion-gate expansion/workload})
+  {:expansion-gate expansion/workload
+   :partition-delete-storm expansion/partition-delete-storm-workload
+   :http1-expect-continue expansion/http1-expect-continue-workload})

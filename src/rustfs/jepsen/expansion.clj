@@ -39,7 +39,9 @@
    :3x2 {:width 6 :parity 3 :nodes 3 :drives-per-node 2 :set-count 1}
    :4x2 {:width 8 :parity 4 :nodes 4 :drives-per-node 2 :set-count 1}
    :4x4 {:width 16 :parity 4 :nodes 4 :drives-per-node 4 :set-count 1}
-   :4x8 {:width 16 :parity 4 :nodes 4 :drives-per-node 8 :set-count 2}})
+   :4x8 {:width 16 :parity 4 :nodes 4 :drives-per-node 8 :set-count 2}
+   :8x8 {:width 16 :parity 4 :nodes 8 :drives-per-node 8 :set-count 4}
+   :12x4 {:width 16 :parity 4 :nodes 12 :drives-per-node 4 :set-count 3}})
 
 ;; Pinned admission-policy revision. Hot and cold evidence must record the same value.
 (def admission-policy-commit "7aac2a2c5b7c882e68c1ce017d8256be2feea27f")
@@ -56,6 +58,11 @@
   "Positive variable-shape same-width multi-pool scenarios."
   {:shape-1x4-2x2 {:baseline :1x4 :joining :2x2}
    :multiset-4x4-4x8 {:baseline :4x4 :joining :4x8}})
+
+(def multi-stage-scenarios
+  "Positive heterogeneous multi-stage expansion scenarios (3+ pools with uniform
+  stripe width W and effective EC parity M; regression coverage for Bug #16)."
+  {:heterogeneous-3pool-4x4-8x8-12x4 {:pools [:4x4 :8x8 :12x4]}})
 
 (def negative-scenario-specs
   "Negative scenarios expecting strict policy rejection in both hot and cold modes."
@@ -76,15 +83,16 @@
   (set (keys profiles)))
 
 (def ^:private fault-peer-topologies
-  #{:2x2 :2x4 :3x2 :4x2 :4x4 :4x8})
+  #{:2x2 :2x4 :3x2 :4x2 :4x4 :4x8 :8x8 :12x4})
 
 (def ^:private fault-general-topologies
-  #{:1x2 :1x4 :2x2 :2x4 :3x2 :4x2 :4x4 :4x8})
+  #{:1x2 :1x4 :2x2 :2x4 :3x2 :4x2 :4x4 :4x8 :8x8 :12x4})
 
 (def scenarios
   (-> #{}
       (into [:append :direct-append])
       (into (keys multi-shape-scenarios))
+      (into (keys multi-stage-scenarios))
       (into (keys negative-scenario-specs))
       (into fault-scenarios)
       (into (keys startup-scenarios))))
@@ -104,32 +112,54 @@
 (defn scenario-joining-topology
   "Return the topology of Pool 1 (the joining pool) for `topology` and `scenario`."
   [topology scenario]
-  (or (get-in multi-shape-scenarios [scenario :joining])
+  (or (second (get-in multi-stage-scenarios [scenario :pools]))
+      (get-in multi-shape-scenarios [scenario :joining])
       (get-in negative-scenario-specs [scenario :joining])
       topology))
+
+(defn scenario-pool-topologies
+  "Return the ordered vector of pool topologies for `topology` and `scenario`
+  (e.g. `[:4x4 :8x8 :12x4]` for `:heterogeneous-3pool-4x4-8x8-12x4`)."
+  [topology scenario]
+  (when-not (profiles topology)
+    (throw (ex-info "Unsupported expansion-gate topology." {:topology topology})))
+  (cond
+    (contains? startup-scenarios scenario) [topology]
+    (contains? multi-stage-scenarios scenario) (vec (get-in multi-stage-scenarios [scenario :pools]))
+    :else [topology (scenario-joining-topology topology scenario)]))
+
+(defn scenario-pool-count
+  "Expected `--pools` count for `scenario` (3 for heterogeneous 3-pool scenarios,
+  2 for standard 2-pool expansion-gate scenarios)."
+  [scenario]
+  (if-let [pool-topos (get-in multi-stage-scenarios [scenario :pools])]
+    (count pool-topos)
+    2))
+
+(defn geometry-tuples
+  "Extract canonical `[[set-count width parity] ...]` tuples from a pool
+  geometry vector (e.g. `[[1 16 4] [4 16 4] [3 16 4]]` for `4x4 + 8x8 + 12x4`)."
+  [geometry]
+  (mapv (fn [{:keys [set-count width parity] :or {set-count 1}}]
+          [set-count width parity])
+        geometry))
 
 (defn required-nodes
   "Exact total number of cluster nodes required for `topology` and `scenario`."
   [topology scenario]
-  (let [base-spec (or (profiles topology)
-                      (throw (ex-info "Unsupported expansion-gate topology." {:topology topology})))]
-    (if (contains? startup-scenarios scenario)
-      (:nodes base-spec)
-      (let [join-spec (profiles (scenario-joining-topology topology scenario))]
-        (+ (:nodes base-spec) (:nodes join-spec))))))
+  (reduce + 0 (map #(:nodes (profiles %)) (scenario-pool-topologies topology scenario))))
 
 (defn node-drives-map
   "Map each node name in `nodes` to the number of data drives it needs for
-  `topology` and `scenario` (supporting variable-shape pools such as 4x4+4x8
-  and 1x4+2x2)."
+  `topology` and `scenario` (supporting variable-shape 2-pool and heterogeneous
+  3-pool plans such as 4x4+4x8, 1x4+2x2, and 4x4+8x8+12x4)."
   [nodes topology scenario]
-  (let [base-spec (profiles topology)
-        join-spec (profiles (scenario-joining-topology topology scenario))
-        base-count (:nodes base-spec)
-        base-nodes (take base-count nodes)
-        join-nodes (drop base-count nodes)]
-    (merge (zipmap (map topo/node-name base-nodes) (repeat (:drives-per-node base-spec)))
-           (zipmap (map topo/node-name join-nodes) (repeat (:drives-per-node join-spec))))))
+  (let [pool-topos (scenario-pool-topologies topology scenario)
+        drives-seq (mapcat (fn [t]
+                             (let [{:keys [nodes drives-per-node]} (profiles t)]
+                               (repeat nodes drives-per-node)))
+                           pool-topos)]
+    (zipmap (map topo/node-name nodes) drives-seq)))
 
 (defn scenario-supported? [topology mode scenario]
   (cond
@@ -141,6 +171,10 @@
 
     (contains? multi-shape-scenarios scenario)
     (and (= topology (get-in multi-shape-scenarios [scenario :baseline]))
+         (contains? #{:hot :cold} mode))
+
+    (contains? multi-stage-scenarios scenario)
+    (and (= topology (first (get-in multi-stage-scenarios [scenario :pools])))
          (contains? #{:hot :cold} mode))
 
     (contains? negative-scenario-specs scenario)
@@ -175,7 +209,10 @@
 (defn node-loss-expectation [{:keys [width parity nodes]}]
   (let [data (- width parity)
         write-quorum (+ data (if (= data parity) 1 0))
-        remaining (- width (quot width nodes))]
+        ;; Ceiling division captures worst-case shards per node in an erasure set
+        ;; (e.g. 16-drive set across 12 nodes => max 2 shards on one node).
+        per-node (max 1 (quot (+ width nodes -1) nodes))
+        remaining (- width per-node)]
     {:remaining remaining :read-quorum data :write-quorum write-quorum
      :read-available? (>= remaining data) :write-available? (>= remaining write-quorum)}))
 
@@ -362,17 +399,286 @@
    #(and (true? (get % "active")) (true? (get % "configLocked")))
    "Failed to enter RustFS pool maintenance."))
 
+;; ---------------------------------------------------------------------------
+;; Bug #17: Retryable Standby Candidate Pool Preflight Error Classification
+;; ---------------------------------------------------------------------------
+
+(def ^:private terminal-preflight-pattern
+  #"(?is)(stripe|set|erasure).{0,100}(width|size|drive.count).{0,100}(mismatch|different|uniform|inconsistent|equal|must match)|(mismatch|different|inconsistent|drift).{0,100}(stripe|set|erasure|parity|storage.class|ec|deployment.id|config)|(parity|storage.class|deployment.id).{0,100}(different|mismatch|inconsistent|drift|exceeds|max(imum)?|less than or equal to)|foreign.{0,60}(deployment|cluster|format)|already formatted.{0,80}(different|other|foreign)|duplicate.{0,40}(endpoint|volume|pool)|invalid.{0,40}(volume|endpoint|syntax|spec)|maintenance.{0,40}(not active|inactive|disabled)")
+
+(def ^:private retryable-bootstrap-preflight-pattern
+  #"(?is)(standby|candidate).{0,100}(not.?yet.?ready|not ready|initializing|bootstrapping|bootstrap|starting|format|unformatted|mid-?init|syncing|pending|unavailable|unreachable)|format(\.json)?.{0,100}(not found|missing|not initialized|uninitialized|bootstrapping|initializing|in progress|pending|mid-?init|not ready)|unformatted|mid-?init|waiting for.{0,80}(standby|candidate|format|peer|disk|quorum|bootstrap)|not yet ready|still (starting|initializing|bootstrapping)|connection refused|temporarily unavailable|unreachable|timed?\s*out|dial tcp|broken pipe|eof")
+
+(defn preflight-error-texts
+  "Extract all error/diagnostic message strings from a RustFS preflight HTTP
+  response (supporting top-level `errors`, `error`, `message`, `peerErrors`,
+  `candidatePools`, and `checks`)."
+  [{:keys [body] :as response}]
+  (let [doc (admin/response-json response)
+        extract-entry (fn extract-entry [x]
+                        (cond
+                          (string? x) (when-not (str/blank? x) [x])
+                          (map? x)
+                          (mapcat identity
+                                  (keep (fn [k]
+                                          (when-let [v (get x k)]
+                                            (extract-entry v)))
+                                        ["error" "errors" "message" "detail" "reason" "statusMessage"]))
+                          (sequential? x) (mapcat extract-entry x)
+                          :else nil))]
+    (if (map? doc)
+      (->> (concat (extract-entry (get doc "errors"))
+                   (extract-entry (get doc "error"))
+                   (extract-entry (get doc "message"))
+                   (extract-entry (get doc "peerErrors"))
+                   (extract-entry (get doc "candidatePools"))
+                   (extract-entry (get doc "checks")))
+           (remove str/blank?)
+           distinct
+           vec)
+      (if (and (string? body) (not (str/blank? body)))
+        [(str/trim body)]
+        []))))
+
+(defn classify-preflight-response
+  "Classify a `/rustfs/admin/v3/pools/preflight` HTTP response during hot
+  expansion (Bug #17):
+    - `:ready` (`:retryable? false`): preflight converged (`readyForHotReload=true`, `maintenanceActive=true`).
+    - `:retryable-bootstrap` (`:retryable? true`): transient standby candidate
+      pool format bootstrap / mid-init / unreachable / 503 error that should be
+      retried until standby initialization settles.
+    - `:terminal-error` (`:retryable? false`): hard policy, stripe-width, EC
+      parity drift, foreign deployment-ID, or maintenance-inactive error that
+      must fail fast instead of spinning until timeout."
+  [{:keys [status] :as response}]
+  (let [doc (admin/response-json response)
+        texts (preflight-error-texts response)
+        transient-status? (or (nil? status) (contains? #{408 425 502 503 504} status))
+        client-error-status? (and (number? status) (<= 400 status 499) (not (#{408 425} status)))
+        terminal-texts (filterv #(re-find terminal-preflight-pattern %) texts)
+        bootstrap-texts (filterv #(re-find retryable-bootstrap-preflight-pattern %) texts)]
+    (cond
+      (and (= 200 status) (map? doc)
+           (true? (get doc "readyForHotReload"))
+           (true? (get doc "maintenanceActive")))
+      {:state :ready :retryable? false :reason :ready :errors []}
+
+      (and (map? doc) (false? (get doc "maintenanceActive")))
+      {:state :terminal-error :retryable? false :reason :maintenance-inactive :errors texts}
+
+      (seq terminal-texts)
+      {:state :terminal-error :retryable? false :reason :policy-or-format-conflict :errors texts}
+
+      transient-status?
+      {:state :retryable-bootstrap :retryable? true :reason :transient-http :errors texts}
+
+      (and (seq texts) (= (count texts) (count bootstrap-texts)))
+      {:state :retryable-bootstrap :retryable? true :reason :standby-format-bootstrap :errors texts}
+
+      (and (= 200 status) (map? doc) (empty? texts)
+           (not (false? (get doc "maintenanceActive"))))
+      {:state :retryable-bootstrap :retryable? true :reason :standby-converging :errors []}
+
+      client-error-status?
+      {:state :terminal-error :retryable? false :reason :client-error :errors texts}
+
+      :else
+      {:state :terminal-error :retryable? false :reason :non-retryable-preflight-error :errors texts})))
+
 (defn- await-preflight! [trace test http coordinator body]
   (let [deadline (+ (System/nanoTime) (* 75 1000000000))]
     (loop []
-      (let [response (record-response! trace test http coordinator :pool-preflight body)]
-        (if (or (true? (get (admin/response-json response) "readyForHotReload"))
-                (>= (System/nanoTime) deadline))
+      (let [response (record-response! trace test http coordinator :pool-preflight body)
+            classification (classify-preflight-response response)]
+        (cond
+          (= :ready (:state classification))
+          (admin/response-json response)
+
+          (= :terminal-error (:state classification))
+          (throw (ex-info "Hot-expansion preflight failed with non-retryable error."
+                          {:classification classification
+                           :response (select-keys response [:status :body])}))
+
+          (>= (System/nanoTime) deadline)
           (require-document! response
                              #(and (true? (get % "readyForHotReload"))
                                    (true? (get % "maintenanceActive")))
-                             "Hot-expansion preflight did not converge.")
+                             (str "Hot-expansion preflight did not converge ("
+                                  (name (:reason classification)) ")."))
+
+          :else
           (do (Thread/sleep 1000) (recur)))))))
+
+;; ---------------------------------------------------------------------------
+;; Bug #19: Post-Hot-Reload Scanner Leader Rebind & Lock-Client Log Checker
+;; ---------------------------------------------------------------------------
+
+(def ^:private no-lock-clients-pattern
+  #"(?i)no\s+lock\s+clients?\s+available")
+
+(defn expansion-transition-class
+  "Classify a hot-expansion node transition:
+    - `:local-to-dist-erasure`: single-node Local -> multi-node DistErasure
+    - `:multi-pool-expansion`: multi-node pool -> expanded multi-pool cluster
+    - `:single-node-multi-pool`: single-node -> single-node multi-pool"
+  [before-nodes after-nodes]
+  (let [n-before (count before-nodes)
+        n-after (count after-nodes)]
+    (cond
+      (and (= 1 n-before) (>= n-after 2)) :local-to-dist-erasure
+      (and (>= n-before 2) (> n-after n-before)) :multi-pool-expansion
+      (and (= 1 n-before) (= 1 n-after)) :single-node-multi-pool
+      :else :other)))
+
+(defn analyze-scanner-rebind-logs
+  "Scan per-node post-hot-reload server logs `{node log-text}` for Bug #19
+  (`No lock clients available`). Returns `{:clean? :no-lock-clients-count :anomalies}`."
+  [node->logs]
+  (let [anomalies
+        (vec
+         (for [[node log-text] (sort-by (comp topo/node-name key) (or node->logs {}))
+               :when (string? log-text)
+               line (str/split-lines log-text)
+               :when (re-find no-lock-clients-pattern line)]
+           {:node (topo/node-name node)
+            :kind :no-lock-clients-available
+            :line (str/trim line)}))]
+    {:clean? (empty? anomalies)
+     :no-lock-clients-count (count anomalies)
+     :anomalies anomalies}))
+
+(defn- extract-scanner-leader
+  [doc]
+  (when (map? doc)
+    (some (fn [k]
+            (let [v (get doc k)]
+              (when (and (string? v) (not (str/blank? v)))
+                (str/trim v))))
+          ["leader" "leaderNode" "leader_node" "scannerLeader" "scanner_leader"])))
+
+(defn- leader-matches-node?
+  [leader-str node-name]
+  (let [l (str/lower-case (str/trim (str leader-str)))
+        n (str/lower-case (topo/node-name node-name))]
+    (or (= l n)
+        (str/starts-with? l (str n ":"))
+        (str/includes? l (str "://" n ":"))
+        (str/ends-with? l (str "://" n)))))
+
+(defn evaluate-scanner-leader-rebind
+  "Pure evaluator for Bug #19 post-hot-reload scanner leader rebind & zero
+  `No lock clients available` across `Local -> DistErasure` and multi-pool
+  expansion."
+  [{:keys [before-nodes after-nodes before-generation after-generation
+           scanner-statuses node-logs require-leader-field?]
+    :or {require-leader-field? false}}]
+  (let [transition (expansion-transition-class before-nodes after-nodes)
+        log-analysis (analyze-scanner-rebind-logs node-logs)
+        expected-nodes (mapv topo/node-name after-nodes)
+        norm-statuses (into {} (map (fn [[k v]] [(topo/node-name k) v])) (or scanner-statuses {}))
+        missing-status-nodes (vec (remove #(contains? norm-statuses %) expected-nodes))
+        parsed-docs (into {}
+                          (for [[n resp] norm-statuses]
+                            [n (cond
+                                 (and (map? resp) (contains? resp :status))
+                                 {:status (:status resp) :doc (admin/response-json resp) :body (:body resp)}
+                                 (map? resp)
+                                 {:status 200 :doc resp}
+                                 :else {:status 0 :doc nil})]))
+        bad-status-nodes (vec (for [[n {:keys [status doc]}] parsed-docs
+                                    :when (not (and (= 200 status) (map? doc)))]
+                                {:node n :status status}))
+        status-error-nodes (vec (for [[n {:keys [doc]}] parsed-docs
+                                      :when (map? doc)
+                                      :let [err (or (get doc "error") (get doc "lastError") (get doc "last_error"))]
+                                      :when (and (string? err) (not (str/blank? err))
+                                                 (re-find no-lock-clients-pattern err))]
+                                  {:node n :error err}))
+        observed-leaders (vec (keep (fn [[n {:keys [doc]}]]
+                                      (when-let [ldr (extract-scanner-leader doc)]
+                                        {:node n :leader ldr}))
+                                    parsed-docs))
+        distinct-leaders (vec (distinct (map :leader observed-leaders)))
+        invalid-leaders (vec (remove (fn [ldr]
+                                       (some #(leader-matches-node? ldr %) expected-nodes))
+                                     distinct-leaders))
+        errors (cond-> []
+                 (not (:clean? log-analysis))
+                 (conj {:type :scanner-no-lock-clients-available
+                        :count (:no-lock-clients-count log-analysis)
+                        :anomalies (vec (take 10 (:anomalies log-analysis)))})
+
+                 (seq missing-status-nodes)
+                 (conj {:type :missing-scanner-status :nodes missing-status-nodes})
+
+                 (seq bad-status-nodes)
+                 (conj {:type :scanner-status-unavailable :nodes bad-status-nodes})
+
+                 (seq status-error-nodes)
+                 (conj {:type :scanner-status-lock-client-error :nodes status-error-nodes})
+
+                 (and (number? before-generation) (number? after-generation)
+                      (<= after-generation before-generation))
+                 (conj {:type :topology-generation-did-not-advance
+                        :before before-generation :after after-generation})
+
+                 (and require-leader-field? (empty? distinct-leaders))
+                 (conj {:type :scanner-leader-not-reported :nodes expected-nodes})
+
+                 (> (count distinct-leaders) 1)
+                 (conj {:type :scanner-leader-disagreement :leaders observed-leaders})
+
+                 (seq invalid-leaders)
+                 (conj {:type :scanner-leader-not-rebound
+                        :invalid-leaders invalid-leaders
+                        :active-nodes expected-nodes}))]
+    {:valid? (empty? errors)
+     :transition-class transition
+     :leader (first distinct-leaders)
+     :log-analysis log-analysis
+     :checked-nodes expected-nodes
+     :errors errors}))
+
+(defn- node-log-offsets!
+  [test nodes]
+  (c/on-nodes test nodes
+              (fn [_ _]
+                (c/su
+                 (or (parse-long (str/trim (c/exec :stat :-c "%s" db/log-file
+                                                   (c/lit "2>/dev/null || echo 0"))))
+                     0)))))
+
+(defn- collect-node-logs!
+  [test nodes offsets]
+  (c/on-nodes test nodes
+              (fn [_ node]
+                (c/su
+                 (let [off (long (or (get offsets node) 0))]
+                   (c/exec :tail :-c (str "+" (inc off)) db/log-file
+                           (c/lit "2>/dev/null || true")))))))
+
+(defn- verify-post-reload-scanner-rebind!
+  [trace test http before-nodes after-nodes reload-doc log-offsets]
+  (let [scanner-statuses
+        (into {}
+              (for [node after-nodes]
+                (let [resp (try
+                             (record-response! trace test http node :scanner-status)
+                             (catch Throwable e
+                               {:status 0 :body (or (.getMessage e) "")}))]
+                  [node resp])))
+        node-logs (collect-node-logs! test after-nodes log-offsets)
+        report (evaluate-scanner-leader-rebind
+                {:before-nodes before-nodes
+                 :after-nodes after-nodes
+                 :before-generation (get reload-doc "previousGeneration")
+                 :after-generation (get reload-doc "newGeneration")
+                 :scanner-statuses scanner-statuses
+                 :node-logs node-logs})]
+    (require! (:valid? report)
+              "Post-hot-reload scanner leader rebind or lock-client log check failed."
+              report)
+    report))
 
 (defn successful-reload?
   "Reject partial commit even if the coordinator replies HTTP 200/reloaded=true."
@@ -581,13 +887,16 @@
                 (when-not (true? (get st "active"))
                   (begin! trace test http coordinator "expand")
                   (await-preflight! trace test http coordinator check-body))))
+          log-offsets (node-log-offsets! test target-nodes)
           cutover-start (util/relative-time-nanos)
           result (reload! trace test http coordinator exit-body old-count new-count "expand")
           cutover-end (util/relative-time-nanos)]
       (reset! (:active-pools-atom test) new-count)
       (reset! (:active-expansion-nodes test) target-nodes)
       (ready! test target-nodes)
-      (let [idempotency
+      (let [scanner-rebind (verify-post-reload-scanner-rebind!
+                            trace test http old-nodes target-nodes result log-offsets)
+            idempotency
             (when (= :fault-retry-idempotency scenario)
               ;; Simulate a lost HTTP response: replay the exact exit/reload request
               ;; and prove no duplicate pool is appended.
@@ -606,6 +915,7 @@
             sweep (cross-node-canary-sweep! test target-nodes coordinator state)]
         (cond-> (assoc result
                        :cutover {:start cutover-start :end cutover-end}
+                       :scanner-rebind scanner-rebind
                        :cross-node-sweep sweep)
           fault-evidence (assoc :fault-evidence fault-evidence)
           idempotency (assoc :idempotency-evidence idempotency))))))
@@ -830,91 +1140,148 @@
                    (or (nil? (get detail "capacityReservation"))
                        (some? (get-in detail ["capacityReservation" "releasedAt"]))))
               "Pool completed with unresolved migration work." {:status complete})
-    (if (= :hot (:expansion-mode test))
-      (do
-        (begin! trace test http coordinator "decommission")
-        (db/stage-expansion-config! test remaining after config)
-        (require-document!
-         (record-response! trace test http coordinator :pool-config-check "{}")
-         #(true? (get % "valid")) "Retirement configuration check failed.")
-        (await-preflight! trace test http coordinator "{}")
-        (reload! trace test http coordinator "{\"apply\":true}" 2 1 "decommission")
-        (require! (= survivors-before (process-snapshot! test remaining))
-                  "A survivor restarted during hot retirement." {:before survivors-before})
-        (stop! test retired))
-      (do
-        (stop! test nodes)
-        (db/stage-expansion-config! test remaining after config)
-        (boot! test remaining)
-        (ready! test remaining)))
-    ;; Single-pool decommission safety: retiring the last surviving pool must be rejected.
-    (let [last-pool-attempt (raw-post! test http coordinator
-                                       (str (:pool-decommission-start admin/paths) "?pool=0&by-id=true") "")]
-      (swap! trace conj {:node coordinator :route :decommission-last-pool-check
-                         :status (:status last-pool-attempt) :body (:body last-pool-attempt)})
-      (require! (not (<= 200 (:status last-pool-attempt) 299))
-                "Cluster allowed decommissioning the last remaining pool."
-                {:response last-pool-attempt}))
+    (let [new-pool-count (count geometry)
+          old-pool-count (inc new-pool-count)]
+      (if (= :hot (:expansion-mode test))
+        (do
+          (begin! trace test http coordinator "decommission")
+          (db/stage-expansion-config! test remaining after config)
+          (require-document!
+           (record-response! trace test http coordinator :pool-config-check "{}")
+           #(true? (get % "valid")) "Retirement configuration check failed.")
+          (await-preflight! trace test http coordinator "{}")
+          (reload! trace test http coordinator "{\"apply\":true}" old-pool-count new-pool-count "decommission")
+          (require! (= survivors-before (process-snapshot! test remaining))
+                    "A survivor restarted during hot retirement." {:before survivors-before})
+          (stop! test retired))
+        (do
+          (stop! test nodes)
+          (db/stage-expansion-config! test remaining after config)
+          (boot! test remaining)
+          (ready! test remaining)))
+      ;; Single-pool decommission safety: retiring the last surviving pool must be rejected.
+      (when (== 1 new-pool-count)
+        (let [last-pool-attempt (raw-post! test http coordinator
+                                           (str (:pool-decommission-start admin/paths) "?pool=0&by-id=true") "")]
+          (swap! trace conj {:node coordinator :route :decommission-last-pool-check
+                             :status (:status last-pool-attempt) :body (:body last-pool-attempt)})
+          (require! (not (<= 200 (:status last-pool-attempt) 299))
+                    "Cluster allowed decommissioning the last remaining pool."
+                    {:response last-pool-attempt}))))
     {:drain complete
      :conflict-probe conflict-probe
      :retired retired
      :surviving (evidence! trace test http remaining after geometry config)}))
 
 (defn target-config
-  "Compute baseline and target topology geometry and RUSTFS_VOLUMES for `test`."
+  "Compute baseline, multi-stage transition plans, and final target topology
+  geometry and RUSTFS_VOLUMES for `test` (supporting 2-pool and heterogeneous
+  3-pool scenarios such as `4x4 [1x16] -> +8x8 [4x16] -> +12x4 [3x16]`)."
   [test]
   (let [scenario (:expansion-scenario test)
         topology (:topology test)
         port (:s3-port test)
-        old (db/active-cluster-nodes test)
-        new-topology (scenario-joining-topology topology scenario)
-        joining (vec (take (:nodes (topo/topologies new-topology))
-                           (remove (set old) (:nodes test))))
-        before (topo/volumes-arg old topology port 1)
-        added (topo/volumes-arg joining new-topology port 1)
+        pool-topos (scenario-pool-topologies topology scenario)
         parity (case scenario
                  :mixed-width 2
                  :retained-ec-drift 3
                  (:parity (profiles topology)))
-        baseline (assoc (profiles topology) :parity parity)
-        new-pool (assoc (profiles new-topology) :parity (if (= :snsd-mixed-width scenario)
-                                                          (:parity (profiles new-topology))
-                                                          parity))]
-    {:before before :retained old :joining joining :added added
-     :baseline-geometry [baseline] :target-geometry [baseline new-pool]
-     :after (str before " " added)}))
+        pool-specs (vec (map-indexed
+                         (fn [idx t]
+                           (let [base (profiles t)
+                                 p (if (and (= :snsd-mixed-width scenario) (pos? idx))
+                                     (:parity base)
+                                     parity)]
+                             (assoc base :parity p)))
+                         pool-topos))
+        all-nodes (vec (:nodes test))
+        ;; Partition cluster nodes per pool sequentially.
+        pool-node-groups
+        (loop [rem all-nodes
+               [t & more] pool-topos
+               groups []]
+          (if-not t
+            groups
+            (let [n (:nodes (profiles t))
+                  grp (subvec rem 0 n)]
+              (recur (subvec rem n) more (conj groups grp)))))
+        pool-volumes (mapv (fn [grp t] (topo/volumes-arg grp t port 1))
+                           pool-node-groups pool-topos)
+        old (first pool-node-groups)
+        joining (vec (mapcat identity (rest pool-node-groups)))
+        before (first pool-volumes)
+        added (str/join " " (rest pool-volumes))
+        after (str/join " " pool-volumes)
+        stages (vec
+                (for [idx (range 1 (count pool-topos))]
+                  (let [stage-retained (vec (mapcat identity (subvec pool-node-groups 0 idx)))
+                        stage-joining (nth pool-node-groups idx)
+                        stage-before (str/join " " (subvec pool-volumes 0 idx))
+                        stage-added (nth pool-volumes idx)
+                        stage-after (str/join " " (subvec pool-volumes 0 (inc idx)))]
+                    {:stage-index idx
+                     :retained stage-retained
+                     :joining stage-joining
+                     :before stage-before
+                     :added stage-added
+                     :after stage-after
+                     :before-geometry (subvec pool-specs 0 idx)
+                     :target-geometry (subvec pool-specs 0 (inc idx))})))]
+    {:before before
+     :retained old
+     :joining joining
+     :added added
+     :pool-topologies pool-topos
+     :baseline-geometry [(first pool-specs)]
+     :target-geometry pool-specs
+     :target-geometry-tuples (geometry-tuples pool-specs)
+     :stages stages
+     :after after}))
 
 (defn- append!
   [trace test http state]
-  (let [{:keys [before retained joining after baseline-geometry target-geometry] :as target} (target-config test)
-        nodes (into retained joining)
+  (let [{:keys [before retained joining baseline-geometry stages] :as target} (target-config test)
+        all-nodes (into retained joining)
         scenario (:expansion-scenario test)
         config (:expansion-policy test)
         baseline (evidence! trace test http retained before baseline-geometry config)
         seeds (:seeds @state)
         marker (:marker @state)
-        mode (:expansion-mode test)
-        reload (if (= :hot mode)
-                 (hot-expand! trace test http retained joining before after config state)
-                 (cold-expand! test retained nodes after config))
-        ;; Pre-restart persistent config verification: `evidence!` validates
-        ;; `config-snapshot!` on EVERY node (retained + joining) before any restart.
-        expanded (evidence! trace test http nodes after target-geometry config)
-        retained-processes (select-keys (:processes expanded) retained)]
-    (compare-durable! baseline expanded)
-    (if (= :hot mode)
-      (require! (and (= (:processes baseline) retained-processes)
-                     (every? #(== % (get reload "newGeneration")) (vals (:topology-generations expanded))))
-                "Hot cutover restarted a retained process or left an old generation." {:expanded expanded})
-      (require! (different-processes? (:processes baseline) retained-processes)
-                "Cold expansion did not restart every retained process." {:expanded expanded}))
-    (swap! state assoc :expanded expanded :target target)
-    {:scenario scenario :mode mode :baseline baseline :expanded expanded
-     :cutover (:cutover reload)
-     :cross-node-sweep (:cross-node-sweep reload)
-     :fault-evidence (:fault-evidence reload)
-     :idempotency-evidence (:idempotency-evidence reload)
-     :objects (versioned-evidence! test nodes (into seeds (:canaries @state)) marker)}))
+        mode (:expansion-mode test)]
+    (loop [[stage & more] stages
+           prev-evidence baseline
+           last-reload nil
+           stage-reloads []]
+      (if-not stage
+        (do
+          (swap! state assoc :expanded prev-evidence :target target)
+          {:scenario scenario :mode mode :baseline baseline :expanded prev-evidence
+           :stage-reloads stage-reloads
+           :cutover (:cutover last-reload)
+           :scanner-rebind (:scanner-rebind last-reload)
+           :cross-node-sweep (:cross-node-sweep last-reload)
+           :fault-evidence (:fault-evidence last-reload)
+           :idempotency-evidence (:idempotency-evidence last-reload)
+           :objects (versioned-evidence! test all-nodes (into seeds (:canaries @state)) marker)})
+        (let [stage-retained (:retained stage)
+              stage-joining (:joining stage)
+              stage-nodes (into stage-retained stage-joining)
+              reload (if (= :hot mode)
+                       (hot-expand! trace test http stage-retained stage-joining
+                                    (:before stage) (:after stage) config state)
+                       (cold-expand! test stage-retained stage-nodes (:after stage) config))
+              ;; Pre-restart persistent config verification: `evidence!` validates
+              ;; `config-snapshot!` on EVERY node (retained + joining) before any restart.
+              expanded (evidence! trace test http stage-nodes (:after stage) (:target-geometry stage) config)
+              retained-processes (select-keys (:processes expanded) stage-retained)]
+          (compare-durable! prev-evidence expanded)
+          (if (= :hot mode)
+            (require! (and (= (:processes prev-evidence) retained-processes)
+                           (every? #(== % (get reload "newGeneration")) (vals (:topology-generations expanded))))
+                      "Hot cutover restarted a retained process or left an old generation." {:expanded expanded})
+            (require! (different-processes? (:processes prev-evidence) retained-processes)
+                      "Cold expansion did not restart every retained process." {:expanded expanded}))
+          (recur more expanded reload (conj stage-reloads reload)))))))
 
 (defn- verify-restart! [trace test http state]
   (let [{:keys [expanded target seeds marker canaries]} @state
@@ -1137,7 +1504,7 @@
         survivors joining
         volumes added
         config (:expansion-policy test)
-        geometry [(last target-geometry)]
+        geometry (vec (rest target-geometry))
         retired (retirement! trace test http nodes survivors volumes geometry config)
         objects (into (:seeds @state) (:canaries @state))
         preserved (versioned-evidence! test survivors objects (:marker @state))]
@@ -1403,6 +1770,7 @@
             cutover (get-in (first expand) [:value :cutover])
             cutover-start (:start cutover)
             cutover-end (:end cutover)
+            scanner-rebind (get-in (first expand) [:value :scanner-rebind])
             spanning (filter #(spans-cutover? % cutover-start cutover-end) spans)
             canary-nodes-hit (set (keep #(get-in % [:value :target-node]) canary))
             errors (cond-> []
@@ -1415,6 +1783,9 @@
                      (not (and (= 1 (count expand)) (= :ok (:type (first expand)))
                                (seq (get-in (first expand) [:value :objects]))))
                      (conj {:type :missing-or-failed-expansion :operations (vec expand)})
+
+                     (and (some? scanner-rebind) (not (true? (:valid? scanner-rebind))))
+                     (conj {:type :scanner-leader-rebind-failed :scanner-rebind scanner-rebind})
 
                      (and append?
                           (not (and (= 1 (count restart)) (= :ok (:type (first restart)))
@@ -1535,3 +1906,341 @@
                          (gen/phases (gen/once {:type :invoke :f :verify-expansion-restart})
                                      (gen/once {:type :invoke :f :verify-rebalance})
                                      (gen/once {:type :invoke :f :retire}))))))))}))
+
+;; ---------------------------------------------------------------------------
+;; Bug #19: Standalone Post-Hot-Reload Scanner Leader Rebind Checker
+;; ---------------------------------------------------------------------------
+
+(defn scanner-leader-rebind-checker
+  "Standalone fail-closed Jepsen checker verifying post-hot-reload scanner
+  leader rebind and zero `No lock clients available` log errors across both
+  `Local -> DistErasure` and multi-pool expansion transitions (Bug #19).
+
+  Accepts either pre-evaluated `:scanner-rebind` evidence or raw
+  `{:before-nodes :after-nodes :scanner-statuses :node-logs ...}` maps attached
+  to `:verify-scanner-rebind` or `:expand` `:ok` ops. Returns `:valid? :unknown`
+  when no rebind evidence is observed."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [ops (filterv #(and (#{:verify-scanner-rebind :expand} (:f %))
+                               (= :ok (:type %)))
+                         history)
+            evidences (vec (keep (fn [op]
+                                   (or (get-in op [:value :scanner-rebind])
+                                       (when (= :verify-scanner-rebind (:f op))
+                                         (:value op))))
+                                 ops))]
+        (if (empty? evidences)
+          {:valid? :unknown
+           :reason :missing-scanner-rebind-evidence
+           :errors []}
+          (let [evaluated (mapv (fn [ev]
+                                  (if (and (contains? ev :valid?) (contains? ev :log-analysis))
+                                    ev
+                                    (evaluate-scanner-leader-rebind ev)))
+                                evidences)
+                errors (vec (mapcat :errors evaluated))]
+            {:valid? (empty? errors)
+             :transitions (mapv :transition-class evaluated)
+             :leaders (vec (keep :leader evaluated))
+             :evaluations evaluated
+             :errors errors}))))))
+
+;; ---------------------------------------------------------------------------
+;; Bugs #15 & #18: Partitioned Overwrite-Then-Delete Storm, Mandatory Post-Heal
+;; `DeleteBucket` Cleanliness Verification & Delete-Recovery Log Checker
+;; ---------------------------------------------------------------------------
+
+(def delete-recovery-log-patterns
+  "Server log patterns diagnosing delete-recovery / generation-conflict failures
+  discovered during partitioned overwrite-then-delete storms (Bugs #15 & #18)."
+  [[:bucket-not-empty #"(?i)BucketNotEmpty"]
+   [:blocked-delete-generation-conflict #"(?i)blocked_delete_generation_conflict"]
+   [:delete-recovery-legacy-ambiguous #"(?i)DeleteRecoveryLegacyAmbiguous"]])
+
+(defn analyze-delete-recovery-logs
+  "Scan per-node server log map `{node log-text}` for Bug #15 & #18 delete
+  recovery markers (`BucketNotEmpty`, `blocked_delete_generation_conflict`,
+  `DeleteRecoveryLegacyAmbiguous`)."
+  [node->logs]
+  (let [anomalies
+        (vec
+         (for [[node log-text] (sort-by (comp topo/node-name key) (or node->logs {}))
+               :when (string? log-text)
+               line (str/split-lines log-text)
+               [kind pat] delete-recovery-log-patterns
+               :when (re-find pat line)]
+           {:node (topo/node-name node)
+            :kind kind
+            :line (str/trim line)}))
+        by-kind (merge {:bucket-not-empty []
+                        :blocked-delete-generation-conflict []
+                        :delete-recovery-legacy-ambiguous []}
+                       (update-vals (group-by :kind anomalies) vec))]
+    {:clean? (empty? anomalies)
+     :anomaly-count (count anomalies)
+     :by-kind by-kind
+     :anomalies anomalies}))
+
+(defn delete-bucket-cleanliness-errors
+  "Pure validator for mandatory post-heal `DeleteBucket` cleanliness & delete
+  recovery log verification (Bugs #15 & #18)."
+  [{:keys [cleanliness cross-node-absent? node-logs]}]
+  (let [log-report (when (map? node-logs) (analyze-delete-recovery-logs node-logs))]
+    (cond-> []
+      (not (map? cleanliness))
+      (conj {:type :missing-delete-bucket-cleanliness})
+
+      (and (map? cleanliness) (true? (:bucket-not-empty? cleanliness)))
+      (conj {:type :delete-bucket-not-empty
+             :bucket (:bucket cleanliness)
+             :error (:delete-error cleanliness)})
+
+      (and (map? cleanliness)
+           (not (true? (:bucket-not-empty? cleanliness)))
+           (not (true? (:delete-bucket-ok? cleanliness))))
+      (conj {:type :delete-bucket-failed
+             :bucket (:bucket cleanliness)
+             :error (:delete-error cleanliness)})
+
+      (and (map? cleanliness)
+           (or (pos? (long (:remaining-objects cleanliness 0)))
+               (pos? (long (:remaining-versions cleanliness 0)))))
+      (conj {:type :phantom-objects-after-purge
+             :bucket (:bucket cleanliness)
+             :remaining-objects (:remaining-objects cleanliness 0)
+             :remaining-versions (:remaining-versions cleanliness 0)})
+
+      (and (map? cleanliness) (true? (:delete-bucket-ok? cleanliness))
+           (false? (:absent-after-delete? cleanliness)))
+      (conj {:type :bucket-present-after-delete :bucket (:bucket cleanliness)})
+
+      (false? cross-node-absent?)
+      (conj {:type :bucket-resurrected-on-peer-node :bucket (:bucket cleanliness)})
+
+      (and log-report (not (:clean? log-report)))
+      (conj {:type :delete-recovery-log-anomaly
+             :anomaly-count (:anomaly-count log-report)
+             :by-kind (:by-kind log-report)
+             :anomalies (vec (take 12 (:anomalies log-report)))}))))
+
+(defn partition-delete-storm-checker
+  "Fail-closed Jepsen checker for the partitioned overwrite-then-delete storm
+  regression workload (Bugs #15 & #18):
+    - Anti-vacuous: requires observed overwrites, deletes, post-heal
+      `DeleteBucket` cleanliness evidence, and per-node server log scans.
+    - Fails closed on `BucketNotEmpty`, remaining phantom objects, cross-node
+      bucket resurrection, `blocked_delete_generation_conflict`, or
+      `DeleteRecoveryLegacyAmbiguous`."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [completed (remove #(= :invoke (:type %)) history)
+            overwrites (filter #(= :storm-overwrite (:f %)) completed)
+            deletes (filter #(= :storm-delete (:f %)) completed)
+            ok-mutations (count (filter #(= :ok (:type %)) (concat overwrites deletes)))
+            verifies (filterv #(= :storm-delete-bucket-verify (:f %)) completed)
+            final-verify (last verifies)
+            v (:value final-verify)
+            has-cleanliness? (and (= :ok (:type final-verify)) (map? (:cleanliness v)))
+            has-logs? (and (= :ok (:type final-verify)) (map? (:node-logs v)))
+            errors (if (= :ok (:type final-verify))
+                     (delete-bucket-cleanliness-errors v)
+                     (if final-verify
+                       [{:type :delete-bucket-verify-failed :error (:error final-verify)}]
+                       []))
+            log-analysis (when has-logs? (analyze-delete-recovery-logs (:node-logs v)))]
+        {:valid? (cond
+                   (seq errors) false
+                   (or (empty? overwrites)
+                       (empty? deletes)
+                       (zero? ok-mutations)
+                       (not has-cleanliness?)
+                       (not has-logs?)) :unknown
+                   :else true)
+         :overwrites (count overwrites)
+         :deletes (count deletes)
+         :ok-mutations ok-mutations
+         :cleanliness (:cleanliness v)
+         :log-analysis log-analysis
+         :errors errors}))))
+
+(defrecord PartitionDeleteStormClient [conn storm-bucket state]
+  client/Client
+  (open! [this test node]
+    (assoc this :conn (start-client test node)))
+
+  (setup! [_ test]
+    (locking state
+      (when-not (:setup? @state)
+        (let [nodes (db/active-cluster-nodes test)
+              c (start-client test (first nodes))]
+          (try
+            (s3/ensure-bucket! c storm-bucket :versioned? false)
+            (let [offsets (try (node-log-offsets! test nodes)
+                               (catch Throwable _ {}))]
+              (swap! state assoc :setup? true :log-offsets offsets))
+            (finally (s3/close-client! c)))))))
+
+  (invoke! [_ test op]
+    (case (:f op)
+      :storm-overwrite
+      (let [{:keys [key body]} (:value op)]
+        (try
+          (let [{:keys [sha256 etag]} (s3/put-object! conn storm-bucket key body)]
+            (assoc op :type :ok :value {:key key :sha256 sha256 :etag etag}))
+          (catch Throwable e
+            (let [{:keys [class status code message]} (s3/classify-exception e)]
+              (if (#{:precondition :definite-fail} class)
+                (assoc op :type :fail :error [class status code message])
+                (assoc op :type :info :error [class status code message]))))))
+
+      :storm-delete
+      (let [{:keys [key]} (:value op)]
+        (try
+          (s3/delete-object! conn storm-bucket key)
+          (assoc op :type :ok :value {:key key})
+          (catch Throwable e
+            (let [{:keys [class status code message]} (s3/classify-exception e)]
+              (if (= :not-found class)
+                (assoc op :type :ok :value {:key key :already-absent? true})
+                (if (#{:precondition :definite-fail} class)
+                  (assoc op :type :fail :error [class status code message])
+                  (assoc op :type :info :error [class status code message])))))))
+
+      :storm-delete-bucket-verify
+      (try
+        (let [nodes (db/active-cluster-nodes test)
+              cleanliness (s3/purge-and-delete-bucket! conn storm-bucket :versioned? false)
+              peer-checks (into {}
+                                (for [n nodes]
+                                  [n (let [pc (start-client test n)]
+                                       (try
+                                         (not (s3/head-bucket! pc storm-bucket))
+                                         (catch Throwable _ false)
+                                         (finally (s3/close-client! pc))))]))
+              node-logs (collect-node-logs! test nodes (:log-offsets @state))]
+          (assoc op :type :ok
+                 :value {:cleanliness cleanliness
+                         :cross-node-absent? (every? true? (vals peer-checks))
+                         :peer-checks peer-checks
+                         :node-logs node-logs}))
+        (catch Throwable e
+          (assoc op :type :fail :error {:message (.getMessage e) :data (ex-data e)})))))
+
+  (teardown! [_ _])
+  (close! [_ _] (s3/close-client! conn)))
+
+(defn partition-delete-storm-workload
+  "Regression workload for Bugs #15 & #18: drives an overwrite-then-delete storm
+  against a bounded hot key pool across a partitioned cluster, then runs a
+  mandatory post-heal purge + `DeleteBucket` cleanliness verification and
+  cluster-wide delete-recovery log scan (`BucketNotEmpty`,
+  `blocked_delete_generation_conflict`, `DeleteRecoveryLegacyAmbiguous`)."
+  [opts]
+  (let [storm-bucket (str (:bucket opts "jepsen") "-delete-storm")
+        key-pool (max 4 (long (:key-count opts 4)))
+        seq-n (atom 0)
+        state (atom {})
+        overwrite-gen (fn [_ _]
+                        (let [n (swap! seq-n inc)
+                              k (str "storm-k-" (mod n key-pool))]
+                          {:type :invoke :f :storm-overwrite
+                           :value {:key k :body (str "overwrite-" n "-" (apply str (repeat 64 "X")))}}))
+        delete-gen (fn [_ _]
+                     (let [k (str "storm-k-" (rand-int key-pool))]
+                       {:type :invoke :f :storm-delete :value {:key k}}))]
+    {:client (->PartitionDeleteStormClient nil storm-bucket state)
+     :generator (gen/mix [overwrite-gen overwrite-gen delete-gen])
+     :final-generator (gen/once {:type :invoke :f :storm-delete-bucket-verify})
+     :checker (partition-delete-storm-checker)}))
+
+;; ---------------------------------------------------------------------------
+;; Bug #20: HTTP/1.1 `Expect: 100-continue` 0-Byte + Non-Empty Keep-Alive
+;; Interop Checker & Workload
+;; ---------------------------------------------------------------------------
+
+(defn expect-100-continue-checker
+  "Fail-closed Jepsen checker verifying HTTP/1.1 `Expect: 100-continue` 0-byte
+  and non-empty `PutObject` keep-alive interop across cluster nodes (Bug #20)."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [probes (filterv #(and (= :expect-100-continue-probe (:f %))
+                                  (not= :invoke (:type %)))
+                            history)]
+        (if (empty? probes)
+          {:valid? :unknown
+           :reason :no-expect-100-continue-probes
+           :errors []}
+          (let [errors
+                (vec
+                 (mapcat
+                  (fn [op]
+                    (let [v (:value op)]
+                      (cond
+                        (not= :ok (:type op))
+                        [{:type :expect-100-continue-probe-failed
+                          :node (:node v)
+                          :client-anomaly? (boolean (:client-anomaly? v))
+                          :error (:error op)}]
+
+                        :else
+                        (let [anomalies (or (seq (:anomalies v))
+                                            (s3/detect-expect-100-continue-anomalies v))]
+                          (mapv #(assoc % :node (:node v) :endpoint (:endpoint v)) anomalies)))))
+                  probes))]
+            {:valid? (empty? errors)
+             :probes (count probes)
+             :nodes (vec (distinct (keep #(get-in % [:value :node]) probes)))
+             :errors errors}))))))
+
+(defrecord Expect100ContinueClient [endpoint bucket node counter]
+  client/Client
+  (open! [this test n]
+    (assoc this :node n :endpoint (node-endpoint test n)))
+
+  (setup! [_ test]
+    (let [c (start-client test (first (:nodes test)))]
+      (try
+        (s3/ensure-bucket! c bucket :versioned? false)
+        (finally (s3/close-client! c)))))
+
+  (invoke! [_ test op]
+    (case (:f op)
+      :expect-100-continue-probe
+      (let [idx (swap! counter inc)
+            payload (s3/deterministic-payload-bytes idx 4096)]
+        (try
+          (let [res (s3/probe-expect-100-continue-keepalive!
+                     {:endpoint endpoint
+                      :bucket bucket
+                      :key-prefix (str "expect100-" (topo/node-name node) "-" idx)
+                      :payload payload
+                      :access-key (:access-key test)
+                      :secret-key (:secret-key test)
+                      :timeout-ms (:request-timeout-ms test 5000)
+                      :expect-timeout-ms 2000})]
+            (assoc op :type :ok :value (assoc res :node node)))
+          (catch Throwable e
+            (assoc op :type :fail
+                   :value {:node node :endpoint endpoint
+                           :client-anomaly? (s3/expect-continue-client-anomaly? e)}
+                   :error {:message (.getMessage e)
+                           :classified (s3/classify-exception e)}))))))
+
+  (teardown! [_ _])
+  (close! [_ _]))
+
+(defn http1-expect-continue-workload
+  "Regression workload for Bug #20: probes every cluster node with persistent
+  HTTP/1.1 `Expect: 100-continue` 0-byte + non-empty `PutObject` keep-alive
+  sequences and fails closed on any framing desync, stray/duplicate `100
+  Continue`, timeout, premature disconnect, or payload truncation."
+  [opts]
+  (let [counter (atom 0)]
+    {:client (->Expect100ContinueClient nil (:bucket opts "jepsen") nil counter)
+     :generator (gen/repeat {:type :invoke :f :expect-100-continue-probe})
+     :final-generator (gen/each-node (gen/once {:type :invoke :f :expect-100-continue-probe}))
+     :checker (expect-100-continue-checker)}))

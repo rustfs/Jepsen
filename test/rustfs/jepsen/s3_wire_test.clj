@@ -4,7 +4,8 @@
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.s3 :as s3])
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
-           [java.net InetSocketAddress]
+           [java.io BufferedInputStream ByteArrayOutputStream]
+           [java.net InetAddress InetSocketAddress ServerSocket Socket]
            [java.nio.charset StandardCharsets]
            [java.time Instant]
            [software.amazon.awssdk.core.exception SdkClientException]
@@ -282,3 +283,234 @@
         (is (= ["bytes=1-2"] (get-in range-get [:headers "range"])))
         (is (= [(s3/sha256-hex "abcd") (s3/sha256-hex "bc") 206 "bytes 1-2/4"]
                [(:sha256 g) (:sha256 r) (:status r) (:content-range r)]))))))
+
+(deftest purge-and-delete-bucket-wire-test-bugs-15-and-18
+  (testing "clean purge + DeleteBucket + absent HeadBucket succeeds"
+    (let [live-keys (atom #{"k1" "k2"})
+          bucket-exists? (atom true)]
+      (with-s3-server
+        (fn [exchange {:keys [method query]} _]
+          (let [uri-path (.getRawPath (.getRequestURI ^HttpExchange exchange))]
+            (cond
+              (and (= "GET" method) (= "/storm-bkt" uri-path))
+              (let [items (apply str (for [k (sort @live-keys)]
+                                       (str "<Contents><Key>" k "</Key><Size>1</Size></Contents>")))]
+                (xml-response! exchange 200
+                               (str "<ListBucketResult><IsTruncated>false</IsTruncated>" items "</ListBucketResult>")))
+
+              (and (= "DELETE" method) (str/starts-with? uri-path "/storm-bkt/"))
+              (let [k (subs uri-path (count "/storm-bkt/"))]
+                (swap! live-keys disj k)
+                (.sendResponseHeaders ^HttpExchange exchange 204 -1))
+
+              (and (= "DELETE" method) (= "/storm-bkt" uri-path))
+              (do (reset! bucket-exists? false)
+                  (.sendResponseHeaders ^HttpExchange exchange 204 -1))
+
+              (and (= "HEAD" method) (= "/storm-bkt" uri-path))
+              (.sendResponseHeaders ^HttpExchange exchange (if @bucket-exists? 200 404) -1)
+
+              :else
+              (xml-response! exchange 400 (str "<Error><Code>Unexpected</Code><Message>" method " " uri-path " " query "</Message></Error>")))))
+        (fn [client _]
+          (let [res (s3/purge-and-delete-bucket! client "storm-bkt")]
+            (is (= 2 (:purged-objects res)))
+            (is (= 0 (:remaining-objects res)))
+            (is (true? (:delete-bucket-ok? res)))
+            (is (false? (:bucket-not-empty? res)))
+            (is (true? (:absent-after-delete? res))))))))
+
+  (testing "DeleteBucket returning 409 BucketNotEmpty is flagged explicitly"
+    (with-s3-server
+      (fn [exchange {:keys [method]} _]
+        (cond
+          (= "GET" method)
+          (xml-response! exchange 200 "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+
+          (= "DELETE" method)
+          (xml-response! exchange 409 "<Error><Code>BucketNotEmpty</Code><Message>The bucket you tried to delete is not empty</Message></Error>")
+
+          (= "HEAD" method)
+          (.sendResponseHeaders ^HttpExchange exchange 200 -1)
+
+          :else
+          (.sendResponseHeaders ^HttpExchange exchange 200 -1)))
+      (fn [client _]
+        (let [res (s3/purge-and-delete-bucket! client "storm-bkt")]
+          (is (false? (:delete-bucket-ok? res)))
+          (is (true? (:bucket-not-empty? res)))
+          (is (false? (:absent-after-delete? res)))
+          (is (= "BucketNotEmpty" (get-in res [:delete-error :code]))))))))
+
+(defn- read-wire-line!
+  [^BufferedInputStream in]
+  (let [buf (ByteArrayOutputStream.)]
+    (loop [prev -1]
+      (let [b (.read in)]
+        (cond
+          (= -1 b) (when (pos? (.size buf)) (String. (.toByteArray buf) StandardCharsets/ISO_8859_1))
+          (= 10 b) (let [raw (.toByteArray buf)
+                         len (if (and (= 13 prev) (pos? (alength raw))) (dec (alength raw)) (alength raw))]
+                     (String. raw 0 len StandardCharsets/ISO_8859_1))
+          :else (do (.write buf b) (recur b)))))))
+
+(defn- read-wire-exact!
+  [^BufferedInputStream in ^long n]
+  (let [out (byte-array n)]
+    (loop [off 0]
+      (when (< off n)
+        (let [r (.read in out off (- n off))]
+          (when (pos? r) (recur (+ off r))))))
+    out))
+
+(defn- with-raw-http1-server
+  [mode run-fn]
+  (let [srv (ServerSocket. 0 8 (InetAddress/getByName "127.0.0.1"))
+        port (.getLocalPort srv)
+        store (atom {})
+        accepted (atom 0)
+        worker (future
+                 (try
+                   (with-open [^Socket sock (.accept srv)]
+                     (swap! accepted inc)
+                     (.setTcpNoDelay sock true)
+                     (.setSoTimeout sock 3000)
+                     (let [in (BufferedInputStream. (.getInputStream sock) 4096)
+                           out (.getOutputStream sock)
+                           write-str! (fn [^String s]
+                                        (.write out (.getBytes s StandardCharsets/ISO_8859_1))
+                                        (.flush out))]
+                       (loop []
+                         (when-let [req-line (read-wire-line! in)]
+                           (let [[method path] (str/split req-line #"\s+")
+                                 hdrs (loop [h {}]
+                                        (let [l (read-wire-line! in)]
+                                          (if (or (nil? l) (= "" l))
+                                            h
+                                            (let [idx (str/index-of l ":")]
+                                              (recur (if idx
+                                                       (assoc h (str/lower-case (str/trim (subs l 0 idx)))
+                                                              (str/trim (subs l (inc idx))))
+                                                       h))))))
+                                 cl (Long/parseLong (get hdrs "content-length" "0"))
+                                 expect-100? (= "100-continue" (str/lower-case (get hdrs "expect" "")))
+                                 client-close? (= "close" (str/lower-case (get hdrs "connection" "")))]
+                             (cond
+                               (and (= "PUT" method) (zero? cl))
+                               (case mode
+                                 :compliant-with-100
+                                 (do
+                                   (when expect-100? (write-str! "HTTP/1.1 100 Continue\r\n\r\n"))
+                                   (swap! store assoc path (byte-array 0))
+                                   (write-str! "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                                   (when-not client-close? (recur)))
+
+                                 :compliant-skip-100-on-empty
+                                 (do
+                                   (swap! store assoc path (byte-array 0))
+                                   (write-str! "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                                   (when-not client-close? (recur)))
+
+                                 :stray-100-after-empty-put
+                                 (do
+                                   (swap! store assoc path (byte-array 0))
+                                   ;; Bug #20: stray 100 Continue emitted AFTER 200 OK desynchronizes keep-alive!
+                                   (write-str! "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n")
+                                   (when-not client-close? (recur)))
+
+                                 :close-after-empty-put
+                                 (do
+                                   (swap! store assoc path (byte-array 0))
+                                   (write-str! "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+
+                                 ;; Default for other modes (stall-nonempty-100, truncate-nonempty-body)
+                                 (do
+                                   (when expect-100? (write-str! "HTTP/1.1 100 Continue\r\n\r\n"))
+                                   (swap! store assoc path (byte-array 0))
+                                   (write-str! "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                                   (when-not client-close? (recur))))
+
+                               (and (= "PUT" method) (pos? cl))
+                               (if (= :stall-nonempty-100 mode)
+                                 ;; Bug #20: stall without sending 100 Continue
+                                 (Thread/sleep 600)
+                                 (do
+                                   (when expect-100? (write-str! "HTTP/1.1 100 Continue\r\n\r\n"))
+                                   (let [body (read-wire-exact! in cl)]
+                                     (swap! store assoc path (if (= :truncate-nonempty-body mode) (byte-array 0) body)))
+                                   (write-str! "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                                   (when-not client-close? (recur))))
+
+                               (= "GET" method)
+                               (let [^bytes data (or (get @store path) (byte-array 0))
+                                     conn-hdr (if client-close? "close" "keep-alive")]
+                                 (write-str! (str "HTTP/1.1 200 OK\r\nContent-Length: " (alength data)
+                                                  "\r\nConnection: " conn-hdr "\r\n\r\n"))
+                                 (when (pos? (alength data))
+                                   (.write out data)
+                                   (.flush out))
+                                 (when-not client-close? (recur)))))))))
+                   (catch Throwable _)))]
+    (try
+      (run-fn (str "http://127.0.0.1:" port) accepted)
+      (finally
+        (try (.close srv) (catch Throwable _))
+        (deref worker 2000 nil)))))
+
+(deftest expect-100-continue-keepalive-wire-interop-test-bug-20
+  (let [probe (fn [ep]
+                (s3/probe-expect-100-continue-keepalive!
+                 {:endpoint ep
+                  :bucket "bkt"
+                  :key-prefix "wire-k"
+                  :payload "rustfs-nonempty-100-continue-body"
+                  :access-key "ak"
+                  :secret-key "sk"
+                  :timeout-ms 2000
+                  :expect-timeout-ms 250}))]
+    (testing "compliant HTTP/1.1 keep-alive server with 100 Continue on both 0-byte and non-empty PUT passes on one socket"
+      (with-raw-http1-server :compliant-with-100
+        (fn [ep accepted]
+          (let [res (probe ep)]
+            (is (true? (:ok? res)))
+            (is (true? (:reused-connection? res)))
+            (is (empty? (:anomalies res)))
+            (is (= 4 (count (:steps res))))
+            (is (= 1 @accepted))))))
+
+    (testing "compliant HTTP/1.1 server skipping 100 Continue on 0-byte PUT but continuing non-empty PUT passes cleanly"
+      (with-raw-http1-server :compliant-skip-100-on-empty
+        (fn [ep accepted]
+          (let [res (probe ep)]
+            (is (true? (:ok? res)))
+            (is (true? (:reused-connection? res)))
+            (is (empty? (:anomalies res)))
+            (is (= 1 @accepted))))))
+
+    (testing "stray 100 Continue after 0-byte PUT desynchronizes keep-alive framing and is caught"
+      (with-raw-http1-server :stray-100-after-empty-put
+        (fn [ep _]
+          (let [res (probe ep)]
+            (is (false? (:ok? res)))
+            (is (some #(= :keepalive-framing-desync (:type %)) (:anomalies res)))))))
+
+    (testing "stalled non-empty Expect: 100-continue PUT is caught as :missing-100-continue-on-nonempty-put"
+      (with-raw-http1-server :stall-nonempty-100
+        (fn [ep _]
+          (let [res (probe ep)]
+            (is (false? (:ok? res)))
+            (is (= :missing-100-continue-on-nonempty-put (:type (first (:anomalies res)))))))))
+
+    (testing "premature Connection: close after 0-byte PUT is caught as :keepalive-framing-desync"
+      (with-raw-http1-server :close-after-empty-put
+        (fn [ep _]
+          (let [res (probe ep)]
+            (is (false? (:ok? res)))
+            (is (= :keepalive-framing-desync (:type (first (:anomalies res)))))))))
+
+    (testing "truncated non-empty object readback after Expect: 100-continue PUT is caught as :nonempty-payload-mismatch"
+      (with-raw-http1-server :truncate-nonempty-body
+        (fn [ep _]
+          (let [res (probe ep)]
+            (is (false? (:ok? res)))
+            (is (= :nonempty-payload-mismatch (:type (first (:anomalies res)))))))))))

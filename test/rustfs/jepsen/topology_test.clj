@@ -138,3 +138,52 @@
            (topo/site-volumes-arg nodes :dual-3x2 9000 "a1")))
     (is (= "http://b{1...3}:9000/var/lib/rustfs/data{1...2}"
            (topo/site-volumes-arg nodes :dual-3x2 9000 "b1")))))
+
+(deftest heterogeneous-three-pool-expansion-geometry-test
+  (testing "8x8 (4x16) and 12x4 (3x16) topologies match RustFS EC:4 W=16 quorum math (Bug #16)"
+    (let [s8 (:8x8 topo/topologies)
+          s12 (:12x4 topo/topologies)]
+      (is (= 8 (:nodes s8)))
+      (is (= 8 (:drives-per-node s8)))
+      (is (= 64 (:drives s8)))
+      (is (= 4 (:set-count s8)))
+      (is (= 16 (:set-size s8)))
+      (is (= 4 (:parity s8)))
+      (is (= 12 (:read-quorum s8)))
+      (is (= 12 (:write-quorum s8)))
+      (is (= 2 (:max-tolerable-node-faults s8)))
+      (is (true? (:survives-one-node-loss? s8)))
+
+      (is (= 12 (:nodes s12)))
+      (is (= 4 (:drives-per-node s12)))
+      (is (= 48 (:drives s12)))
+      (is (= 3 (:set-count s12)))
+      (is (= 16 (:set-size s12)))
+      (is (= 4 (:parity s12)))
+      (is (= 12 (:read-quorum s12)))
+      (is (= 12 (:write-quorum s12)))
+      ;; Worst-case 12x4 node holds ceil(16/12) = 2 shards in a 16-drive set,
+      ;; so 4 parity shards tolerate 2 full node losses while preserving W=12.
+      (is (= 2 (:max-tolerable-node-faults s12)))
+      (is (true? (:survives-one-node-loss? s12)))))
+
+  (testing "Heterogeneous 3-pool expansion 4x4 (1x16) -> +8x8 (4x16) -> +12x4 (3x16) matches [(1,16,4), (4,16,4), (3,16,4)]"
+    (let [pools [:4x4 :8x8 :12x4]
+          nodes (mapv #(str "n" %) (range 1 25))
+          drives (topo/heterogeneous-node-drives nodes pools)]
+      (is (= [[1 16 4]] (topo/heterogeneous-geometry-tuples [:4x4])))
+      (is (= [[1 16 4] [4 16 4]] (topo/heterogeneous-geometry-tuples [:4x4 :8x8])))
+      (is (= [[1 16 4] [4 16 4] [3 16 4]] (topo/heterogeneous-geometry-tuples pools)))
+      (is (true? (topo/uniform-pool-geometry? pools)))
+      (is (false? (topo/uniform-pool-geometry? [:4x4 :2x4])))
+      (is (false? (topo/uniform-pool-geometry? [:1x1 :1x4])))
+      (is (= (str "http://n{1...4}:9000/var/lib/rustfs/data{1...4} "
+                  "http://n{5...12}:9000/var/lib/rustfs/data{1...8} "
+                  "http://n{13...24}:9000/var/lib/rustfs/data{1...4}")
+             (topo/heterogeneous-volumes-arg nodes pools 9000)))
+      (is (= 24 (count drives)))
+      (is (every? #(= 4 (get drives (str "n" %))) (range 1 5)))
+      (is (every? #(= 8 (get drives (str "n" %))) (range 5 13)))
+      (is (every? #(= 4 (get drives (str "n" %))) (range 13 25)))
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (topo/heterogeneous-volumes-arg (subvec nodes 0 20) pools 9000))))))

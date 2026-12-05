@@ -3,11 +3,14 @@
             [jepsen.checker :as checker]
             [jepsen.generator :as gen]
             [jepsen.generator.context :as ctx]
+            [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.db :as db]
             [rustfs.jepsen.expansion :as expansion]
-            [rustfs.jepsen.topology :as topo])
+            [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.topology :as topo]
+            [rustfs.jepsen.workloads :as workloads])
   (:import [java.security MessageDigest]
            [java.util HexFormat]))
 
@@ -411,3 +414,355 @@
                       (assoc-in cold [:workload :logical-topologies :restarted] [policy])
                       (assoc-in cold [:workload :fixture-digests ["b" "two"]] 0)]]
       (is (thrown? clojure.lang.ExceptionInfo (compare mismatch))))))
+
+;; ---------------------------------------------------------------------------
+;; RSI Campaign Regression Tests (Bugs #15 - #20)
+;; ---------------------------------------------------------------------------
+
+(deftest heterogeneous-three-pool-expansion-regression-bug-16
+  (testing "4x4 (1x16) -> +8x8 (4x16) -> +12x4 (3x16) scenario planning, geometry tuples [(1,16,4),(4,16,4),(3,16,4)], and formats"
+    (let [nodes (mapv #(str "n" %) (range 1 25))
+          scenario :heterogeneous-3pool-4x4-8x8-12x4
+          test-map {:topology :4x4
+                    :expansion-scenario scenario
+                    :expansion-mode :hot
+                    :s3-port 9000
+                    :nodes nodes}
+          cfg (expansion/target-config test-map)
+          volumes (:after cfg)
+          geometry (:target-geometry cfg)
+          valid-doc {"activeVolumes" ["http://n{1...4}:9000/var/lib/rustfs/data{1...4}"
+                                      "http://n{5...12}:9000/var/lib/rustfs/data{1...8}"
+                                      "http://n{13...24}:9000/var/lib/rustfs/data{1...4}"]
+                     "activePoolCount" 3
+                     "activePools" [{"poolIndex" 0
+                                     "cmdLine" "http://n{1...4}:9000/var/lib/rustfs/data{1...4}"
+                                     "setCount" 1 "drivesPerSet" 16 "parityDrives" 4 "dataDrives" 12 "endpointCount" 16}
+                                    {"poolIndex" 1
+                                     "cmdLine" "http://n{5...12}:9000/var/lib/rustfs/data{1...8}"
+                                     "setCount" 4 "drivesPerSet" 16 "parityDrives" 4 "dataDrives" 12 "endpointCount" 64}
+                                    {"poolIndex" 2
+                                     "cmdLine" "http://n{13...24}:9000/var/lib/rustfs/data{1...4}"
+                                     "setCount" 3 "drivesPerSet" 16 "parityDrives" 4 "dataDrives" 12 "endpointCount" 48}]}
+          by-node (expansion/node-format-expectations nodes geometry)
+          set-16 (vec (repeat 16 "d"))
+          formats (merge
+                   (into {} (for [n (subvec nodes 0 4)]
+                              [n (mapv (fn [i] {:id "dep-3p" :disk (str n "-" i) :sets [set-16]}) (range 4))]))
+                   (into {} (for [n (subvec nodes 4 12)]
+                              [n (mapv (fn [i] {:id "dep-3p" :disk (str n "-" i) :sets (vec (repeat 4 set-16))}) (range 8))]))
+                   (into {} (for [n (subvec nodes 12 24)]
+                              [n (mapv (fn [i] {:id "dep-3p" :disk (str n "-" i) :sets (vec (repeat 3 set-16))}) (range 4))])))]
+      (is (expansion/scenario-supported? :4x4 :hot scenario))
+      (is (expansion/scenario-supported? :4x4 :cold scenario))
+      (is (not (expansion/scenario-supported? :3x2 :hot scenario)))
+      (is (expansion/positive-append-scenario? scenario))
+      (is (= 3 (expansion/scenario-pool-count scenario)))
+      (is (= 24 (expansion/required-nodes :4x4 scenario)))
+      (is (= [[1 16 4] [4 16 4] [3 16 4]] (expansion/geometry-tuples geometry)))
+      (is (= [[1 16 4] [4 16 4] [3 16 4]] (:target-geometry-tuples cfg)))
+      (is (= 2 (count (:stages cfg))))
+      (is (= [[1 16 4] [4 16 4]] (expansion/geometry-tuples (:target-geometry (first (:stages cfg))))))
+      (is (= [[1 16 4] [4 16 4] [3 16 4]] (expansion/geometry-tuples (:target-geometry (second (:stages cfg))))))
+      (is (true? (expansion/geometry-valid? valid-doc volumes geometry)))
+      ;; Wrong setCount or endpointCount on Pool 1 (8x8) or Pool 2 (12x4) must fail
+      (is (false? (expansion/geometry-valid?
+                   (assoc-in valid-doc ["activePools" 1 "setCount"] 2) volumes geometry)))
+      (is (false? (expansion/geometry-valid?
+                   (assoc-in valid-doc ["activePools" 2 "setCount"] 4) volumes geometry)))
+      (is (false? (expansion/geometry-valid?
+                   (assoc-in valid-doc ["activePools" 2 "endpointCount"] 64) volumes geometry)))
+      ;; Format validation across all 24 nodes and 128 drives
+      (is (= 128 (reduce + 0 (map count (vals formats)))))
+      (is (true? (expansion/formats-valid? formats by-node "dep-3p")))
+      (is (false? (expansion/formats-valid?
+                   (assoc-in formats ["n13" 0 :sets] [set-16 set-16]) by-node "dep-3p")))
+      ;; One-node loss quorums for 8x8 and 12x4
+      (is (= {:remaining 14 :read-quorum 12 :write-quorum 12 :read-available? true :write-available? true}
+             (expansion/node-loss-expectation (expansion/profiles :8x8))))
+      (is (= {:remaining 14 :read-quorum 12 :write-quorum 12 :read-available? true :write-available? true}
+             (expansion/node-loss-expectation (expansion/profiles :12x4))))))
+
+  (testing "core/rustfs-test constructs heterogeneous 3-pool expansion-gate with --pools 3 and rejects --pools 2"
+    (let [candidate (java.io.File/createTempFile "expansion-3pool" ".bin")
+          _ (spit candidate "pinned-3pool")
+          sha (sha256-file candidate)
+          base {:workload :expansion-gate
+                :topology :4x4
+                :expansion-mode :hot
+                :expansion-scenario :heterogeneous-3pool-4x4-8x8-12x4
+                :pools 3
+                :concurrency 4
+                :nodes topo/default-jepsen-nodes
+                :host-template "n%d"
+                :rate 1
+                :time-limit 5
+                :faults #{:partition}
+                :local-binary (.getAbsolutePath candidate)
+                :candidate-sha256 sha}]
+      (try
+        (let [built (core/rustfs-test base)]
+          (is (= 24 (count (:nodes built))))
+          (is (= 4 (db/node-drives built "n1")))
+          (is (= 8 (db/node-drives built "n5")))
+          (is (= 4 (db/node-drives built "n13")))
+          (is (= 4 (db/node-drives built "n24"))))
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (core/rustfs-test (assoc base :pools 2))))
+        (finally (.delete candidate))))))
+
+(deftest retryable-standby-preflight-classification-bug-17
+  (testing "ready preflight converges cleanly"
+    (let [resp {:status 200
+                :body "{\"readyForHotReload\":true,\"maintenanceActive\":true,\"errors\":[]}"}
+          cls (expansion/classify-preflight-response resp)]
+      (is (= :ready (:state cls)))
+      (is (false? (:retryable? cls)))))
+
+  (testing "mid-init standby candidate pool format bootstrap errors classify as retryable"
+    (doseq [resp [{:status 200
+                   :body "{\"readyForHotReload\":false,\"maintenanceActive\":true,\"errors\":[\"standby candidate pool format.json not initialized yet\"]}"}
+                  {:status 200
+                   :body "{\"readyForHotReload\":false,\"maintenanceActive\":true,\"errors\":[\"candidate pool 1 disk /var/lib/rustfs/data1 unformatted during mid-init bootstrap\"]}"}
+                  {:status 200
+                   :body "{\"readyForHotReload\":false,\"maintenanceActive\":true,\"candidatePools\":[{\"poolIndex\":1,\"error\":\"waiting for standby peer n5:9000 format bootstrap\"}]}"}
+                  {:status 200
+                   :body "{\"readyForHotReload\":false,\"maintenanceActive\":true,\"errors\":[\"dial tcp 10.0.0.5:9000: connection refused\"]}"}
+                  {:status 200
+                   :body "{\"readyForHotReload\":false,\"maintenanceActive\":true,\"errors\":[]}"}
+                  {:status 503
+                   :body "{\"error\":\"standby peer temporarily unavailable\"}"}
+                  {:status 425
+                   :body "standby format bootstrap still starting"}]]
+      (let [cls (expansion/classify-preflight-response resp)]
+        (is (= :retryable-bootstrap (:state cls)) (str "Expected retryable for " resp))
+        (is (true? (:retryable? cls)) (str "Expected :retryable? true for " resp)))))
+
+  (testing "hard policy, stripe width, parity drift, foreign deployment, or maintenance-inactive errors fail fast"
+    (doseq [resp [{:status 200
+                   :body "{\"readyForHotReload\":false,\"maintenanceActive\":true,\"errors\":[\"erasure stripe width mismatch: existing W=16 vs candidate W=8\"]}"}
+                  {:status 200
+                   :body "{\"readyForHotReload\":false,\"maintenanceActive\":true,\"errors\":[\"inconsistent storage class parity EC:4 vs EC:2\"]}"}
+                  {:status 200
+                   :body "{\"readyForHotReload\":false,\"maintenanceActive\":true,\"errors\":[\"disk already formatted with different deployment ID\"]}"}
+                  {:status 200
+                   :body "{\"readyForHotReload\":false,\"maintenanceActive\":false,\"errors\":[\"maintenance mode not active\"]}"}
+                  {:status 400
+                   :body "{\"error\":\"invalid volume syntax\"}"}
+                  ;; Mixed retryable + terminal error MUST fail fast (never mask terminal conflict!)
+                  {:status 200
+                   :body "{\"readyForHotReload\":false,\"maintenanceActive\":true,\"errors\":[\"standby format.json initializing\",\"stripe width mismatch: W=16 vs W=8\"]}"}]]
+      (let [cls (expansion/classify-preflight-response resp)]
+        (is (= :terminal-error (:state cls)) (str "Expected terminal error for " resp))
+        (is (false? (:retryable? cls)) (str "Expected :retryable? false for " resp))))))
+
+(deftest partitioned-delete-storm-and-delete-recovery-checker-bugs-15-and-18
+  (testing "analyze-delete-recovery-logs catches BucketNotEmpty, blocked_delete_generation_conflict, and DeleteRecoveryLegacyAmbiguous"
+    (let [clean (expansion/analyze-delete-recovery-logs
+                 {"n1" "INFO server ready\nINFO delete recovery completed cleanly\n"
+                  "n2" "INFO bucket deleted"})
+          dirty (expansion/analyze-delete-recovery-logs
+                 {"n1" "WARN delete_bucket failed: BucketNotEmpty on bucket jepsen-storm\n"
+                  "n2" "ERROR scanner delete recovery hit blocked_delete_generation_conflict for key storm-k-1\n"
+                  "n3" "WARN DeleteRecoveryLegacyAmbiguous detected on xl.meta during post-partition heal\n"})]
+      (is (true? (:clean? clean)))
+      (is (zero? (:anomaly-count clean)))
+      (is (false? (:clean? dirty)))
+      (is (= 3 (:anomaly-count dirty)))
+      (is (= 1 (count (get-in dirty [:by-kind :bucket-not-empty]))))
+      (is (= 1 (count (get-in dirty [:by-kind :blocked-delete-generation-conflict]))))
+      (is (= 1 (count (get-in dirty [:by-kind :delete-recovery-legacy-ambiguous]))))))
+
+  (testing "bucket-not-empty-error? recognizes S3 BucketNotEmpty errors"
+    (is (true? (s3/bucket-not-empty-error? {:status 409 :code "BucketNotEmpty" :message "The bucket you tried to delete is not empty"})))
+    (is (false? (s3/bucket-not-empty-error? {:status 404 :code "NoSuchBucket" :message "Not found"}))))
+
+  (testing "partition-delete-storm-checker passes clean post-heal DeleteBucket and fails closed on Bug #15/#18 regressions"
+    (let [chk (expansion/partition-delete-storm-checker)
+          storm-ops [{:index 0 :time 1 :process 0 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 1 :time 2 :process 0 :type :ok     :f :storm-overwrite :value {:key "storm-k-1" :sha256 "s1"}}
+                     {:index 2 :time 3 :process 1 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 3 :time 4 :process 1 :type :info   :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 4 :time 5 :process 0 :type :invoke :f :storm-delete :value {:key "storm-k-1"}}
+                     {:index 5 :time 6 :process 0 :type :ok     :f :storm-delete :value {:key "storm-k-1"}}]
+          clean-verify {:index 6 :time 7 :process 0 :type :ok :f :storm-delete-bucket-verify
+                        :value {:cleanliness {:bucket "jepsen-delete-storm"
+                                              :purged-objects 0
+                                              :remaining-objects 0
+                                              :remaining-versions 0
+                                              :delete-bucket-ok? true
+                                              :bucket-not-empty? false
+                                              :absent-after-delete? true}
+                                :cross-node-absent? true
+                                :node-logs {"n1" "INFO clean\n" "n2" "INFO clean\n"}}}]
+      ;; Clean pass
+      (is (true? (:valid? (checker/check chk nil (h/history (conj storm-ops clean-verify)) {}))))
+      ;; Anti-vacuous: missing storm ops, missing cleanliness, or missing logs -> :unknown
+      (is (= :unknown (:valid? (checker/check chk nil (h/history storm-ops) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (h/history [clean-verify]) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (h/history (conj storm-ops (update clean-verify :value dissoc :node-logs))) {}))))
+      ;; Bug #15 / #18 failure: DeleteBucket returned BucketNotEmpty
+      (let [bne (assoc-in clean-verify [:value :cleanliness]
+                          {:bucket "jepsen-delete-storm"
+                           :remaining-objects 0
+                           :remaining-versions 0
+                           :delete-bucket-ok? false
+                           :bucket-not-empty? true
+                           :delete-error {:status 409 :code "BucketNotEmpty"}
+                           :absent-after-delete? false})
+            res (checker/check chk nil (h/history (conj storm-ops bne)) {})]
+        (is (false? (:valid? res)))
+        (is (= :delete-bucket-not-empty (:type (first (:errors res))))))
+      ;; Bug #15 / #18 failure: blocked_delete_generation_conflict in server logs
+      (let [gen-conflict (assoc-in clean-verify [:value :node-logs "n2"]
+                                   "WARN blocked_delete_generation_conflict on bucket jepsen-delete-storm")
+            res (checker/check chk nil (h/history (conj storm-ops gen-conflict)) {})]
+        (is (false? (:valid? res)))
+        (is (= :delete-recovery-log-anomaly (:type (first (:errors res))))))
+      ;; Bug #18 failure: DeleteRecoveryLegacyAmbiguous in server logs
+      (let [legacy-amb (assoc-in clean-verify [:value :node-logs "n1"]
+                                 "ERROR DeleteRecoveryLegacyAmbiguous while reconciling storm-k-1")
+            res (checker/check chk nil (h/history (conj storm-ops legacy-amb)) {})]
+        (is (false? (:valid? res)))
+        (is (= :delete-recovery-log-anomaly (:type (first (:errors res))))))
+      ;; Bucket resurrection on a peer node
+      (let [peer-ghost (assoc-in clean-verify [:value :cross-node-absent?] false)
+            res (checker/check chk nil (h/history (conj storm-ops peer-ghost)) {})]
+        (is (false? (:valid? res)))
+        (is (= :bucket-resurrected-on-peer-node (:type (first (:errors res))))))
+      ;; Workload is registered in explicitly-configured-workloads and constructible
+      (is (contains? workloads/explicitly-configured-workloads :partition-delete-storm))
+      (is (some? (:checker (expansion/partition-delete-storm-workload {:bucket "b"})))))))
+
+(deftest post-hot-reload-scanner-leader-rebind-regression-bug-19
+  (testing "expansion-transition-class distinguishes Local -> DistErasure from multi-pool expansion"
+    (is (= :local-to-dist-erasure (expansion/expansion-transition-class ["n1"] ["n1" "n2"])))
+    (is (= :local-to-dist-erasure (expansion/expansion-transition-class ["n1"] ["n1" "n2" "n3"])))
+    (is (= :multi-pool-expansion (expansion/expansion-transition-class ["n1" "n2" "n3" "n4"] (mapv #(str "n" %) (range 1 13))))))
+
+  (testing "evaluate-scanner-leader-rebind passes clean Local->DistErasure and multi-pool transitions and catches Bug #19"
+    (let [local->dist-ok
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1"]
+            :after-nodes ["n1" "n2" "n3"]
+            :before-generation 0
+            :after-generation 1
+            :scanner-statuses {"n1" {:status 200 :body "{\"leader\":\"n1:9000\",\"active\":true}"}
+                               "n2" {:status 200 :body "{\"leader\":\"n1:9000\",\"active\":true}"}
+                               "n3" {:status 200 :body "{\"leader\":\"n1:9000\",\"active\":true}"}}
+            :node-logs {"n1" "INFO scanner leader rebound to distributed lock pool\n"
+                        "n2" "INFO scanner follower synced\n"
+                        "n3" "INFO scanner follower synced\n"}
+            :require-leader-field? true})
+          multi-pool-ok
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1" "n2" "n3" "n4"]
+            :after-nodes ["n1" "n2" "n3" "n4" "n5" "n6" "n7" "n8"]
+            :before-generation 1
+            :after-generation 2
+            :scanner-statuses (into {} (for [i (range 1 9)]
+                                         [(str "n" i) {:status 200 :body "{\"leader\":\"n5:9000\",\"active\":true}"}]))
+            :node-logs (into {} (for [i (range 1 9)] [(str "n" i) "INFO scanner cycle ok\n"]))
+            :require-leader-field? true})
+          no-lock-clients
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1"]
+            :after-nodes ["n1" "n2"]
+            :before-generation 0
+            :after-generation 1
+            :scanner-statuses {"n1" {:status 200 :body "{\"leader\":\"n1:9000\"}"}
+                               "n2" {:status 200 :body "{\"leader\":\"n1:9000\"}"}}
+            :node-logs {"n1" "ERROR scanner: failed to acquire leader lock: No lock clients available\n"
+                        "n2" "INFO ready\n"}})
+          stale-leader
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1"]
+            :after-nodes ["n1" "n2"]
+            :before-generation 0
+            :after-generation 1
+            :scanner-statuses {"n1" {:status 200 :body "{\"leader\":\"local-stale-node\"}"}
+                               "n2" {:status 200 :body "{\"leader\":\"local-stale-node\"}"}}
+            :node-logs {"n1" "" "n2" ""}})
+          split-leader
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1" "n2"]
+            :after-nodes ["n1" "n2" "n3" "n4"]
+            :before-generation 1
+            :after-generation 2
+            :scanner-statuses {"n1" {:status 200 :body "{\"leader\":\"n1:9000\"}"}
+                               "n2" {:status 200 :body "{\"leader\":\"n1:9000\"}"}
+                               "n3" {:status 200 :body "{\"leader\":\"n3:9000\"}"}
+                               "n4" {:status 200 :body "{\"leader\":\"n3:9000\"}"}}
+            :node-logs {"n1" "" "n2" "" "n3" "" "n4" ""}})]
+      (is (true? (:valid? local->dist-ok)))
+      (is (= :local-to-dist-erasure (:transition-class local->dist-ok)))
+      (is (= "n1:9000" (:leader local->dist-ok)))
+      (is (true? (:valid? multi-pool-ok)))
+      (is (= :multi-pool-expansion (:transition-class multi-pool-ok)))
+      (is (false? (:valid? no-lock-clients)))
+      (is (= :scanner-no-lock-clients-available (:type (first (:errors no-lock-clients)))))
+      (is (false? (:valid? stale-leader)))
+      (is (= :scanner-leader-not-rebound (:type (first (:errors stale-leader)))))
+      (is (false? (:valid? split-leader)))
+      (is (= :scanner-leader-disagreement (:type (first (:errors split-leader)))))))
+
+  (testing "scanner-leader-rebind-checker and expansion-checker reject Bug #19 failures"
+    (let [chk (expansion/scanner-leader-rebind-checker)
+          ok-ev {:before-nodes ["n1"] :after-nodes ["n1" "n2"]
+                 :before-generation 0 :after-generation 1
+                 :scanner-statuses {"n1" {:status 200 :body "{\"leader\":\"n1:9000\"}"}
+                                    "n2" {:status 200 :body "{\"leader\":\"n1:9000\"}"}}
+                 :node-logs {"n1" "INFO ok" "n2" "INFO ok"}}
+          bad-ev (assoc-in ok-ev [:node-logs "n2"] "WARN scanner lock error: No lock clients available")]
+      (is (= :unknown (:valid? (checker/check chk nil [] {}))))
+      (is (true? (:valid? (checker/check chk nil [{:f :verify-scanner-rebind :type :ok :value ok-ev}] {}))))
+      (is (false? (:valid? (checker/check chk nil [{:f :verify-scanner-rebind :type :ok :value bad-ev}] {}))))
+      ;; expansion-checker also fails closed when :expand carries a failing :scanner-rebind report
+      (let [exp-chk (expansion/expansion-checker)
+            bad-rebind (expansion/evaluate-scanner-leader-rebind bad-ev)
+            hist [{:f :expand :type :invoke :time 10 :process 0}
+                  {:f :expand :type :ok :time 30 :process 0
+                   :value {:objects {:n1 {}} :cutover {:start 18 :end 22} :scanner-rebind bad-rebind}}
+                  {:f :expansion-canary :type :invoke :time 16 :process 1}
+                  {:f :expansion-canary :type :ok :time 24 :process 1 :value {:target-node "n2" :role :retained}}
+                  {:f :verify-expansion-restart :type :ok :time 40 :process 0 :value {:objects {:n1 {}}}}
+                  {:f :verify-rebalance :type :ok :time 45 :process 0 :value {:objects {:n1 {}}}}
+                  {:f :retire :type :ok :time 50 :process 0 :value {:objects {:n2 {}}}}]
+            res (checker/check exp-chk {:expansion-mode :hot :expansion-scenario :append} hist {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :scanner-leader-rebind-failed (:type %)) (:errors res)))))))
+
+(deftest http1-expect-100-continue-keepalive-checker-bug-20
+  (testing "expect-continue-client-anomaly? detects HTTP 417 and keep-alive framing transport exceptions"
+    (is (true? (s3/expect-continue-client-anomaly? {:status 417 :code "ExpectationFailed" :message "Expectation Failed"})))
+    (is (true? (s3/expect-continue-client-anomaly? (RuntimeException. "org.apache.http.NoHttpResponseException: target server failed to respond"))))
+    (is (true? (s3/expect-continue-client-anomaly? (RuntimeException. "ProtocolException: invalid HTTP/1.1 framing after 100-continue"))))
+    (is (false? (s3/expect-continue-client-anomaly? {:status 404 :code "NoSuchKey" :message "Not found"}))))
+
+  (testing "expect-100-continue-checker passes clean keep-alive probe and fails closed on Bug #20 anomalies"
+    (let [chk (expansion/expect-100-continue-checker)
+          sha (s3/sha256-hex "hello-100-continue")
+          clean-probe {:endpoint "http://n1:9000"
+                       :node "n1"
+                       :reused-connection? true
+                       :steps [{:step :zero-byte-put :status 200 :interim-statuses [100] :server-closed? false}
+                               {:step :nonempty-put :status 200 :interim-statuses [100] :post-body-interim-statuses [] :server-closed? false}
+                               {:step :get-nonempty :status 200 :interim-statuses [] :expected-length 18 :actual-length 18
+                                :expected-sha256 sha :actual-sha256 sha :server-closed? false}
+                               {:step :get-zero-byte :status 200 :interim-statuses [] :actual-length 0 :server-closed? true}]}
+          stray-100 (assoc-in clean-probe [:steps 2 :interim-statuses] [100])
+          dup-100 (assoc-in clean-probe [:steps 0 :interim-statuses] [100 100])
+          timeout-100 (assoc-in clean-probe [:steps 1] {:step :nonempty-put :expect-timeout? true :missing-100-continue? true})
+          truncated (assoc-in clean-probe [:steps 2 :actual-length] 0)]
+      (is (= :unknown (:valid? (checker/check chk nil [] {}))))
+      (is (true? (:valid? (checker/check chk nil [{:f :expect-100-continue-probe :type :ok :value clean-probe}] {}))))
+      (is (= :keepalive-framing-desync
+             (-> (checker/check chk nil [{:f :expect-100-continue-probe :type :ok :value stray-100}] {}) :errors first :type)))
+      (is (= :duplicate-100-continue
+             (-> (checker/check chk nil [{:f :expect-100-continue-probe :type :ok :value dup-100}] {}) :errors first :type)))
+      (is (= :missing-100-continue-on-nonempty-put
+             (-> (checker/check chk nil [{:f :expect-100-continue-probe :type :ok :value timeout-100}] {}) :errors first :type)))
+      (is (= :nonempty-payload-mismatch
+             (-> (checker/check chk nil [{:f :expect-100-continue-probe :type :ok :value truncated}] {}) :errors first :type)))
+      (is (contains? workloads/explicitly-configured-workloads :http1-expect-continue))
+      (is (some? (:checker (expansion/http1-expect-continue-workload {:bucket "b"})))))))

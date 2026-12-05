@@ -8,6 +8,8 @@
     - write_quorum: data + 1 if data == parity else data
 
   Supported topologies:
+    - :8x8      -> 8 nodes x 8 drives = 64 drives (4 sets x 16, EC:4, data=12, R=12, W=12)
+    - :12x4     -> 12 nodes x 4 drives = 48 drives (3 sets x 16, EC:4, data=12, R=12, W=12)
     - :4x8      -> 4 nodes x 8 drives = 32 drives (2 sets x 16, EC:4, data=12, R=12, W=12)
     - :4x4      -> 4 nodes x 4 drives = 16 drives (1 set  x 16, EC:4, data=12, R=12, W=12)
     - :3x2      -> 3 nodes x 2 drives =  6 drives (1 set  x  6, EC:3, data=3,  R=3,  W=4)
@@ -59,7 +61,9 @@
         data (- set-size parity)
         read-q data
         write-q (if (= data parity) (inc data) data)
-        per-node-per-set (max 1 (quot set-size nodes))]
+        ;; Ceiling division computes the exact worst-case shards a single node
+        ;; contributes to an erasure set (e.g. 16-drive set across 12 nodes => 2).
+        per-node-per-set (max 1 (quot (+ set-size nodes -1) nodes))]
     {:id kw
      :nodes nodes
      :drives-per-node drives-per-node
@@ -86,6 +90,10 @@
                        "4x4 (16 drives, 1x16, EC:4, R=12, W=12): tolerates 1 full node loss; 2-2 split halts writes safely.")
    :4x8 (topology-spec :4x8 4 8
                        "4x8 (32 drives, 2x16, EC:4, R=12, W=12): two 16-drive erasure sets; matches 4x4 stripe width W=16.")
+   :8x8 (topology-spec :8x8 8 8
+                       "8x8 (64 drives, 4x16, EC:4, R=12, W=12): four 16-drive erasure sets; matches 4x4 stripe width W=16.")
+   :12x4 (topology-spec :12x4 12 4
+                        "12x4 (48 drives, 3x16, EC:4, R=12, W=12): three 16-drive erasure sets; matches 4x4 stripe width W=16.")
    :3x2 (topology-spec :3x2 3 2
                        "3x2 (6 drives, EC:3, R=3, W=4): 2-node majority (4 drives) retains R/W quorum; isolated node cannot read or write.")
    :4x2 (topology-spec :4x2 4 2
@@ -365,6 +373,85 @@
                         (site-a-nodes {:topology topology :nodes nodes}))]
        (volumes-arg site-nodes topology port pools))
      (volumes-arg nodes topology port pools))))
+
+(defn pool-geometry-tuple
+  "Return the canonical `[set-count set-size parity]` erasure geometry tuple for
+  a topology keyword or spec map (e.g. `:4x4` -> `[1 16 4]`, `:8x8` -> `[4 16 4]`,
+  `:12x4` -> `[3 16 4]`)."
+  [topo-or-spec]
+  (let [spec (cond
+               (keyword? topo-or-spec)
+               (or (get topologies topo-or-spec)
+                   (throw (ex-info "Unknown RustFS topology."
+                                   {:topology topo-or-spec :known (keys topologies)})))
+               (map? topo-or-spec) topo-or-spec
+               :else (throw (ex-info "Expected topology keyword or spec map." {:value topo-or-spec})))]
+    [(:set-count spec 1)
+     (or (:set-size spec) (:width spec))
+     (:parity spec)]))
+
+(defn heterogeneous-pool-geometry
+  "Compute the vector of pool topology spec maps for a sequence of heterogeneous
+  pool topologies (e.g. `[:4x4 :8x8 :12x4]`)."
+  [pool-topologies]
+  (mapv (fn [t]
+          (if (map? t)
+            t
+            (or (get topologies t)
+                (throw (ex-info "Unknown RustFS topology in heterogeneous pool plan."
+                                {:topology t :known (keys topologies)})))))
+        pool-topologies))
+
+(defn heterogeneous-geometry-tuples
+  "Return canonical `[[set-count set-size parity] ...]` geometry tuples for a
+  heterogeneous multi-pool layout (e.g. `[:4x4 :8x8 :12x4]` ->
+  `[[1 16 4] [4 16 4] [3 16 4]]`)."
+  [pool-topologies]
+  (mapv pool-geometry-tuple (heterogeneous-pool-geometry pool-topologies)))
+
+(defn uniform-pool-geometry?
+  "True iff every pool in `pool-topologies` shares the exact same erasure stripe
+  width `W` (`set-size`) and effective parity `M` (`parity`), satisfying the
+  RustFS pool-expansion uniform-geometry product contract."
+  [pool-topologies]
+  (let [tuples (heterogeneous-geometry-tuples pool-topologies)]
+    (boolean
+     (and (seq tuples)
+          (apply = (map (fn [[_ width parity]] [width parity]) tuples))))))
+
+(defn heterogeneous-volumes-arg
+  "Build space-separated RustFS ellipsis volume arguments across heterogeneous
+  pools (e.g. `[:4x4 :8x8 :12x4]` across `n1..n24` ->
+  `http://n{1...4}:9000/var/lib/rustfs/data{1...4} http://n{5...12}:9000/var/lib/rustfs/data{1...8} http://n{13...24}:9000/var/lib/rustfs/data{1...4}`)."
+  [nodes pool-topologies port]
+  (let [specs (heterogeneous-pool-geometry pool-topologies)
+        expected (reduce + 0 (map #(:nodes-per-site % (:nodes % 0)) specs))]
+    (when-not (= (count nodes) expected)
+      (throw (ex-info "Node count mismatch when building heterogeneous RUSTFS_VOLUMES."
+                      {:pool-topologies pool-topologies :expected expected :actual (count nodes)})))
+    (loop [remaining (vec nodes)
+           [spec & more] specs
+           segments []]
+      (if-not spec
+        (str/join " " segments)
+        (let [n (:nodes-per-site spec (:nodes spec))
+              pool-nodes (subvec remaining 0 n)]
+          (recur (subvec remaining n)
+                 more
+                 (conj segments (single-pool-ellipsis pool-nodes spec port))))))))
+
+(defn heterogeneous-node-drives
+  "Return `{node-name drives-per-node}` across all pools in `pool-topologies`."
+  [nodes pool-topologies]
+  (let [specs (heterogeneous-pool-geometry pool-topologies)
+        expected (reduce + 0 (map #(:nodes-per-site % (:nodes % 0)) specs))]
+    (when-not (= (count nodes) expected)
+      (throw (ex-info "Node count mismatch when mapping heterogeneous node drives."
+                      {:pool-topologies pool-topologies :expected expected :actual (count nodes)})))
+    (zipmap (map node-name nodes)
+            (mapcat (fn [spec]
+                      (repeat (:nodes-per-site spec (:nodes spec)) (:drives-per-node spec)))
+                    specs))))
 
 (defn endpoint-url
   [node port]
