@@ -339,8 +339,34 @@
         (let [res (s3/purge-and-delete-bucket! client "storm-bkt")]
           (is (false? (:delete-bucket-ok? res)))
           (is (true? (:bucket-not-empty? res)))
+          (is (false? (:service-unavailable? res)))
           (is (false? (:absent-after-delete? res)))
-          (is (= "BucketNotEmpty" (get-in res [:delete-error :code]))))))))
+          (is (= "BucketNotEmpty" (get-in res [:delete-error :code])))))))
+
+  (testing "DeleteBucket returning 503 ServiceUnavailable is flagged explicitly for Bug #21"
+    (with-s3-server
+      (fn [exchange {:keys [method]} _]
+        (cond
+          (= "GET" method)
+          (xml-response! exchange 200 "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+
+          (= "DELETE" method)
+          (xml-response! exchange 503 "<Error><Code>ServiceUnavailable</Code><Message>Please reduce your request rate.</Message></Error>")
+
+          (= "HEAD" method)
+          (.sendResponseHeaders ^HttpExchange exchange 200 -1)
+
+          :else
+          (.sendResponseHeaders ^HttpExchange exchange 200 -1)))
+      (fn [client _]
+        (let [res (s3/purge-and-delete-bucket! client "storm-bkt")]
+          (is (false? (:delete-bucket-ok? res)))
+          (is (false? (:bucket-not-empty? res)))
+          (is (true? (:service-unavailable? res)))
+          (is (number? (:delete-bucket-duration-ms res)))
+          (is (not (neg? (:delete-bucket-duration-ms res))))
+          (is (= 503 (get-in res [:delete-error :status])))
+          (is (= "ServiceUnavailable" (get-in res [:delete-error :code]))))))))
 
 (defn- read-wire-line!
   [^BufferedInputStream in]

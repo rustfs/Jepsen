@@ -416,7 +416,7 @@
       (is (thrown? clojure.lang.ExceptionInfo (compare mismatch))))))
 
 ;; ---------------------------------------------------------------------------
-;; RSI Campaign Regression Tests (Bugs #15 - #20)
+;; RSI Campaign Regression Tests (Bugs #15 - #21)
 ;; ---------------------------------------------------------------------------
 
 (deftest heterogeneous-three-pool-expansion-regression-bug-16
@@ -766,3 +766,254 @@
              (-> (checker/check chk nil [{:f :expect-100-continue-probe :type :ok :value truncated}] {}) :errors first :type)))
       (is (contains? workloads/explicitly-configured-workloads :http1-expect-continue))
       (is (some? (:checker (expansion/http1-expect-continue-workload {:bucket "b"})))))))
+
+(deftest movement-gate-starvation-regression-bug-21
+  (testing "pool-leader-nodes identifies pool_first_endpoint_is_local leaders across single-pool, multi-pool, and heterogeneous 3-pool clusters"
+    (is (= ["n1"] (expansion/pool-leader-nodes {:topology :3x2 :nodes ["n1" "n2" "n3"]})))
+    (is (= ["n1" "n5"] (expansion/pool-leader-nodes {:topology :4x4 :pools 2 :nodes (mapv #(str "n" %) (range 1 9))})))
+    (is (= ["n1" "n2"] (expansion/pool-leader-nodes {:topology :1x4 :expansion-scenario :shape-1x4-2x2 :nodes ["n1" "n2" "n3"]})))
+    (is (= ["n1" "n5" "n13"]
+           (expansion/pool-leader-nodes {:topology :4x4
+                                         :expansion-scenario :heterogeneous-3pool-4x4-8x8-12x4
+                                         :nodes (mapv #(str "n" %) (range 1 25))})))
+    (is (= ["a1" "b1"] (expansion/pool-leader-nodes {:topology :dual-3x2 :nodes ["a1" "a2" "a3" "b1" "b2" "b3"]})))
+    (is (= [] (expansion/pool-leader-nodes nil))))
+
+  (testing "service-unavailable-error? recognizes HTTP 503 ServiceUnavailable across maps, vectors, and Throwables"
+    (is (true? (s3/service-unavailable-error? {:status 503 :code "ServiceUnavailable" :message "Service Unavailable"})))
+    (is (true? (expansion/service-unavailable-error? [:indeterminate 503 "ServiceUnavailable" "503"])))
+    (is (true? (expansion/service-unavailable-error? (RuntimeException. "HTTP 503 ServiceUnavailable"))))
+    (is (false? (s3/service-unavailable-error? {:status 409 :code "BucketNotEmpty" :message "not empty"})))
+    (is (false? (expansion/service-unavailable-error? nil))))
+
+  (testing "analyze-movement-gate-starvation-logs detects Bug #21 markers with zero false positives on benign logs"
+    (let [clean (expansion/analyze-movement-gate-starvation-logs
+                 {"n1" (str "INFO server ready\n"
+                            "DEBUG try_refresh_pool_status_meta skipped: gate busy\n"
+                            "INFO acquired scanner_publication_lease ttl=60s\n"
+                            "INFO ScannerActivity RPC succeeded elapsed=3ms\n"
+                            "INFO DeleteBucket bucket=jepsen-503 status=204 duration=12ms\n")
+                  "n2" "WARN delete_bucket failed: BucketNotEmpty on bucket jepsen-storm\n"}
+                 {:pool-leaders ["n1"]})
+          persist-timeout (expansion/analyze-movement-gate-starvation-logs
+                           {"n1" "ERROR rustfs::scanner: usage_persist_task_timed_out after 60s\n"
+                            "n2" "INFO ready\n"}
+                           {:pool-leaders ["n1"]})
+          correlated (expansion/analyze-movement-gate-starvation-logs
+                      {"n1" "WARN DeleteBucket bucket=jepsen-storm returned HTTP 503 ServiceUnavailable after 54.2s\n"
+                       "n2" "ERROR grpc peer rpc ScannerActivity to n1:9000 timed out (DeadlineExceeded)\n"}
+                      {:pool-leaders ["n1" "n5"]})
+          explicit-gate (expansion/analyze-movement-gate-starvation-logs
+                         {"n1" "WARN refresh_pool_status_meta blocked on data_movement_operation_gate write_owned\n"}
+                         {:pool-leaders ["n1"]})
+          isolated-rpc (expansion/analyze-movement-gate-starvation-logs
+                        {"n2" "WARN ScannerActivity RPC timed out against isolated peer n3:9000\n"}
+                        {:pool-leaders ["n1"]})]
+      (is (true? (:clean? clean)))
+      (is (zero? (:anomaly-count clean)))
+      (is (false? (:correlated-starvation? clean)))
+
+      (is (false? (:clean? persist-timeout)))
+      (is (= 1 (count (get-in persist-timeout [:by-kind :usage-persist-task-timed-out]))))
+      (is (= ["n1"] (:affected-pool-leaders persist-timeout)))
+      (is (true? (:pool-leader? (first (:anomalies persist-timeout)))))
+
+      (is (false? (:clean? correlated)))
+      (is (true? (:correlated-starvation? correlated)))
+      (is (true? (:pool-leader-correlated? correlated)))
+      (is (= ["n1"] (:affected-pool-leaders correlated)))
+      (is (= 1 (count (get-in correlated [:by-kind :scanner-activity-rpc-timeout]))))
+      (is (= 1 (count (get-in correlated [:by-kind :delete-bucket-service-unavailable]))))
+
+      (is (false? (:clean? explicit-gate)))
+      (is (= 1 (count (get-in explicit-gate [:by-kind :movement-gate-starvation]))))
+
+      (is (false? (:clean? isolated-rpc)))
+      (is (false? (:correlated-starvation? isolated-rpc)))))
+
+  (testing "movement-gate-starvation-checker is anti-vacuous, fails closed on Bug #21 regressions, and avoids partition false positives"
+    (let [chk (expansion/movement-gate-starvation-checker)
+          strict-chk (expansion/movement-gate-starvation-checker {:strict-scanner-rpc-timeout? true})
+          test-map {:topology :4x4 :pools 2 :nodes (mapv #(str "n" %) (range 1 9))}
+          clean-op {:f :verify-movement-gate-starvation :type :ok
+                    :value {:node-logs {"n1" "DEBUG try_refresh_pool_status_meta ok\n"
+                                        "n5" "INFO ScannerActivity completed in 2ms\n"}
+                            :cleanliness {:bucket "b" :delete-bucket-ok? true
+                                          :service-unavailable? false :delete-bucket-duration-ms 18}
+                            :delete-bucket-node "n1"}}
+          persist-timeout-op (assoc-in clean-op [:value :node-logs "n1"]
+                                       "ERROR usage_persist_task_timed_out while scanner_publication_lease active\n")
+          correlated-cleanliness-op
+          {:f :verify-movement-gate-starvation :type :ok
+           :value {:node-logs {"n1" "INFO decommission watchdog tick\n"
+                               "n2" "WARN peer rpc ScannerActivity to n1:9000 timed out after 30s\n"}
+                   :cleanliness {:bucket "b"
+                                 :delete-bucket-ok? false
+                                 :bucket-not-empty? false
+                                 :service-unavailable? true
+                                 :delete-bucket-duration-ms 54200
+                                 :delete-error {:class :indeterminate :status 503 :code "ServiceUnavailable" :message "503"}}
+                   :delete-bucket-node "n1"}}
+          correlated-slow-ok-op
+          {:f :verify-movement-gate-starvation :type :ok
+           :value {:node-logs {"n2" "ERROR ScannerActivity rpc DeadlineExceeded\n"}
+                   :cleanliness {:bucket "b" :delete-bucket-ok? true :delete-bucket-duration-ms 54000}
+                   :delete-bucket-node "n1"}}
+          standalone-503-op
+          {:f :verify-movement-gate-starvation :type :ok
+           :value {:node-logs {"n1" "INFO ok\n"}
+                   :cleanliness {:bucket "b"
+                                 :delete-bucket-ok? false
+                                 :service-unavailable? true
+                                 :delete-bucket-duration-ms 54050
+                                 :delete-error {:status 503 :code "ServiceUnavailable"}}
+                   :delete-bucket-node "n1"}}
+          full-bug21-op
+          {:f :verify-movement-gate-starvation :type :ok
+           :value {:node-logs {"n1" "ERROR usage_persist_task_timed_out after 60s\n"
+                               "n2" "ERROR ScannerActivity RPC timed out\n"}
+                   :cleanliness {:bucket "b" :delete-bucket-ok? false :service-unavailable? true
+                                 :delete-bucket-duration-ms 54100
+                                 :delete-error {:status 503 :code "ServiceUnavailable"}}
+                   :delete-bucket-node "n1"}}
+          isolated-partition-rpc-op
+          {:f :verify-movement-gate-starvation :type :ok
+           :value {:node-logs {"n2" "WARN ScannerActivity RPC timed out to partitioned peer n6:9000\n"}
+                   :cleanliness {:bucket "b" :delete-bucket-ok? true :service-unavailable? false :delete-bucket-duration-ms 25}
+                   :delete-bucket-node "n1"}}
+          history-correlated
+          [{:f :delete-bucket :type :invoke :process 1 :time 1000000000 :value {:node "n1" :bucket "b"}}
+           {:f :delete-bucket :type :fail :process 1 :time 55100000000
+            :value {:node "n1" :bucket "b"}
+            :error [:indeterminate 503 "ServiceUnavailable" "Service Unavailable"]}
+           {:f :verify-movement-gate-starvation :type :ok :process 0 :time 56000000000
+            :value {:node-logs {"n2" "ERROR ScannerActivity RPC timed out\n"}}}]]
+      ;; Anti-vacuous
+      (is (= :unknown (:valid? (checker/check chk test-map [] {}))))
+      ;; Clean pass
+      (let [res (checker/check chk test-map [clean-op] {})]
+        (is (true? (:valid? res)))
+        (is (= ["n1" "n5"] (:pool-leaders res))))
+      ;; usage_persist_task_timed_out fails closed
+      (let [res (checker/check chk test-map [persist-timeout-op] {})]
+        (is (false? (:valid? res)))
+        (is (= :usage-persist-task-timed-out (-> res :errors first :type))))
+      ;; ScannerActivity RPC timeout correlated with pool-leader DeleteBucket 503 fails closed
+      (let [res (checker/check chk test-map [correlated-cleanliness-op] {})]
+        (is (false? (:valid? res)))
+        (is (true? (:correlated-starvation? res)))
+        (is (= :movement-gate-correlated-starvation (-> res :errors first :type)))
+        (is (true? (-> res :errors first :pool-leader-implicated?))))
+      ;; ScannerActivity RPC timeout correlated with 54s DeleteBucket stall fails closed even if DeleteBucket eventually returned 204
+      (let [res (checker/check chk test-map [correlated-slow-ok-op] {})]
+        (is (false? (:valid? res)))
+        (is (true? (:correlated-starvation? res)))
+        (is (= :movement-gate-correlated-starvation (-> res :errors first :type))))
+      ;; Standalone pool-leader DeleteBucket 503 fails closed
+      (let [res (checker/check chk test-map [standalone-503-op] {})]
+        (is (false? (:valid? res)))
+        (is (= :delete-bucket-service-unavailable-stall (-> res :errors first :type))))
+      ;; Full Bug #21 signature emits both usage_persist_task_timed_out and correlated starvation
+      (let [res (checker/check chk test-map [full-bug21-op] {})
+            types (set (map :type (:errors res)))]
+        (is (false? (:valid? res)))
+        (is (contains? types :usage-persist-task-timed-out))
+        (is (contains? types :movement-gate-correlated-starvation)))
+      ;; Cross-history correlation between :delete-bucket 503 op and ScannerActivity timeout logs
+      (let [res (checker/check chk test-map history-correlated {})]
+        (is (false? (:valid? res)))
+        (is (true? (:correlated-starvation? res)))
+        (is (= :movement-gate-correlated-starvation (-> res :errors first :type))))
+      ;; Isolated ScannerActivity RPC timeout during partition nemesis with clean DeleteBucket does NOT false-fail by default,
+      ;; while strict mode catches it explicitly.
+      (let [res (checker/check chk test-map [isolated-partition-rpc-op] {})
+            strict-res (checker/check strict-chk test-map [isolated-partition-rpc-op] {})]
+        (is (true? (:valid? res)))
+        (is (= 1 (:uncorrelated-scanner-activity-timeouts res)))
+        (is (false? (:valid? strict-res)))
+        (is (= :scanner-activity-rpc-timeout (-> strict-res :errors first :type))))))
+
+  (testing "Bug #21 is wired into partition-delete-storm-checker and expansion-checker"
+    (let [storm-chk (expansion/partition-delete-storm-checker)
+          storm-test {:topology :4x4 :pools 2 :nodes (mapv #(str "n" %) (range 1 9))}
+          storm-ops [{:index 0 :time 1 :process 0 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 1 :time 2 :process 0 :type :ok     :f :storm-overwrite :value {:key "storm-k-1" :sha256 "s1"}}
+                     {:index 2 :time 3 :process 0 :type :invoke :f :storm-delete :value {:key "storm-k-1"}}
+                     {:index 3 :time 4 :process 0 :type :ok     :f :storm-delete :value {:key "storm-k-1"}}]
+          clean-verify {:index 4 :time 5 :process 0 :type :ok :f :storm-delete-bucket-verify
+                        :value {:cleanliness {:bucket "jepsen-delete-storm"
+                                              :remaining-objects 0
+                                              :remaining-versions 0
+                                              :delete-bucket-ok? true
+                                              :bucket-not-empty? false
+                                              :service-unavailable? false
+                                              :delete-bucket-duration-ms 22
+                                              :absent-after-delete? true}
+                                :delete-bucket-node "n1"
+                                :cross-node-absent? true
+                                :node-logs {"n1" "INFO clean\n" "n5" "INFO clean\n"}}}
+          ;; Bug #21 usage_persist_task_timed_out fails partition-delete-storm-checker
+          persist-fail (assoc-in clean-verify [:value :node-logs "n1"]
+                                 "ERROR usage_persist_task_timed_out on pool leader n1\n")
+          ;; Bug #21 correlated ScannerActivity RPC timeout + DeleteBucket 503 stall fails partition-delete-storm-checker
+          correlated-503 (-> clean-verify
+                             (assoc-in [:value :cleanliness]
+                                       {:bucket "jepsen-delete-storm"
+                                        :remaining-objects 0
+                                        :remaining-versions 0
+                                        :delete-bucket-ok? false
+                                        :bucket-not-empty? false
+                                        :service-unavailable? true
+                                        :delete-bucket-duration-ms 54300
+                                        :delete-error {:class :indeterminate :status 503 :code "ServiceUnavailable"}
+                                        :absent-after-delete? false})
+                             (assoc-in [:value :node-logs "n2"]
+                                       "ERROR ScannerActivity RPC timed out to n1:9000\n"))
+          ;; Partition-only ScannerActivity RPC timeout with clean fast DeleteBucket passes cleanly
+          partition-rpc-only (assoc-in clean-verify [:value :node-logs "n2"]
+                                       "WARN ScannerActivity RPC timed out while n6 partitioned\n")]
+      (is (true? (:valid? (checker/check storm-chk storm-test (h/history (conj storm-ops clean-verify)) {}))))
+      (is (true? (:valid? (checker/check storm-chk storm-test (h/history (conj storm-ops partition-rpc-only)) {}))))
+      (let [res (checker/check storm-chk storm-test (h/history (conj storm-ops persist-fail)) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :usage-persist-task-timed-out (:type %)) (:errors res))))
+      (let [res (checker/check storm-chk storm-test (h/history (conj storm-ops correlated-503)) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :movement-gate-correlated-starvation (:type %)) (:errors res)))))
+
+    (let [exp-chk (expansion/expansion-checker)
+          exp-test {:expansion-mode :hot :expansion-scenario :append :topology :4x4
+                    :nodes (mapv #(str "n" %) (range 1 9))}
+          clean-starv (expansion/evaluate-movement-gate-starvation
+                       {:node-logs {"n1" "DEBUG try_refresh_pool_status_meta ok\n" "n5" "INFO ok\n"}
+                        :pool-leaders ["n1" "n5"]})
+          bad-starv (expansion/evaluate-movement-gate-starvation
+                     {:node-logs {"n1" "ERROR usage_persist_task_timed_out after 60s\n"
+                                  "n2" "WARN ScannerActivity RPC timed out\n"}
+                      :pool-leaders ["n1" "n5"]})
+          base-hist [{:f :verify-expansion-quorum :type :ok :time 5 :process 0
+                      :value {:quorum (expansion/node-loss-expectation (expansion/profiles :4x4))}}
+                     {:f :expand :type :invoke :time 10 :process 0}
+                     {:f :expand :type :ok :time 30 :process 0
+                      :value {:objects {:n1 {}} :cutover {:start 18 :end 22}
+                              :movement-gate-starvation clean-starv}}
+                     {:f :expansion-canary :type :invoke :time 16 :process 1}
+                     {:f :expansion-canary :type :ok :time 24 :process 1 :value {:target-node "n2" :role :retained}}
+                     {:f :verify-expansion-restart :type :ok :time 40 :process 0 :value {:objects {:n1 {}}}}
+                     {:f :verify-rebalance :type :ok :time 45 :process 0 :value {:objects {:n1 {}}}}
+                     {:f :retire :type :ok :time 50 :process 0
+                      :value {:objects {:n2 {}} :movement-gate-starvation clean-starv}}]
+          bad-expand-hist (assoc-in base-hist [2 :value :movement-gate-starvation] bad-starv)
+          bad-retire-hist (assoc-in base-hist [7 :value :movement-gate-starvation] bad-starv)
+          bad-retire-raw-logs-hist (-> base-hist
+                                       (update-in [7 :value] dissoc :movement-gate-starvation)
+                                       (assoc-in [7 :value :node-logs]
+                                                 {"n5" "ERROR usage_persist_task_timed_out during decommission\n"}))
+          bad-stage1-hist (assoc-in base-hist [2 :value :stage-reloads]
+                                    [{:movement-gate-starvation bad-starv}
+                                     {:movement-gate-starvation clean-starv}])]
+      (is (true? (:valid? (checker/check exp-chk exp-test base-hist {}))))
+      (doseq [h-bad [bad-expand-hist bad-retire-hist bad-retire-raw-logs-hist bad-stage1-hist]]
+        (let [res (checker/check exp-chk exp-test h-bad {})]
+          (is (false? (:valid? res)))
+          (is (some #(= :movement-gate-starvation-detected (:type %)) (:errors res))))))))

@@ -742,14 +742,32 @@
          (and (= 409 status) (string? message) (str/includes? message "BucketNotEmpty"))
          (and (string? message) (re-find #"(?i)BucketNotEmpty|bucket\s+(is\s+)?not\s+empty" message))))))
 
+(defn service-unavailable-error?
+  "True when a classified S3 error map or Throwable represents HTTP 503
+  `ServiceUnavailable` (e.g. Bug #21 `DeleteBucket` usage-cleanup starvation)."
+  [err]
+  (if-not err
+    false
+    (let [{:keys [status code message]} (if (instance? Throwable err)
+                                          (classify-exception err)
+                                          err)]
+      (boolean
+       (or (= 503 status)
+           (and (string? code) (= "serviceunavailable" (str/lower-case code)))
+           (and (string? message)
+                (re-find #"(?i)ServiceUnavailable|service\s+unavailable|http[/\s]*503|status[=:\s]+503"
+                         message)))))))
+
 (defn purge-and-delete-bucket!
   "Delete every remaining live object (plus every version and delete marker when
   `:versioned? true`) in `bucket`, verify the listing is empty, execute
   `DeleteBucket`, and confirm `HeadBucket` returns absent (`false`).
 
-  Never masks `BucketNotEmpty`: returns structured cleanliness evidence so
-  partitioned overwrite-then-delete storm regressions (Bugs #15 & #18) fail
-  closed whenever stale delete generations leave undeletable bucket residue."
+  Never masks `BucketNotEmpty` or HTTP 503 `ServiceUnavailable`: returns
+  structured cleanliness evidence (including `:service-unavailable?` and
+  `:delete-bucket-duration-ms`) so partitioned overwrite-then-delete storm
+  regressions (Bugs #15 & #18) and `data_movement_operation_gate` starvation
+  stalls (Bug #21) fail closed."
   [^S3Client client bucket & {:keys [versioned?] :or {versioned? false}}]
   (let [purged-objects (atom 0)
         purged-versions (atom 0)
@@ -771,13 +789,19 @@
                                (let [{:keys [versions delete-markers]} (list-versions! client bucket)]
                                  (+ (count versions) (count delete-markers)))
                                0)
+          delete-t0 (System/nanoTime)
           delete-outcome (try
                            (delete-bucket! client bucket)
-                           {:delete-bucket-ok? true :bucket-not-empty? false}
+                           {:delete-bucket-ok? true
+                            :bucket-not-empty? false
+                            :service-unavailable? false
+                            :delete-bucket-duration-ms (quot (- (System/nanoTime) delete-t0) 1000000)}
                            (catch Throwable e
                              (let [classified (classify-exception e)]
                                {:delete-bucket-ok? false
                                 :bucket-not-empty? (bucket-not-empty-error? classified)
+                                :service-unavailable? (service-unavailable-error? classified)
+                                :delete-bucket-duration-ms (quot (- (System/nanoTime) delete-t0) 1000000)
                                 :delete-error classified})))
           absent-after-delete? (try
                                  (not (head-bucket! client bucket))

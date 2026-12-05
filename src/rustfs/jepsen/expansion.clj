@@ -639,6 +639,495 @@
      :checked-nodes expected-nodes
      :errors errors}))
 
+;; ---------------------------------------------------------------------------
+;; Bug #21: Decommission Watchdog `data_movement_operation_gate` Starvation
+;; Log Analyzer & Checker (`rustfs/rustfs` commit `4791d5cbe`)
+;; ---------------------------------------------------------------------------
+
+(def default-delete-bucket-stall-threshold-ms
+  "DeleteBucket latency threshold (ms) treated as a Bug #21 usage-cleanup stall
+  when observed alongside HTTP 503 `ServiceUnavailable` or `ScannerActivity` RPC
+  timeouts (Bug #21 stalls hung ~54s under the 60s `scanner_publication_lease`)."
+  15000)
+
+(def movement-gate-starvation-log-patterns
+  "Server log patterns diagnosing Bug #21 `data_movement_operation_gate`
+  writer-starvation regressions (periodic 30s decommission watchdog calling
+  blocking `refresh_pool_status_meta()` -> `write_owned().await` on pool leader
+  nodes while a 60s `scanner_publication_lease` read guard is held; fixed in
+  `rustfs/rustfs` commit `4791d5cbe` via non-blocking `try_refresh_pool_status_meta()`):
+    - `:usage-persist-task-timed-out`: `usage_persist_task_timed_out`
+    - `:scanner-activity-rpc-timeout`: `ScannerActivity` RPC timeouts / `DeadlineExceeded`
+    - `:delete-bucket-service-unavailable`: `DeleteBucket` HTTP 503 / `ServiceUnavailable` / stall timeouts
+    - `:movement-gate-starvation`: explicit `data_movement_operation_gate` /
+      `refresh_pool_status_meta` / `scanner_publication_lease` blocking or starvation diagnostics."
+  [[:usage-persist-task-timed-out
+    #"(?i)usage_persist_task_timed_out"]
+   [:scanner-activity-rpc-timeout
+    #"(?i)(?:scanner_?activity).{0,160}(?:timed?\s*out|timeout|deadline[_ ]?exceeded)|(?:timed?\s*out|timeout|deadline[_ ]?exceeded).{0,120}(?:scanner_?activity)"]
+   [:delete-bucket-service-unavailable
+    #"(?i)(?:delete[_-]?bucket).{0,160}(?:service\s*unavailable|http[/\s]*503|status[=:\s]+503|timed?\s*out|timeout|stall(?:ed)?)|(?:service\s*unavailable|http[/\s]*503).{0,120}(?:delete[_-]?bucket)"]
+   [:movement-gate-starvation
+    #"(?i)\b(?:data_movement_operation_gate|refresh_pool_status_meta|scanner_publication_lease)\b.{0,160}(?:starv(?:ed|ing|ation)|timed?\s*out|timeout|deadlock|blocked|hung|stall(?:ed)?|write_owned)"]])
+
+(defn pool-leader-nodes-for-geometry
+  "Return the ordered vector of pool leader node names
+  (`pool_first_endpoint_is_local == true`) for `nodes` partitioned by `geometry`."
+  [nodes geometry]
+  (loop [rem (mapv topo/node-name (or nodes []))
+         [pool & more] geometry
+         leaders []]
+    (if (or (nil? pool) (empty? rem))
+      leaders
+      (let [n (long (:nodes pool 1))]
+        (if (or (<= n 0) (< (count rem) n))
+          leaders
+          (recur (subvec rem n) more (conj leaders (first rem))))))))
+
+(defn pool-leader-nodes
+  "Derive the expected pool leader node names (`pool_first_endpoint_is_local == true`)
+  from a Jepsen `test` map."
+  [test]
+  (cond
+    (not (map? test)) []
+
+    (seq (:pool-leaders test))
+    (mapv topo/node-name (:pool-leaders test))
+
+    (empty? (:nodes test)) []
+
+    :else
+    (let [nodes (mapv topo/node-name (:nodes test))
+          topology (:topology test)
+          scenario (:expansion-scenario test)]
+      (cond
+        (and scenario (contains? profiles topology))
+        (let [pool-specs (mapv profiles (scenario-pool-topologies topology scenario))
+              leaders (pool-leader-nodes-for-geometry nodes pool-specs)]
+          (if (seq leaders) leaders [(first nodes)]))
+
+        (contains? topo/topologies topology)
+        (let [spec (get topo/topologies topology)
+              per-pool (long (:nodes-per-site spec (:nodes spec 0)))]
+          (if (and (pos? per-pool) (>= (count nodes) per-pool))
+            (if (:dual-site? spec)
+              (let [sa (topo/site-a-nodes test)
+                    sb (topo/site-b-nodes test)]
+                (vec (concat (map first (partition per-pool sa))
+                             (map first (partition per-pool sb)))))
+              (mapv first (partition per-pool nodes)))
+            [(first nodes)]))
+
+        :else
+        [(first nodes)]))))
+
+(defn- normalize-error-map
+  [err]
+  (cond
+    (map? err) err
+    (and (vector? err) (>= (count err) 3))
+    {:class (nth err 0 nil)
+     :status (nth err 1 nil)
+     :code (nth err 2 nil)
+     :message (nth err 3 nil)}
+    (instance? Throwable err) (s3/classify-exception err)
+    (string? err) {:message err}
+    :else nil))
+
+(defn service-unavailable-error?
+  "True when an S3 error (classified map, `[class status code msg]` vector,
+  string, or Throwable) represents HTTP 503 `ServiceUnavailable`."
+  [err]
+  (boolean (s3/service-unavailable-error? (normalize-error-map err))))
+
+(defn- timeout-like-error?
+  [err]
+  (let [{:keys [status code message]} (normalize-error-map err)]
+    (boolean
+     (or (#{408 504} status)
+         (and (string? code)
+              (re-find #"(?i)timeout|timedout|deadline[_ ]?exceeded" code))
+         (and (string? message)
+              (re-find #"(?i)timed?\s*out|timeout|deadline[_ ]?exceeded" message))))))
+
+(defn analyze-movement-gate-starvation-logs
+  "Scan per-node server log map `{node log-text}` for Bug #21
+  `data_movement_operation_gate` writer-starvation markers:
+    - `usage_persist_task_timed_out`
+    - `ScannerActivity` RPC timeouts / `DeadlineExceeded`
+    - `DeleteBucket` HTTP 503 / `ServiceUnavailable` stalls
+    - explicit `data_movement_operation_gate` / `refresh_pool_status_meta` starvation
+
+  Optional `opts`:
+    - `:pool-leaders`: collection of pool leader node names
+      (`pool_first_endpoint_is_local == true`)
+    - `:delete-bucket-stalls`: optional vector of client/history DeleteBucket
+      stall maps to correlate with `ScannerActivity` RPC timeouts."
+  ([node->logs]
+   (analyze-movement-gate-starvation-logs node->logs nil))
+  ([node->logs {:keys [pool-leaders delete-bucket-stalls]}]
+   (let [leader-set (set (map topo/node-name (or pool-leaders [])))
+         anomalies
+         (vec
+          (for [[node log-text] (sort-by (comp topo/node-name key) (or node->logs {}))
+                :when (string? log-text)
+                :let [n (topo/node-name node)]
+                line (str/split-lines log-text)
+                [kind pat] movement-gate-starvation-log-patterns
+                :when (re-find pat line)]
+            (cond-> {:node n
+                     :kind kind
+                     :line (str/trim line)}
+              (seq leader-set) (assoc :pool-leader? (contains? leader-set n)))))
+         by-kind (merge {:usage-persist-task-timed-out []
+                         :scanner-activity-rpc-timeout []
+                         :delete-bucket-service-unavailable []
+                         :movement-gate-starvation []}
+                        (update-vals (group-by :kind anomalies) vec))
+         affected-nodes (vec (sort (distinct (map :node anomalies))))
+         pool-leader-anomalies (if (seq leader-set)
+                                 (filterv #(contains? leader-set (:node %)) anomalies)
+                                 [])
+         affected-pool-leaders (vec (sort (distinct (map :node pool-leader-anomalies))))
+         scanner-rpc-timeouts (:scanner-activity-rpc-timeout by-kind)
+         log-delete-stalls (:delete-bucket-service-unavailable by-kind)
+         all-delete-stalls (vec (concat log-delete-stalls (or delete-bucket-stalls [])))
+         usage-persist-timeouts (:usage-persist-task-timed-out by-kind)
+         gate-starvations (:movement-gate-starvation by-kind)
+         correlated-starvation?
+         (boolean
+          (and (seq scanner-rpc-timeouts)
+               (or (seq all-delete-stalls)
+                   (seq usage-persist-timeouts)
+                   (seq gate-starvations))))
+         pool-leader-delete-stalls
+         (if (seq leader-set)
+           (filterv (fn [st]
+                      (let [n (some-> (:node st) topo/node-name)]
+                        (or (nil? n) (contains? leader-set n))))
+                    all-delete-stalls)
+           all-delete-stalls)
+         pool-leader-correlated?
+         (boolean
+          (and correlated-starvation?
+               (or (empty? leader-set)
+                   (seq pool-leader-anomalies)
+                   (seq pool-leader-delete-stalls))))]
+     {:clean? (empty? anomalies)
+      :anomaly-count (count anomalies)
+      :by-kind by-kind
+      :affected-nodes affected-nodes
+      :pool-leaders (vec (sort leader-set))
+      :affected-pool-leaders affected-pool-leaders
+      :pool-leader-anomalies pool-leader-anomalies
+      :correlated-starvation? correlated-starvation?
+      :pool-leader-correlated? pool-leader-correlated?
+      :anomalies anomalies})))
+
+(defn- cleanliness->delete-bucket-stall
+  [cleanliness delete-bucket-node stall-threshold-ms]
+  (when (map? cleanliness)
+    (let [err (:delete-error cleanliness)
+          su? (or (true? (:service-unavailable? cleanliness))
+                  (service-unavailable-error? err))
+          timeout? (and (false? (:delete-bucket-ok? cleanliness))
+                        (timeout-like-error? err))
+          dur (:delete-bucket-duration-ms cleanliness)
+          slow? (and (number? dur) (>= dur stall-threshold-ms))
+          target-node (some-> (or delete-bucket-node (:node cleanliness)) topo/node-name)]
+      (when (or su? timeout? slow?)
+        (cond-> {:source :cleanliness
+                 :kind (if su? :delete-bucket-service-unavailable :delete-bucket-stall)
+                 :bucket (:bucket cleanliness)
+                 :service-unavailable? (boolean su?)
+                 :timeout? (boolean timeout?)
+                 :delete-bucket-ok? (boolean (:delete-bucket-ok? cleanliness))}
+          target-node (assoc :node target-node)
+          (number? dur) (assoc :duration-ms dur)
+          err (assoc :error err))))))
+
+(defn- failed-or-su-delete-stall?
+  [st]
+  (boolean
+   (or (= :delete-bucket-service-unavailable (:kind st))
+       (true? (:service-unavailable? st))
+       (and (true? (:timeout? st)) (not (true? (:delete-bucket-ok? st)))))))
+
+(defn evaluate-movement-gate-starvation
+  "Pure evaluator for Bug #21 (`data_movement_operation_gate` writer starvation
+  caused by blocking 30s decommission watchdog `refresh_pool_status_meta()`
+  queuing `write_owned().await` on pool leader nodes while a 60s
+  `scanner_publication_lease` read guard is held; fixed in `rustfs/rustfs`
+  commit `4791d5cbe`).
+
+  Input map keys:
+    - `:node-logs`: `{node log-text}` map of server logs to scan
+    - `:pool-leaders`: optional seq of pool leader node names
+    - `:cleanliness`: optional `s3/purge-and-delete-bucket!` result map
+    - `:delete-bucket-node`: optional node name targeted by `DeleteBucket`
+    - `:delete-bucket-stalls`: optional vector of explicit DeleteBucket stall maps
+    - `:stall-threshold-ms`: latency threshold (default `default-delete-bucket-stall-threshold-ms`)
+    - `:strict-scanner-rpc-timeout?`: when `true`, fail even on uncorrelated
+      `ScannerActivity` RPC timeouts (default `false` to avoid partition-nemesis
+      false positives; correlated timeouts with `DeleteBucket` 503 stalls or
+      `usage_persist_task_timed_out` ALWAYS fail closed)."
+  [{:keys [node-logs pool-leaders cleanliness delete-bucket-node
+           delete-bucket-stalls stall-threshold-ms strict-scanner-rpc-timeout?]
+    :or {stall-threshold-ms default-delete-bucket-stall-threshold-ms
+         strict-scanner-rpc-timeout? false}}]
+  (let [normalized-stalls (mapv (fn [st]
+                                  (if-let [n (:node st)]
+                                    (assoc st :node (topo/node-name n))
+                                    st))
+                                (or delete-bucket-stalls []))
+        cleanliness-stall (cleanliness->delete-bucket-stall cleanliness delete-bucket-node stall-threshold-ms)
+        client-stalls (cond-> normalized-stalls
+                        cleanliness-stall (conj cleanliness-stall))
+        log-analysis (analyze-movement-gate-starvation-logs
+                      node-logs
+                      {:pool-leaders pool-leaders
+                       :delete-bucket-stalls client-stalls})
+        usage-persist-timeouts (get-in log-analysis [:by-kind :usage-persist-task-timed-out])
+        scanner-rpc-timeouts (get-in log-analysis [:by-kind :scanner-activity-rpc-timeout])
+        log-delete-stalls (get-in log-analysis [:by-kind :delete-bucket-service-unavailable])
+        gate-starvations (get-in log-analysis [:by-kind :movement-gate-starvation])
+        all-delete-stalls (vec (concat log-delete-stalls client-stalls))
+        failed-or-su-stalls (filterv failed-or-su-delete-stall? all-delete-stalls)
+        leader-set (set (:pool-leaders log-analysis))
+        pool-leader-stalls (if (seq leader-set)
+                             (filterv (fn [st]
+                                        (let [n (some-> (:node st) topo/node-name)]
+                                          (or (nil? n) (contains? leader-set n))))
+                                      all-delete-stalls)
+                             all-delete-stalls)
+        correlated? (boolean (:correlated-starvation? log-analysis))
+        pool-leader-implicated?
+        (boolean
+         (or (empty? leader-set)
+             (seq (:pool-leader-anomalies log-analysis))
+             (seq pool-leader-stalls)))
+        errors (cond-> []
+                 (seq usage-persist-timeouts)
+                 (conj {:type :usage-persist-task-timed-out
+                        :count (count usage-persist-timeouts)
+                        :nodes (vec (sort (distinct (map :node usage-persist-timeouts))))
+                        :anomalies (vec (take 10 usage-persist-timeouts))})
+
+                 (seq gate-starvations)
+                 (conj {:type :movement-gate-starvation-log
+                        :count (count gate-starvations)
+                        :nodes (vec (sort (distinct (map :node gate-starvations))))
+                        :anomalies (vec (take 10 gate-starvations))})
+
+                 correlated?
+                 (conj {:type :movement-gate-correlated-starvation
+                        :pool-leaders (:pool-leaders log-analysis)
+                        :pool-leader-implicated? pool-leader-implicated?
+                        :scanner-activity-rpc-timeout-count (count scanner-rpc-timeouts)
+                        :delete-bucket-stall-count (count all-delete-stalls)
+                        :usage-persist-timeout-count (count usage-persist-timeouts)
+                        :scanner-activity-timeouts (vec (take 6 scanner-rpc-timeouts))
+                        :delete-bucket-stalls (vec (take 6 all-delete-stalls))})
+
+                 (and (not correlated?) (seq failed-or-su-stalls))
+                 (conj {:type :delete-bucket-service-unavailable-stall
+                        :count (count failed-or-su-stalls)
+                        :pool-leaders (:pool-leaders log-analysis)
+                        :pool-leader-implicated? pool-leader-implicated?
+                        :stalls (vec (take 10 failed-or-su-stalls))})
+
+                 (and strict-scanner-rpc-timeout?
+                      (not correlated?)
+                      (seq scanner-rpc-timeouts))
+                 (conj {:type :scanner-activity-rpc-timeout
+                        :count (count scanner-rpc-timeouts)
+                        :nodes (vec (sort (distinct (map :node scanner-rpc-timeouts))))
+                        :anomalies (vec (take 10 scanner-rpc-timeouts))}))]
+    {:valid? (empty? errors)
+     :correlated-starvation? correlated?
+     :pool-leaders (:pool-leaders log-analysis)
+     :pool-leader-implicated? pool-leader-implicated?
+     :usage-persist-timeout-count (count usage-persist-timeouts)
+     :scanner-activity-rpc-timeout-count (count scanner-rpc-timeouts)
+     :uncorrelated-scanner-activity-timeouts (if correlated? 0 (count scanner-rpc-timeouts))
+     :delete-bucket-stall-count (count all-delete-stalls)
+     :log-analysis log-analysis
+     :delete-bucket-stalls all-delete-stalls
+     :errors errors}))
+
+(defn- delete-bucket-history-stalls
+  [history stall-threshold-ms]
+  (loop [open {}
+         stalls []
+         [op & more] (filter #(= :delete-bucket (:f %)) history)]
+    (if-not op
+      stalls
+      (case (:type op)
+        :invoke
+        (recur (assoc open (:process op) op) stalls more)
+
+        (let [inv (get open (:process op))
+              v (:value op)
+              err (or (:error op) (when (map? v) (:delete-error v)))
+              su? (or (and (map? v) (true? (:service-unavailable? v)))
+                      (service-unavailable-error? err))
+              timeout? (and (not= :ok (:type op)) (timeout-like-error? err))
+              dur-ms (or (when (and (map? v) (number? (:duration-ms v))) (:duration-ms v))
+                         (when (and (map? v) (number? (:delete-bucket-duration-ms v))) (:delete-bucket-duration-ms v))
+                         (when (and (number? (:time inv)) (number? (:time op)) (>= (:time op) (:time inv)))
+                           (quot (- (long (:time op)) (long (:time inv))) 1000000)))
+              slow? (and (number? dur-ms) (>= dur-ms stall-threshold-ms))
+              node (some-> (or (when (map? v) (:node v))
+                               (when (map? (:value inv)) (:node (:value inv))))
+                           topo/node-name)
+              bucket (or (when (map? v) (:bucket v))
+                         (when (map? (:value inv)) (:bucket (:value inv))))
+              stall (when (or su? timeout? slow?)
+                      (cond-> {:source :history
+                               :kind (if su? :delete-bucket-service-unavailable :delete-bucket-stall)
+                               :service-unavailable? (boolean su?)
+                               :timeout? (boolean timeout?)
+                               :delete-bucket-ok? (= :ok (:type op))}
+                        node (assoc :node node)
+                        bucket (assoc :bucket bucket)
+                        (number? dur-ms) (assoc :duration-ms dur-ms)
+                        err (assoc :error err)))]
+          (recur (dissoc open (:process op))
+                 (cond-> stalls stall (conj stall))
+                 more))))))
+
+(defn movement-gate-starvation-checker
+  "Standalone fail-closed Jepsen checker detecting Bug #21
+  `data_movement_operation_gate` writer starvation (`usage_persist_task_timed_out`,
+  `ScannerActivity` RPC timeouts correlated with pool-leader `DeleteBucket`
+  `ServiceUnavailable` stalls, and explicit gate starvation markers; fixed in
+  `rustfs/rustfs` commit `4791d5cbe`).
+
+  Accepts:
+    - Pre-evaluated `:movement-gate-starvation` reports attached to `:expand`
+      (including `:stage-reloads`), `:verify-rebalance`, `:retire`, or
+      `:verify-movement-gate-starvation` `:ok` ops.
+    - Raw `{:node-logs ... :cleanliness ... :delete-bucket-node ... :pool-leaders ...}`
+      evidence on `:verify-movement-gate-starvation`, `:storm-delete-bucket-verify`,
+      `:expand`, `:verify-rebalance`, or `:retire` `:ok` ops.
+    - Correlated `:delete-bucket` ops in `history` failing with HTTP 503
+      `ServiceUnavailable` or stalling `>= :stall-threshold-ms`.
+
+  Anti-vacuous: returns `:valid? :unknown` when no server log or starvation
+  verification evidence (and no 503/failed `DeleteBucket` stall) is observed."
+  ([]
+   (movement-gate-starvation-checker {}))
+  ([opts]
+   (let [stall-threshold-ms (long (:stall-threshold-ms opts default-delete-bucket-stall-threshold-ms))
+         strict-rpc? (boolean (:strict-scanner-rpc-timeout? opts false))]
+     (reify checker/Checker
+       (check [_ test history _opts]
+         (let [default-leaders (or (seq (:pool-leaders opts)) (pool-leader-nodes test))
+               history-stalls (delete-bucket-history-stalls history stall-threshold-ms)
+               evidence-ops (filterv #(and (#{:verify-movement-gate-starvation
+                                              :storm-delete-bucket-verify
+                                              :expand
+                                              :verify-rebalance
+                                              :retire} (:f %))
+                                           (= :ok (:type %)))
+                                     history)
+               extracted
+               (vec
+                (mapcat
+                 (fn [op]
+                   (let [v (:value op)
+                         stage-evidences (when (and (= :expand (:f op))
+                                                    (sequential? (:stage-reloads v)))
+                                           (vec (keep :movement-gate-starvation (:stage-reloads v))))
+                         top-ev (or (:movement-gate-starvation v)
+                                    (when (map? v)
+                                      (get-in v [:retirement :movement-gate-starvation])))]
+                     (cond
+                       (seq stage-evidences)
+                       (mapv (fn [ev] {:kind :report :value ev}) stage-evidences)
+
+                       (map? top-ev)
+                       [{:kind :report :value top-ev}]
+
+                       (and (= :verify-movement-gate-starvation (:f op))
+                            (map? v)
+                            (contains? v :valid?)
+                            (contains? v :log-analysis))
+                       [{:kind :report :value v}]
+
+                       (and (map? v) (map? (:node-logs v)))
+                       [{:kind :raw :value v}]
+
+                       :else [])))
+                 evidence-ops))
+               evaluated
+               (mapv (fn [{:keys [kind value]}]
+                       (if (and (= :report kind)
+                                (contains? value :valid?)
+                                (contains? value :log-analysis))
+                         {:report value :merged-history-stalls? false}
+                         {:report (evaluate-movement-gate-starvation
+                                   {:node-logs (:node-logs value)
+                                    :pool-leaders (or (seq (:pool-leaders value)) default-leaders)
+                                    :cleanliness (:cleanliness value)
+                                    :delete-bucket-node (:delete-bucket-node value)
+                                    :delete-bucket-stalls (vec (concat (:delete-bucket-stalls value) history-stalls))
+                                    :stall-threshold-ms stall-threshold-ms
+                                    :strict-scanner-rpc-timeout? strict-rpc?})
+                          :merged-history-stalls? true}))
+                     extracted)
+               reports (mapv :report evaluated)
+               merged-any-history? (boolean (some :merged-history-stalls? evaluated))
+               failed-history-stalls (filterv failed-or-su-delete-stall? history-stalls)
+               unmerged-scanner-timeouts
+               (when (and (seq history-stalls) (not merged-any-history?))
+                 (vec (mapcat #(get-in % [:log-analysis :by-kind :scanner-activity-rpc-timeout]) reports)))
+               cross-correlated? (boolean (and (seq unmerged-scanner-timeouts) (seq history-stalls)))
+               cross-errors
+               (cond-> []
+                 cross-correlated?
+                 (conj {:type :movement-gate-correlated-starvation
+                        :pool-leaders (vec (sort (distinct (concat (map topo/node-name default-leaders)
+                                                                   (mapcat :pool-leaders reports)))))
+                        :pool-leader-implicated?
+                        (let [lset (set (map topo/node-name default-leaders))]
+                          (boolean (or (empty? lset)
+                                       (some #(contains? lset (:node %)) unmerged-scanner-timeouts)
+                                       (some #(let [n (:node %)] (or (nil? n) (contains? lset n))) history-stalls))))
+                        :scanner-activity-rpc-timeout-count (count unmerged-scanner-timeouts)
+                        :delete-bucket-stall-count (count history-stalls)
+                        :usage-persist-timeout-count (reduce + 0 (map :usage-persist-timeout-count reports))
+                        :scanner-activity-timeouts (vec (take 6 unmerged-scanner-timeouts))
+                        :delete-bucket-stalls (vec (take 6 history-stalls))})
+
+                 (and (not merged-any-history?) (not cross-correlated?) (seq failed-history-stalls))
+                 (conj {:type :delete-bucket-service-unavailable-stall
+                        :count (count failed-history-stalls)
+                        :pool-leaders (vec (sort (map topo/node-name default-leaders)))
+                        :pool-leader-implicated?
+                        (let [lset (set (map topo/node-name default-leaders))]
+                          (boolean (or (empty? lset)
+                                       (some #(let [n (:node %)] (or (nil? n) (contains? lset n))) failed-history-stalls))))
+                        :stalls (vec (take 10 failed-history-stalls))}))]
+           (if (and (empty? reports) (empty? cross-errors))
+             {:valid? :unknown
+              :reason :missing-movement-gate-starvation-evidence
+              :errors []}
+             (let [errors (into (vec (mapcat :errors reports)) cross-errors)
+                   correlated? (boolean (or (some :correlated-starvation? reports) cross-correlated?))
+                   scanner-timeouts (reduce + 0 (map :scanner-activity-rpc-timeout-count reports))]
+               {:valid? (empty? errors)
+                :correlated-starvation? correlated?
+                :pool-leaders (vec (sort (distinct (concat (map topo/node-name default-leaders)
+                                                           (mapcat :pool-leaders reports)))))
+                :usage-persist-timeout-count (reduce + 0 (map :usage-persist-timeout-count reports))
+                :scanner-activity-rpc-timeout-count scanner-timeouts
+                :uncorrelated-scanner-activity-timeouts (if correlated? 0 scanner-timeouts)
+                :delete-bucket-stall-count (+ (reduce + 0 (map :delete-bucket-stall-count reports))
+                                              (if merged-any-history? 0 (count history-stalls)))
+                :evaluations reports
+                :errors errors}))))))))
+
 (defn- node-log-offsets!
   [test nodes]
   (c/on-nodes test nodes
@@ -658,7 +1147,7 @@
                            (c/lit "2>/dev/null || true")))))))
 
 (defn- verify-post-reload-scanner-rebind!
-  [trace test http before-nodes after-nodes reload-doc log-offsets]
+  [trace test http before-nodes after-nodes reload-doc node-logs]
   (let [scanner-statuses
         (into {}
               (for [node after-nodes]
@@ -667,7 +1156,6 @@
                              (catch Throwable e
                                {:status 0 :body (or (.getMessage e) "")}))]
                   [node resp])))
-        node-logs (collect-node-logs! test after-nodes log-offsets)
         report (evaluate-scanner-leader-rebind
                 {:before-nodes before-nodes
                  :after-nodes after-nodes
@@ -823,7 +1311,7 @@
                  (try (c/exec :chmod "0644" db/expansion-config-file) (catch Throwable _))))))
 
 (defn- hot-expand!
-  [trace test http old-nodes new-nodes before after policy state]
+  [trace test http old-nodes new-nodes before after target-geometry policy state]
   (let [coordinator (first old-nodes)
         target-nodes (into old-nodes new-nodes)
         scenario (:expansion-scenario test)
@@ -894,8 +1382,15 @@
       (reset! (:active-pools-atom test) new-count)
       (reset! (:active-expansion-nodes test) target-nodes)
       (ready! test target-nodes)
-      (let [scanner-rebind (verify-post-reload-scanner-rebind!
-                            trace test http old-nodes target-nodes result log-offsets)
+      (let [post-reload-logs (collect-node-logs! test target-nodes log-offsets)
+            scanner-rebind (verify-post-reload-scanner-rebind!
+                            trace test http old-nodes target-nodes result post-reload-logs)
+            movement-starvation (evaluate-movement-gate-starvation
+                                 {:node-logs post-reload-logs
+                                  :pool-leaders (pool-leader-nodes-for-geometry target-nodes target-geometry)})
+            _ (require! (:valid? movement-starvation)
+                        "Post-hot-reload data_movement_operation_gate starvation detected."
+                        movement-starvation)
             idempotency
             (when (= :fault-retry-idempotency scenario)
               ;; Simulate a lost HTTP response: replay the exact exit/reload request
@@ -916,6 +1411,7 @@
         (cond-> (assoc result
                        :cutover {:start cutover-start :end cutover-end}
                        :scanner-rebind scanner-rebind
+                       :movement-gate-starvation movement-starvation
                        :cross-node-sweep sweep)
           fault-evidence (assoc :fault-evidence fault-evidence)
           idempotency (assoc :idempotency-evidence idempotency))))))
@@ -1106,6 +1602,7 @@
   (let [retired (filterv (complement (set remaining)) nodes)
         coordinator (first remaining)
         survivors-before (process-snapshot! test remaining)
+        log-offsets (try (node-log-offsets! test remaining) (catch Throwable _ {}))
         started (admin/start-pool-decommission!
                  (merge (select-keys test [:access-key :secret-key])
                         {:http http :endpoint (node-endpoint test coordinator)
@@ -1168,10 +1665,16 @@
           (require! (not (<= 200 (:status last-pool-attempt) 299))
                     "Cluster allowed decommissioning the last remaining pool."
                     {:response last-pool-attempt}))))
-    {:drain complete
-     :conflict-probe conflict-probe
-     :retired retired
-     :surviving (evidence! trace test http remaining after geometry config)}))
+    (let [survivor-logs (try (collect-node-logs! test remaining log-offsets) (catch Throwable _ {}))
+          movement-starvation (when (seq survivor-logs)
+                                (evaluate-movement-gate-starvation
+                                 {:node-logs survivor-logs
+                                  :pool-leaders (pool-leader-nodes-for-geometry remaining geometry)}))]
+      (cond-> {:drain complete
+               :conflict-probe conflict-probe
+               :retired retired
+               :surviving (evidence! trace test http remaining after geometry config)}
+        movement-starvation (assoc :movement-gate-starvation movement-starvation)))))
 
 (defn target-config
   "Compute baseline, multi-stage transition plans, and final target topology
@@ -1259,6 +1762,7 @@
            :stage-reloads stage-reloads
            :cutover (:cutover last-reload)
            :scanner-rebind (:scanner-rebind last-reload)
+           :movement-gate-starvation (:movement-gate-starvation last-reload)
            :cross-node-sweep (:cross-node-sweep last-reload)
            :fault-evidence (:fault-evidence last-reload)
            :idempotency-evidence (:idempotency-evidence last-reload)
@@ -1268,7 +1772,7 @@
               stage-nodes (into stage-retained stage-joining)
               reload (if (= :hot mode)
                        (hot-expand! trace test http stage-retained stage-joining
-                                    (:before stage) (:after stage) config state)
+                                    (:before stage) (:after stage) (:target-geometry stage) config state)
                        (cold-expand! test stage-retained stage-nodes (:after stage) config))
               ;; Pre-restart persistent config verification: `evidence!` validates
               ;; `config-snapshot!` on EVERY node (retained + joining) before any restart.
@@ -1512,8 +2016,10 @@
     (restart! test survivors)
     (let [final (evidence! trace test http survivors volumes geometry config)]
       (compare-durable! (:surviving retired) final)
-      {:retirement retired :final final :before-restart-objects preserved
-       :objects (versioned-evidence! test survivors objects (:marker @state))})))
+      (cond-> {:retirement retired :final final :before-restart-objects preserved
+               :objects (versioned-evidence! test survivors objects (:marker @state))}
+        (:movement-gate-starvation retired)
+        (assoc :movement-gate-starvation (:movement-gate-starvation retired))))))
 
 (defn- canary! [test state op]
   (let [index (:index (:value op))
@@ -1755,7 +2261,7 @@
 (defn expansion-checker
   []
   (reify checker/Checker
-    (check [_ test history _]
+    (check [_ test history opts]
       (let [spans (canary-spans history)
             by-op (group-by :f (remove #(= :invoke (:type %)) history))
             expand (get by-op :expand)
@@ -1771,6 +2277,7 @@
             cutover-start (:start cutover)
             cutover-end (:end cutover)
             scanner-rebind (get-in (first expand) [:value :scanner-rebind])
+            starvation-check (checker/check (movement-gate-starvation-checker) test history opts)
             spanning (filter #(spans-cutover? % cutover-start cutover-end) spans)
             canary-nodes-hit (set (keep #(get-in % [:value :target-node]) canary))
             errors (cond-> []
@@ -1786,6 +2293,10 @@
 
                      (and (some? scanner-rebind) (not (true? (:valid? scanner-rebind))))
                      (conj {:type :scanner-leader-rebind-failed :scanner-rebind scanner-rebind})
+
+                     (false? (:valid? starvation-check))
+                     (conj {:type :movement-gate-starvation-detected
+                            :movement-gate-starvation starvation-check})
 
                      (and append?
                           (not (and (= 1 (count restart)) (= :ok (:type (first restart)))
@@ -1827,6 +2338,8 @@
          :canary-target-nodes (vec (sort canary-nodes-hit))
          :concurrent-canary-operations (count spanning)
          :rolling-restart-steps (count (get-in (first restart) [:value :rolling :steps]))
+         :movement-gate-starvation (when (not= :unknown (:valid? starvation-check))
+                                     starvation-check)
          :logical-topologies {:baseline (get-in (first expand) [:value :baseline :geometry])
                               :expanded (get-in (first expand) [:value :expanded :geometry])
                               :restored (get-in (first expand) [:value :restored :geometry])
@@ -2027,15 +2540,17 @@
 
 (defn partition-delete-storm-checker
   "Fail-closed Jepsen checker for the partitioned overwrite-then-delete storm
-  regression workload (Bugs #15 & #18):
+  regression workload (Bugs #15, #18 & #21):
     - Anti-vacuous: requires observed overwrites, deletes, post-heal
       `DeleteBucket` cleanliness evidence, and per-node server log scans.
     - Fails closed on `BucketNotEmpty`, remaining phantom objects, cross-node
-      bucket resurrection, `blocked_delete_generation_conflict`, or
-      `DeleteRecoveryLegacyAmbiguous`."
+      bucket resurrection, `blocked_delete_generation_conflict`,
+      `DeleteRecoveryLegacyAmbiguous`, and Bug #21 `data_movement_operation_gate`
+      starvation (`usage_persist_task_timed_out`, `ScannerActivity` RPC timeouts
+      correlated with pool-leader `DeleteBucket` `ServiceUnavailable` stalls)."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history opts]
       (let [completed (remove #(= :invoke (:type %)) history)
             overwrites (filter #(= :storm-overwrite (:f %)) completed)
             deletes (filter #(= :storm-delete (:f %)) completed)
@@ -2045,11 +2560,15 @@
             v (:value final-verify)
             has-cleanliness? (and (= :ok (:type final-verify)) (map? (:cleanliness v)))
             has-logs? (and (= :ok (:type final-verify)) (map? (:node-logs v)))
-            errors (if (= :ok (:type final-verify))
-                     (delete-bucket-cleanliness-errors v)
-                     (if final-verify
-                       [{:type :delete-bucket-verify-failed :error (:error final-verify)}]
-                       []))
+            base-errors (if (= :ok (:type final-verify))
+                          (delete-bucket-cleanliness-errors v)
+                          (if final-verify
+                            [{:type :delete-bucket-verify-failed :error (:error final-verify)}]
+                            []))
+            starvation-check (checker/check (movement-gate-starvation-checker) test history opts)
+            errors (cond-> base-errors
+                     (false? (:valid? starvation-check))
+                     (into (:errors starvation-check)))
             log-analysis (when has-logs? (analyze-delete-recovery-logs (:node-logs v)))]
         {:valid? (cond
                    (seq errors) false
@@ -2064,12 +2583,13 @@
          :ok-mutations ok-mutations
          :cleanliness (:cleanliness v)
          :log-analysis log-analysis
+         :movement-gate-starvation starvation-check
          :errors errors}))))
 
-(defrecord PartitionDeleteStormClient [conn storm-bucket state]
+(defrecord PartitionDeleteStormClient [conn node storm-bucket state]
   client/Client
-  (open! [this test node]
-    (assoc this :conn (start-client test node)))
+  (open! [this test n]
+    (assoc this :node n :conn (start-client test n)))
 
   (setup! [_ test]
     (locking state
@@ -2123,6 +2643,8 @@
               node-logs (collect-node-logs! test nodes (:log-offsets @state))]
           (assoc op :type :ok
                  :value {:cleanliness cleanliness
+                         :delete-bucket-node (topo/node-name node)
+                         :pool-leaders (pool-leader-nodes test)
                          :cross-node-absent? (every? true? (vals peer-checks))
                          :peer-checks peer-checks
                          :node-logs node-logs}))
@@ -2133,11 +2655,14 @@
   (close! [_ _] (s3/close-client! conn)))
 
 (defn partition-delete-storm-workload
-  "Regression workload for Bugs #15 & #18: drives an overwrite-then-delete storm
-  against a bounded hot key pool across a partitioned cluster, then runs a
+  "Regression workload for Bugs #15, #18 & #21: drives an overwrite-then-delete
+  storm against a bounded hot key pool across a partitioned cluster, then runs a
   mandatory post-heal purge + `DeleteBucket` cleanliness verification and
-  cluster-wide delete-recovery log scan (`BucketNotEmpty`,
-  `blocked_delete_generation_conflict`, `DeleteRecoveryLegacyAmbiguous`)."
+  cluster-wide delete-recovery / movement-gate starvation log scan
+  (`BucketNotEmpty`, `blocked_delete_generation_conflict`,
+  `DeleteRecoveryLegacyAmbiguous`, `usage_persist_task_timed_out`, and
+  `ScannerActivity` RPC timeouts correlated with pool-leader `DeleteBucket`
+  `ServiceUnavailable` stalls)."
   [opts]
   (let [storm-bucket (str (:bucket opts "jepsen") "-delete-storm")
         key-pool (max 4 (long (:key-count opts 4)))
@@ -2151,7 +2676,7 @@
         delete-gen (fn [_ _]
                      (let [k (str "storm-k-" (rand-int key-pool))]
                        {:type :invoke :f :storm-delete :value {:key k}}))]
-    {:client (->PartitionDeleteStormClient nil storm-bucket state)
+    {:client (->PartitionDeleteStormClient nil nil storm-bucket state)
      :generator (gen/mix [overwrite-gen overwrite-gen delete-gen])
      :final-generator (gen/once {:type :invoke :f :storm-delete-bucket-verify})
      :checker (partition-delete-storm-checker)}))
