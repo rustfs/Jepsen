@@ -16,6 +16,7 @@
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
            [java.time Duration Instant]
+           [java.util Base64]
            [software.amazon.awssdk.auth.credentials AwsBasicCredentials StaticCredentialsProvider]
            [software.amazon.awssdk.awscore AwsRequestOverrideConfiguration]
            [software.amazon.awssdk.core.client.config ClientOverrideConfiguration]
@@ -461,28 +462,26 @@
          :delete-markers markers'}))))
 
 (defn create-multipart!
-  [^S3Client client bucket key]
-  (let [resp (.createMultipartUpload
-              client
-              (-> (CreateMultipartUploadRequest/builder)
-                  (.bucket bucket)
-                  (.key key)
-                  (.build)))]
+  [^S3Client client bucket key & {:keys [checksum-algorithm]}]
+  (let [b (-> (CreateMultipartUploadRequest/builder)
+              (.bucket bucket)
+              (.key key))
+        _ (when checksum-algorithm (.checksumAlgorithm b ^String checksum-algorithm))
+        resp (.createMultipartUpload client (.build b))]
     (.uploadId resp)))
 
 (defn upload-part!
-  [^S3Client client bucket key upload-id part-number ^bytes data]
-  (let [resp (.uploadPart
-              client
-              (-> (UploadPartRequest/builder)
-                  (.bucket bucket)
-                  (.key key)
-                  (.uploadId upload-id)
-                  (.partNumber (int part-number))
-                  (.build))
-              (RequestBody/fromBytes data))]
-    {:part-number part-number
-     :etag (.eTag resp)}))
+  [^S3Client client bucket key upload-id part-number ^bytes data & {:keys [checksum-sha256 checksum-crc32]}]
+  (let [b (-> (UploadPartRequest/builder)
+              (.bucket bucket)
+              (.key key)
+              (.uploadId upload-id)
+              (.partNumber (int part-number)))
+        _ (when checksum-sha256 (.checksumSHA256 b checksum-sha256))
+        _ (when checksum-crc32 (.checksumCRC32 b checksum-crc32))
+        resp (.uploadPart client (.build b) (RequestBody/fromBytes data))]
+    (cond-> {:part-number part-number :etag (.eTag resp)}
+      (.checksumSHA256 resp) (assoc :checksum-sha256 (.checksumSHA256 resp)))))
 
 (defn complete-multipart!
   [^S3Client client bucket key upload-id parts & {:keys [if-match if-none-match]}]
@@ -846,6 +845,33 @@
              :etag (normalize-etag (.eTag p))
              :size (.size p)})
           (.parts resp))))
+
+(defn verify-upload-part-checksum!
+  "Check the declared SHA256 contract on the live endpoint, then abort the probe upload."
+  [^S3Client client bucket key]
+  (let [body (byte-array s3-min-part-size)
+        sha256 (.encodeToString (Base64/getEncoder)
+                                (.digest (MessageDigest/getInstance "SHA-256") body))
+        uid (create-multipart! client bucket key :checksum-algorithm "SHA256")]
+    (try
+      (doseq [[case headers code message] [[:missing [] "InvalidRequest" "x-amz-checksum-sha256"]
+                                          [:other [:checksum-crc32 "yTuzdQ=="] "InvalidRequest" "x-amz-checksum-sha256"]
+                                          [:wrong [:checksum-sha256 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+                                           "BadDigest" "The SHA256 you specified did not match the calculated checksum."]]]
+        (let [observed (try
+                         (apply upload-part! client bucket key uid 1 body headers)
+                         (catch S3Exception e (classify-exception e)))]
+          (when-not (and (= {:status 400 :code code :class :definite-fail}
+                            (select-keys observed [:status :code :class]))
+                         (str/includes? (:message observed "") message))
+            (throw (ex-info "Unexpected UploadPart checksum rejection" {:case case :observed observed})))))
+      (when-let [parts (seq (list-parts! client bucket key uid))]
+        (throw (ex-info "Rejected checksum requests left parts behind" {:parts parts})))
+      (let [response (upload-part! client bucket key uid 1 body :checksum-sha256 sha256)]
+        (when-not (= sha256 (:checksum-sha256 response))
+          (throw (ex-info "UploadPart did not echo its verified SHA256" {:response response})))
+        response)
+      (finally (abort-multipart! client bucket key uid)))))
 
 (defn- build-lifecycle-filter
   [{:keys [prefix tags]}]

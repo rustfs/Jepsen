@@ -11,7 +11,7 @@
 | `register` | **Knossos** | `PutObject`, `GetObject`, `DeleteObject`, conditional `If-Match` / `If-None-Match` CAS | Per-object linearizability, strict HTTP 200 payload corruption detection, and conditional writes/conflicts |
 | `append` | **Elle** (`elle.list-append`) | Conditional S3 read-modify-write list append | Strict serializability (G0, G1a, G1b, G1c, G-single, G2-item) with anti-vacuous append coverage & strict payload parsing |
 | `versioned` | Custom durability checker | Versioned `PutObject`, `GetObject(VersionId)`, delete marker, `DeleteObject(VersionId)`, `ListObjectVersions` | Unique non-empty `VersionId`, zero lost/resurrected versions, single `isLatest`, SHA-256 integrity, cross-node listing convergence |
-| `multipart` | Custom atomicity checker | `CreateMultipartUpload`, out-of-order `UploadPart` (≥5 MiB), `CompleteMultipartUpload`, explicit `AbortMultipartUpload`, concurrent `GetObject` | All-or-nothing visibility (aborted uploads never visible), mid-run real-time freshness, exact cross-node post-heal SHA-256 |
+| `multipart` | Custom atomicity checker | `CreateMultipartUpload`, out-of-order `UploadPart` (≥5 MiB), `CompleteMultipartUpload`, explicit `AbortMultipartUpload`, concurrent `GetObject` | All-or-nothing visibility, real-time freshness, exact cross-node post-heal SHA-256, and a setup probe for declared part checksum rejection and retry |
 | `list` | Custom convergence checker | Concurrent `PutObject` (overwrites & nested prefixes), `DeleteObject`, mid-run & cross-node post-heal `ListObjectsV2` | Every committed live key present, zero resurrected/phantom/duplicate keys, full cross-node listing convergence |
 
 Three additional workloads exercise versioned SSE-KMS reads, encrypted ILM transition retries and OIDC key rotation. Select them individually with `--workload` or together with `--suite identity-encryption`. See [encrypted version and tier histories](docs/encrypted-history.md) and [OIDC rotation](docs/oidc-rotation.md).
@@ -92,6 +92,8 @@ docker exec -it rustfs-jepsen-control ./scripts/run-suite.sh 4x4
 ./scripts/up.sh 3x2
 ```
 
+For rustfs/rustfs#9933, use `--topology 4x4 --pools 1 --workload degraded-put-register --faults kill --request-timeout-ms 15000` with at least four clients. The workload stops a known node, drives ordinary concurrent writes to one unversioned key, and waits for a complete MRF observation with zero active responsibilities after the node returns. It reads all four endpoints, stops a different coordinator, and repeats the reads with the returning node required for quorum. Knossos checks the history. The outage checker requires successful writes through two surviving endpoints and flags failed or indeterminate writes from surviving coordinators. The second cut must be witnessed in the history, and only reads that finish before the cut node restarts count toward recovered quorum. This case uses an actual node outage and does not inject MRF receipt delays.
+
 ### 3. Testing a Locally Built RustFS Binary
 
 ```bash
@@ -131,3 +133,9 @@ The matrix enforces the RustFS pool expansion product contract — strict unifor
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+### Retention admission regression
+
+With an isolated four-node candidate cluster and `RUSTFS_OBJECT_RETENTION_MAX_IN_FLIGHT=1` on each node, provide the four S3 URLs in `JEPSEN_RETENTION_ENDPOINTS` (comma-separated) and test credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Run `lein test rustfs.jepsen.retention-admission-test` from a host or control container that can reach those endpoints.
+
+The first node receives all retention updates and the ordinary PUT. The other three read every affected version before retrying a rejected update. The test creates buckets and retained objects, so use a disposable cluster.
