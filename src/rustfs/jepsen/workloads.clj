@@ -10,6 +10,7 @@
             [jepsen.checker :as checker]
             [jepsen.client :as client]
             [jepsen.generator :as gen]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-workloads :as awork]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
@@ -46,10 +47,38 @@
 ;; 1. Linearizable Register + Conditional CAS Workload (Knossos)
 ;; ---------------------------------------------------------------------------
 
+(defn- await-mrf-drain
+  [test coordinator]
+  (let [http (admin/make-http-client 2000)
+        endpoint (topo/endpoint-url coordinator (:s3-port test))
+        deadline (+ (System/nanoTime) (* 120 1000000000))]
+    (try
+      (loop []
+        (let [doc (admin/response-json
+                   (admin/mrf-status! {:http http :endpoint endpoint
+                                       :access-key (:access-key test)
+                                       :secret-key (:secret-key test) :timeout-ms 2000}))
+              rows (get doc "nodes")
+              counts (map #(get-in % ["reply" "summary" "activeResponsibilityCount"]) rows)]
+          (cond
+            (and (true? (get doc "pageComplete"))
+                 (= (count (:nodes test)) (count rows))
+                 (= (count rows) (count (set (map #(get % "nodeId") rows))))
+                 (every? #(and (number? %) (zero? %)) counts))
+            {:active (vec counts)}
+
+            (< (System/nanoTime) deadline)
+            (do (Thread/sleep 1000) (recur))
+
+            :else
+            (throw (ex-info "MRF did not report a complete drained cluster"
+                            {:reported-active (vec counts)})))))
+      (finally (admin/close-http-client! http)))))
+
 (defrecord RegisterClient [conn bucket key]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node)))
+    (assoc this :conn (make-node-client test node) :coordinator node))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -57,9 +86,16 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
-    (let [key (get op :register-key key)]
+  (invoke! [this test op]
+    (let [key (get op :register-key key)
+          op (assoc op :coordinator (:coordinator this))]
       (case (:f op)
+        :await-mrf-drain
+        (try
+          (assoc op :type :ok :value (await-mrf-drain test (:coordinator this)))
+          (catch Throwable e
+            (handle-read-err op e)))
+
         :read
         ;; Keep HTTP GET separate from strict EDN parsing so HTTP 200 silent
         ;; corruption or 0-byte truncation is recorded as an `:ok` corrupt
@@ -178,6 +214,44 @@
                {:linearizable (rcheck/linearizable-register-checker)
                 :conditional-coverage (rcheck/register-conditional-coverage-checker)
                 :conditional (rcheck/conditional-write-checker :cas)})}))
+
+(defn degraded-put-register-workload
+  "Exercise single-node write availability and require repaired shards in a second outage."
+  [opts]
+  (when-not (and (= :4x4 (:topology opts))
+                 (= 1 (:pools opts 1))
+                 (= #{:kill} (:faults opts))
+                 (<= 4 (:concurrency opts 0))
+                 (<= 15000 (:request-timeout-ms opts 0)))
+    (throw (ex-info "Use --topology 4x4 --pools 1 --faults kill --concurrency >=4 and --request-timeout-ms >=15000."
+                    (select-keys opts [:topology :pools :faults :concurrency :request-timeout-ms]))))
+  (let [key "degraded-put-register"
+        victim (last (:nodes opts))
+        survivor (first (:nodes opts))
+        write-op {:type :invoke :f :write :register-key key :admission-phase :outage}
+        read-phase (fn [phase]
+                     (gen/clients
+                      (gen/each-node (gen/once {:type :invoke :f :read :register-key key
+                                               :admission-phase phase}))))]
+    {:client (RegisterClient. nil (:bucket opts) key)
+     :phased-generator-fn
+     (fn [test _nemesis recovery]
+       (gen/phases
+        (gen/clients (gen/once {:type :invoke :f :write :register-key key :value 0}))
+        (gen/nemesis (gen/once {:type :info :f :kill :value [victim]}))
+        (gen/clients
+         (gen/time-limit (:time-limit test)
+                         (gen/stagger (/ 1.0 (:rate test))
+                                      (->RegisterGenerator (repeat write-op) 0 {}))))
+        recovery
+        (gen/clients (gen/once {:type :invoke :f :await-mrf-drain :register-key key}))
+        (read-phase :rejoined)
+        (gen/nemesis (gen/once {:type :info :f :kill :value [survivor]}))
+        (read-phase :reduced-quorum)
+        recovery))
+     :checker (checker/compose
+               {:linearizable (rcheck/linearizable-register-checker)
+                :degraded-admission (rcheck/degraded-put-admission-checker victim survivor)})}))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Elle List-Append Workload (Conditional S3 Append)
@@ -622,4 +696,5 @@
          identity-and-encryption-workloads))
 
 (def explicitly-configured-workloads
-  {:expansion-gate expansion/workload})
+  {:expansion-gate expansion/workload
+   :degraded-put-register degraded-put-register-workload})
