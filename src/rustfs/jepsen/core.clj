@@ -3,6 +3,7 @@
   (:gen-class)
   (:require [clojure.string :as str]
             [clojure.java.io :as io]
+            [clojure.tools.logging :refer [warn]]
             [jepsen.checker :as checker]
             [jepsen.checker.timeline :as timeline]
             [jepsen.cli :as cli]
@@ -56,7 +57,9 @@
     :expansion-gate})
 
 (def ^:private cli-workloads
-  (merge rwork/workloads rwork/explicitly-configured-workloads))
+  (merge rwork/workloads
+         rwork/explicitly-configured-workloads
+         rwork/unimplemented-enterprise-stubs))
 
 (defn- file-sha256 [path]
   (let [digest (MessageDigest/getInstance "SHA-256")
@@ -325,6 +328,10 @@
                        (atom (if (pos? @active-pools-atom)
                                (subvec nodes 0 (:nodes (topo/topologies (:topology opts))))
                                []))))
+        _ (when (contains? rwork/unimplemented-enterprise-stubs (:workload opts'))
+            (warn "Workload" (:workload opts')
+                  "is an unimplemented enterprise stub excluded from --suite enterprise/--suite all;"
+                  "its verification step unconditionally returns :valid? :unknown."))
         workload ((get cli-workloads (:workload opts')) opts')
         nem-pkg (rnem/build-nemesis-package opts')
         full-nemesis (if (:final-generator nem-pkg)

@@ -1309,3 +1309,49 @@
   (let [path (str "/iceberg/v1/" (encode-segment prefix) "/namespaces/" (encode-segment namespace) "/tables/" (encode-segment table))]
     (admin-request! {:http http :endpoint endpoint :method "GET" :path path
                      :access-key access-key :secret-key secret-key :timeout-ms timeout-ms})))
+
+(defn s3-tables-commit-table!
+  "Commit an Apache Iceberg REST Catalog table snapshot update via
+  `POST /iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}` with
+  optimistic CAS (`assert-ref-snapshot-id` and optional `assert-table-uuid`)."
+  [{:keys [http endpoint prefix namespace table table-uuid parent-snapshot-id
+           snapshot-id sequence-number timestamp-ms manifest-list if-match
+           access-key secret-key timeout-ms]
+    :or {timeout-ms 10000}}]
+  (let [path (str "/iceberg/v1/" (encode-segment prefix)
+                  "/namespaces/" (encode-segment namespace)
+                  "/tables/" (encode-segment table))
+        ts (long (or timestamp-ms (System/currentTimeMillis)))
+        seq-num (long (or sequence-number 1))
+        reqs (->> [(when (and (string? table-uuid) (not (str/blank? table-uuid)))
+                     (format "{\"type\":\"assert-table-uuid\",\"uuid\":\"%s\"}"
+                             (json-escape table-uuid)))
+                   (format "{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\",\"snapshot-id\":%s}"
+                           (if (some? parent-snapshot-id) (long parent-snapshot-id) "null"))]
+                  (remove nil?)
+                  (str/join ","))
+        snap-fields (str "\"snapshot-id\":" (long snapshot-id)
+                         (when (some? parent-snapshot-id)
+                           (str ",\"parent-snapshot-id\":" (long parent-snapshot-id)))
+                         ",\"sequence-number\":" seq-num
+                         ",\"timestamp-ms\":" ts
+                         ",\"manifest-list\":\"" (json-escape (or manifest-list "")) "\""
+                         ",\"summary\":{\"operation\":\"append\"}"
+                         ",\"schema-id\":0")
+        body (format (str "{\"identifier\":{\"namespace\":[\"%s\"],\"name\":\"%s\"},"
+                          "\"requirements\":[%s],"
+                          "\"updates\":["
+                          "{\"action\":\"add-snapshot\",\"snapshot\":{%s}},"
+                          "{\"action\":\"set-snapshot-ref\",\"ref-name\":\"main\",\"type\":\"branch\",\"snapshot-id\":%d}"
+                          "]}")
+                     (json-escape namespace)
+                     (json-escape table)
+                     reqs
+                     snap-fields
+                     (long snapshot-id))
+        headers (cond-> {"content-type" "application/json"}
+                  (and (string? if-match) (not (str/blank? if-match)))
+                  (assoc "if-match" if-match))]
+    (admin-request! {:http http :endpoint endpoint :method "POST" :path path
+                     :body body :headers headers
+                     :access-key access-key :secret-key secret-key :timeout-ms timeout-ms})))

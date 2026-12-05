@@ -669,6 +669,8 @@
 
 (def enterprise-workloads ework/enterprise-workloads)
 
+(def unimplemented-enterprise-stubs ework/unimplemented-enterprise-stubs)
+
 (def identity-and-encryption-workloads
   {:encrypted-version-history (partial enc/workload false)
    :encrypted-tier-history (partial enc/workload true)

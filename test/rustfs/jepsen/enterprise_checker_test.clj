@@ -1,12 +1,14 @@
 (ns rustfs.jepsen.enterprise-checker-test
   "Positive, negative, and anti-vacuous unit tests for all 19 enterprise RustFS
-  Jepsen checkers and workload registry completeness (51 total workloads)."
+  Jepsen checkers and workload registry completeness (47 runnable workloads in
+  --suite all + 2 explicitly-configured + 7 unimplemented enterprise stubs)."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.composite-workloads :as cw]
+            [rustfs.jepsen.core :as core]
             [rustfs.jepsen.enterprise-checkers :as ec]
             [rustfs.jepsen.enterprise-workloads :as ew]
             [rustfs.jepsen.s3 :as s3]
@@ -18,16 +20,43 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 54 (count workloads/workloads)))
+  (is (= 47 (count workloads/workloads)))
   (is (= 5 (count workloads/core-workloads)))
   (is (= 6 (count workloads/storage-workloads)))
-  (is (= 19 (count workloads/enterprise-workloads)))
+  (is (= 12 (count workloads/enterprise-workloads)))
+  (is (= 7 (count workloads/unimplemented-enterprise-stubs)))
+  (is (= #{:pool-expansion :pool-decommission :pool-rebalance
+           :audit :tiering :tiered-restore :s3-tables}
+         (set (keys workloads/unimplemented-enterprise-stubs))))
+  (doseq [stub-k (keys workloads/unimplemented-enterprise-stubs)]
+    (is (not (contains? workloads/enterprise-workloads stub-k)))
+    (is (not (contains? workloads/workloads stub-k))))
   (is (= 9 (count workloads/scanner-workloads)))
   (is (contains? workloads/scanner-full-workloads :scanner-all-responsibilities))
   (is (contains? workloads/scanner-full-workloads :scanner-foreground-sla))
   (is (= 2 (count workloads/composite-workloads)))
   (is (= 10 (count workloads/advanced-workloads)))
   (is (= 1 (count workloads/upgrade-workloads)))
+  (let [base-opts {:topology :3x1 :nodes topo/default-jepsen-nodes :host-template "n%d"
+                   :pools 1 :rate 10 :time-limit 10 :faults #{:partition}
+                   :bucket "test-bkt" :s3-port 9000 :access-key "k" :secret-key "s"}
+        all-suite (set (map :workload (core/all-tests (assoc base-opts :suite :all))))
+        ent-suite (set (map :workload (core/all-tests (assoc base-opts :suite :enterprise))))]
+    (is (= 47 (count all-suite)))
+    (is (= 12 (count ent-suite)))
+    (doseq [stub-k (keys workloads/unimplemented-enterprise-stubs)]
+      (is (not (contains? all-suite stub-k)))
+      (is (not (contains? ent-suite stub-k)))
+      ;; Still invocable explicitly via -w <stub>
+      (is (= stub-k (:workload (core/rustfs-test (assoc base-opts :workload stub-k))))))
+    ;; Stub verification ops mark :unimplemented-stub? true and evaluate to :unknown
+    (let [wl (ew/audit-workload base-opts)
+          c (assoc (:client wl) :node "n1")]
+      (with-redefs [admin/admin-request! (constantly {:status 200 :body "{}"})]
+        (let [op (client/invoke! c base-opts {:process 0 :type :invoke :f :audit-verify})]
+          (is (true? (get-in op [:value :unconfigured?])))
+          (is (true? (get-in op [:value :unimplemented-stub?])))
+          (is (= :unknown (:valid? (checker/check (:checker wl) base-opts (mk-history [op]) {}))))))))
   (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
   (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))
   (is (= "/rustfs/admin/v3/ilm/transition/run" (:ilm-transition-run admin/paths)))
