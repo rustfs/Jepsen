@@ -937,13 +937,46 @@
              (or (true? (:timed-out? v))
                  (re-find #"(?i)timeout|timed out|deadline|SocketTimeout|ApiCallTimeout" msg))))))
 
+(defn- op-intervals-by-f
+  "Pair `:invoke` operations with their completion (`:ok`/`:fail`/`:info`) by
+  `:process` for operations whose `:f` is in `fs`. Returns completion ops
+  annotated with `:start-index` (invoke index, falling back to completion index
+  when synthetic histories omit `:invoke`) and `:end-index`."
+  [history fs]
+  (let [fs (set fs)]
+    (loop [ops (seq history)
+           pos 0
+           pending {}
+           out []]
+      (if-not ops
+        out
+        (let [op (first ops)
+              idx (long (or (:index op) pos))
+              f (:f op)
+              p (:process op)
+              t (:type op)]
+          (if-not (contains? fs f)
+            (recur (next ops) (inc pos) pending out)
+            (case t
+              :invoke
+              (recur (next ops) (inc pos) (assoc pending p idx) out)
+
+              (:ok :fail :info)
+              (let [start-idx (get pending p idx)]
+                (recur (next ops) (inc pos) (dissoc pending p)
+                       (conj out (assoc op :start-index start-idx :end-index idx))))
+
+              (recur (next ops) (inc pos) pending out))))))))
+
 (defn bulk-delete-windowed-s3c1307-checker
   "Verifies PRs `#9707`, `#9893`, and `#9892-B4` windowed `DeleteObjects` invariants:
     1. Every 32-key and 128-key `S3C-1307` `DeleteObjects` completes in `< 10,000 ms`
        (under `maxAttempts=1` 10s read deadline).
     2. Zero HTTP 503 responses on overlapping concurrent PUTs (hot & tail keys).
     3. All 16 repeated hot-key rows share a single committed delete-marker ID that is
-       listed on every cluster node after restart.
+       listed on every cluster node after restart (allowing S3 Suspended semantics
+       where an overlapping or subsequent `:s3c1307-overlap-put` legitimately
+       overwrites the `\"null\"` delete marker with `\"null\"` object data).
     4. `Suspended` versioning cleanly replaces older `null` delete markers, preserves
        overlapping PUT `null` data slots, and handles `dir/` + `dir/?versionId=null`.
     5. Duplicate `[valid If-Match, stale If-Match]` batches (in BOTH orders) return
@@ -957,24 +990,63 @@
     (check [_ _test history _opts]
       (let [batch-completed (completed-ops history :s3c1307-batch-delete)
             batch-ok (ok-ops history :s3c1307-batch-delete)
+            batch-ok-intervals (filter #(= :ok (:type %))
+                                       (op-intervals-by-f history #{:s3c1307-batch-delete}))
             multipool-completed (completed-ops history :s3c1307-multipool-batch)
             overlap-puts (completed-ops history :s3c1307-overlap-put)
+            overlap-put-intervals (filter #(#{:ok :info} (:type %))
+                                          (op-intervals-by-f history #{:s3c1307-overlap-put}))
             cond-ops (completed-ops history :s3c1307-conditional-pair)
             cond-ok (ok-ops history :s3c1307-conditional-pair)
             worm-ops (completed-ops history :s3c1307-degraded-worm-delete)
             verifies (ok-ops history :s3c1307-final-verify)
+            ;; Track latest completed overlap PUT end-index and latest batch-delete
+            ;; start-index per [bucket key] so S3 Suspended semantics (where a PUT
+            ;; after or concurrent with a delete overwrites the `"null"` delete marker
+            ;; with `"null"` object data) do not trigger false positives.
+            latest-overlap-put-end
+            (reduce (fn [acc op]
+                      (let [{:keys [bucket key]} (:value op)
+                            end-idx (:end-index op)]
+                        (if (and bucket key (number? end-idx))
+                          (update acc [bucket key] (fn [prev] (if prev (max prev end-idx) end-idx)))
+                          acc)))
+                    {}
+                    overlap-put-intervals)
+            latest-batch-start
+            (reduce (fn [acc op]
+                      (let [{:keys [bucket hot-key]} (:value op)
+                            start-idx (:start-index op)]
+                        (if (and bucket hot-key (number? start-idx))
+                          (update acc [bucket hot-key] (fn [prev] (if prev (max prev start-idx) start-idx)))
+                          acc)))
+                    {}
+                    batch-ok-intervals)
             ;; Track expected hot-key markers committed by successful batches
             expected-hot-markers
             (vec
-             (for [op batch-ok
-                   :let [{:keys [bucket mode hot-key hot-key-slots deleted]} (:value op)
-                         slots (or hot-key-slots
-                                   (filter #(= hot-key (:key %)) (or deleted [])))
-                         mids (distinct (map #(or (:delete-marker-version-id %)
-                                                  (when (= :suspended mode) "null"))
-                                             slots))]
-                   :when (and bucket hot-key (= 1 (count mids)) (not (str/blank? (str (first mids)))))]
-               {:bucket bucket :mode mode :key hot-key :marker-id (first mids) :index (:index op)}))
+             (vals
+              (reduce
+               (fn [acc op]
+                 (let [{:keys [bucket mode hot-key hot-key-slots deleted]} (:value op)
+                       slots (or hot-key-slots
+                                 (filter #(= hot-key (:key %)) (or deleted [])))
+                       mids (distinct (map #(or (:delete-marker-version-id %)
+                                                (when (= :suspended mode) "null"))
+                                           slots))]
+                   (if (and bucket hot-key (= 1 (count mids)) (not (str/blank? (str (first mids)))))
+                     (let [mid (first mids)
+                           entry {:bucket bucket :mode mode :key hot-key :marker-id mid
+                                  :start-index (:start-index op) :index (:index op)}]
+                       (update acc [bucket mode hot-key mid]
+                               (fn [prev]
+                                 (if (and prev (> (long (:start-index prev 0))
+                                                  (long (:start-index entry 0))))
+                                   prev
+                                   entry))))
+                     acc)))
+               {}
+               batch-ok-intervals)))
 
             batch-errors
             (for [op batch-completed
@@ -1126,12 +1198,29 @@
                           [{:type :s3c1307-leaked-locks-after-bulk-delete
                             :endpoint endpoint :count (count leaked-locks)
                             :locks (vec (take 8 leaked-locks))}])
-                        (for [{:keys [bucket key marker-id]} expected-hot-markers
+                        (for [{:keys [bucket mode key marker-id start-index]} expected-hot-markers
                               :let [dms (get-in norm-inv [bucket :delete-markers] #{})
+                                    vs (get-in norm-inv [bucket :versions] #{})
                                     found-marker? (some #(and (= key (:key %))
                                                               (= marker-id (:version-id %)))
-                                                        dms)]
-                              :when (and (contains? norm-inv bucket) (not found-marker?))]
+                                                        dms)
+                                    batch-start (get latest-batch-start [bucket key] start-index)
+                                    put-end (get latest-overlap-put-end [bucket key])
+                                    suspended-overwritten-by-put?
+                                    (and (= :suspended mode)
+                                         (number? put-end)
+                                         (number? batch-start)
+                                         (>= (long put-end) (long batch-start)))
+                                    found-null-version?
+                                    (boolean
+                                     (some #(and (= key (:key %))
+                                                 (or (= "null" (:version-id %))
+                                                     (str/blank? (str (:version-id %)))))
+                                           vs))]
+                              :when (and (contains? norm-inv bucket)
+                                         (not found-marker?)
+                                         (not (and suspended-overwritten-by-put?
+                                                   found-null-version?)))]
                           {:type :s3c1307-hot-key-marker-missing-on-node
                            :endpoint endpoint :bucket bucket :key key :expected-marker-id marker-id})
                         (for [wc (or worm-checks [])

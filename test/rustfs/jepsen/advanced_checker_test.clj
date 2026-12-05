@@ -7,6 +7,8 @@
             [clojure.tools.cli :as tools-cli]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.generator :as gen]
+            [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-checkers :as ac]
@@ -14,7 +16,9 @@
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]
-            [rustfs.jepsen.workloads :as workloads]))
+            [rustfs.jepsen.workloads :as workloads])
+  (:import [java.io IOException]
+           [software.amazon.awssdk.core.exception SdkClientException]))
 
 (defn- mk-history [ops]
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
@@ -590,7 +594,71 @@
         (is (= :s3c1307-degraded-worm-error-masked (-> (checker/check chk nil (mk-history worm-quorum) {}) :errors first :type)))
         (is (= :s3c1307-worm-deleted-in-batch (-> (checker/check chk nil (mk-history worm-deleted) {}) :errors first :type)))
         (is (= :s3c1307-cross-node-inventory-divergence (-> (checker/check chk nil (mk-history inv-diverge) {}) :errors first :type)))
-        (is (= :s3c1307-leaked-locks-after-bulk-delete (-> (checker/check chk nil (mk-history leaked-locks) {}) :errors first :type)))))))
+        (is (= :s3c1307-leaked-locks-after-bulk-delete (-> (checker/check chk nil (mk-history leaked-locks) {}) :errors first :type)))))
+
+    (testing "Suspended hot key overwritten by :s3c1307-overlap-put after or concurrent with delete does not false-positive"
+      (let [;; Replace b32-susp-hot/k-000 delete marker with null object data after a subsequent overlap PUT
+            susp-after-put
+            (-> base
+                (assoc-in [5 :value] {:bucket "b-susp" :key "b32-susp-hot/k-000" :version-id "null"})
+                (assoc-in [9 :value :inventories "b-susp"]
+                          {:versions [{:key "b32-susp-hot/k-000" :version-id "null" :latest? true}]
+                           :delete-markers [{:key "b128-susp-hot/k-000" :version-id "null" :latest? true}]})
+                (assoc-in [10 :value :inventories "b-susp"]
+                          {:versions [{:key "b32-susp-hot/k-000" :version-id "null" :latest? true}]
+                           :delete-markers [{:key "b128-susp-hot/k-000" :version-id "null" :latest? true}]}))
+            ;; Concurrent overlap: invoke batch-delete (idx 0), invoke+ok overlap-put (idx 1-2), ok batch-delete (idx 3)
+            concurrent-susp
+            (let [b32-susp (nth base 2)
+                  rest-ops (concat (subvec base 0 2) (subvec base 3 5) (subvec base 6 9)
+                                   [(assoc-in (nth base 9) [:value :inventories "b-susp"]
+                                              {:versions [{:key "b32-susp-hot/k-000" :version-id "null" :latest? true}]
+                                               :delete-markers [{:key "b128-susp-hot/k-000" :version-id "null" :latest? true}]})
+                                    (assoc-in (nth base 10) [:value :inventories "b-susp"]
+                                              {:versions [{:key "b32-susp-hot/k-000" :version-id "null" :latest? true}]
+                                               :delete-markers [{:key "b128-susp-hot/k-000" :version-id "null" :latest? true}]})])]
+              (vec (concat [{:process 1 :type :invoke :f :s3c1307-batch-delete :value {:batch-size 32 :mode :suspended}}
+                            {:process 2 :type :invoke :f :s3c1307-overlap-put}
+                            {:process 2 :type :ok :f :s3c1307-overlap-put
+                             :value {:bucket "b-susp" :key "b32-susp-hot/k-000" :version-id "null"}}
+                            b32-susp]
+                           rest-ops)))
+            ;; Overlap PUT strictly BEFORE batch-delete -> marker MUST still exist
+            put-before-batch
+            (let [b32-susp (nth base 2)
+                  rest-ops (concat (subvec base 0 2) (subvec base 3 5) (subvec base 6 9)
+                                   [(assoc-in (nth base 9) [:value :inventories "b-susp"]
+                                              {:versions [{:key "b32-susp-hot/k-000" :version-id "null" :latest? true}]
+                                               :delete-markers [{:key "b128-susp-hot/k-000" :version-id "null" :latest? true}]})
+                                    (assoc-in (nth base 10) [:value :inventories "b-susp"]
+                                              {:versions [{:key "b32-susp-hot/k-000" :version-id "null" :latest? true}]
+                                               :delete-markers [{:key "b128-susp-hot/k-000" :version-id "null" :latest? true}]})])]
+              (vec (concat [{:process 2 :type :invoke :f :s3c1307-overlap-put}
+                            {:process 2 :type :ok :f :s3c1307-overlap-put
+                             :value {:bucket "b-susp" :key "b32-susp-hot/k-000" :version-id "null"}}
+                            {:process 1 :type :invoke :f :s3c1307-batch-delete :value {:batch-size 32 :mode :suspended}}
+                            b32-susp]
+                           rest-ops)))
+            ;; Both delete marker AND null object vanished -> MUST still fail
+            both-vanished
+            (-> susp-after-put
+                (assoc-in [9 :value :inventories "b-susp" :versions] [])
+                (assoc-in [10 :value :inventories "b-susp" :versions] []))
+            ;; Enabled bucket hot key with subsequent overlap PUT still MUST keep its UUID delete marker
+            enabled-missing
+            (-> base
+                (assoc-in [9 :value :inventories "b-en" :delete-markers]
+                          [{:key "b32-en-hot/k-000" :version-id "dm-en-32" :latest? true}])
+                (assoc-in [10 :value :inventories "b-en" :delete-markers]
+                          [{:key "b32-en-hot/k-000" :version-id "dm-en-32" :latest? true}]))]
+        (is (true? (:valid? (checker/check chk nil (mk-history susp-after-put) {}))))
+        (is (true? (:valid? (checker/check chk nil (mk-history concurrent-susp) {}))))
+        (is (some #(= :s3c1307-hot-key-marker-missing-on-node (:type %))
+                  (:errors (checker/check chk nil (mk-history put-before-batch) {}))))
+        (is (some #(= :s3c1307-hot-key-marker-missing-on-node (:type %))
+                  (:errors (checker/check chk nil (mk-history both-vanished) {}))))
+        (is (some #(= :s3c1307-hot-key-marker-missing-on-node (:type %))
+                  (:errors (checker/check chk nil (mk-history enabled-missing) {}))))))))
 
 (deftest bulk-delete-windowed-s3c1307-client-shape-test
   (testing "BulkDeleteWindowedS3C1307Client mixes lowercase/Uppercase/UTF-8/dir keys, 16x hot rows, dir/+null pair, and 10s deadline"
@@ -695,3 +763,94 @@
           (is (= 2 (get-in probe [:value :head-tag-count])))
           (is (= 2 (get-in final [:value :tagged-objects "upg-ovr-tag-0" :get-tag-count])))
           (is (= 2 (get-in final [:value :tagged-objects "upg-ovr-tag-0" :head-tag-count]))))))))
+
+(deftest poll-leaked-locks-and-s3c1307-harness-fixes-test
+  (testing "admin/poll-leaked-locks! clears transient elapsed_secs < 2 locks and catches genuinely leaked locks"
+    (let [calls (atom 0)]
+      (with-redefs [admin/get-top-locks!
+                    (fn [_]
+                      (let [n (swap! calls inc)]
+                        (if (= n 1)
+                          {:status 200
+                           :body "{\"locks\":[{\"resource\":\"b-en/k-0\",\"type\":\"WRITE\",\"elapsed_secs\":0,\"ttl_secs\":29,\"version\":\"rustfs:delete-transaction:1:0\"}]}"}
+                          {:status 200 :body "{\"locks\":[]}"})))]
+        (let [res (admin/poll-leaked-locks! {:http :mock :endpoint "http://n1:9000"
+                                             :access-key "a" :secret-key "s"
+                                             :bucket-prefixes ["b-en"]
+                                             :max-attempts 5 :poll-ms 1 :filter-lock-types? true})]
+          (is (true? (:checked? res)))
+          (is (empty? (:leaked res)))
+          (is (= 2 @calls)))))
+
+    (let [calls (atom 0)]
+      (with-redefs [admin/get-top-locks!
+                    (fn [_]
+                      (let [n (swap! calls inc)]
+                        {:status 200
+                         :body (format "{\"locks\":[{\"resource\":\"b-en/leaked\",\"type\":\"WRITE\",\"elapsed_secs\":%d}]}"
+                                       (dec n))}))]
+        (let [res (admin/poll-leaked-locks! {:http :mock :endpoint "http://n1:9000"
+                                             :access-key "a" :secret-key "s"
+                                             :bucket-prefixes ["b-en"]
+                                             :max-attempts 6 :poll-ms 1 :filter-lock-types? true})]
+          (is (true? (:checked? res)))
+          (is (= 1 (count (:leaked res))))
+          (is (= 3 @calls)))))
+
+    (let [calls (atom 0)]
+      (with-redefs [admin/get-top-locks!
+                    (fn [_]
+                      (if (= 1 (swap! calls inc))
+                        (throw (IOException. "Connection reset"))
+                        {:status 200 :body "{\"locks\":[]}"}))]
+        (let [res (admin/poll-leaked-locks! {:http :mock :endpoint "http://n1:9000"
+                                             :access-key "a" :secret-key "s"
+                                             :bucket-prefixes ["b-en"]
+                                             :max-attempts 5 :poll-ms 1})]
+          (is (true? (:checked? res)))
+          (is (empty? (:leaked res)))
+          (is (= 2 @calls))))))
+
+  (testing ":s3c1307-final-verify retries transient keep-alive SdkClientException after restart"
+    (let [wl (aw/bulk-delete-windowed-s3c1307-workload {:bucket "bkt"})
+          c (assoc (:client wl) :conn :mock-conn :http :mock-http :endpoint "http://n1:9000")
+          list-calls (atom 0)]
+      (with-redefs [s3/list-versions!
+                    (fn [_ _ & _]
+                      (if (<= (swap! list-calls inc) 2)
+                        (throw (.build (doto (SdkClientException/builder)
+                                         (.message "Unable to execute HTTP request: n1:9000 failed to respond"))))
+                        {:versions [] :delete-markers []}))
+                    admin/get-top-locks! (constantly {:status 200 :body "{\"locks\":[]}"})]
+        (let [op (client/invoke! c {:nodes ["n1"] :s3-port 9000}
+                                 {:type :invoke :f :s3c1307-final-verify})]
+          (is (= :ok (:type op)))
+          (is (true? (get-in op [:value :top-locks-checked?])))
+          (is (>= @list-calls 5))))))
+
+  (testing ":s3c1307-degraded-worm-delete runs isolated in :final-generator before :s3c1307-restart-barrier"
+    (let [opts {:workload :bulk-delete-windowed-s3c1307 :topology :3x2 :host-template "n%d" :pools 1
+                :nodes ["n1" "n2" "n3"] :concurrency 3 :rate 100 :time-limit 1 :faults #{} :bucket "bkt"
+                :s3-port 9000 :access-key "k" :secret-key "s"}
+          test (core/rustfs-test opts)
+          complete (fn [_ op] (-> op (assoc :type :ok) (update :time + 10000000)))
+          events (gtest/simulate test (gen/context test) (:generator test) complete)
+          invokes (vec (gtest/invocations events))
+          worm-idx (first (keep-indexed (fn [i op] (when (= :s3c1307-degraded-worm-delete (:f op)) i)) invokes))
+          restart-idx (first (keep-indexed (fn [i op] (when (= :s3c1307-restart-barrier (:f op)) i)) invokes))
+          final-idx (first (keep-indexed (fn [i op] (when (= :s3c1307-final-verify (:f op)) i)) invokes))
+          worm-events (filter #(= :s3c1307-degraded-worm-delete (:f %)) events)
+          worm-start (:time (first (filter #(= :invoke (:type %)) worm-events)))
+          worm-end (:time (first (filter #(= :ok (:type %)) worm-events)))
+          overlapping-ops (filter (fn [op]
+                                    (and (not= :s3c1307-degraded-worm-delete (:f op))
+                                         (= :invoke (:type op))
+                                         (>= (:time op) worm-start)
+                                         (< (:time op) worm-end)))
+                                  events)]
+      (is (= 1 (count (filter #(= :s3c1307-degraded-worm-delete (:f %)) invokes))))
+      (is (number? worm-idx))
+      (is (number? restart-idx))
+      (is (number? final-idx))
+      (is (< worm-idx restart-idx final-idx))
+      (is (empty? overlapping-ops)))))

@@ -396,6 +396,73 @@
                    :secret-key secret-key
                    :timeout-ms timeout-ms}))
 
+(defn transient-fresh-lock?
+  "True when a `/rustfs/admin/v3/top/locks` entry explicitly reports an age
+  (`elapsed_secs` / `elapsedSecs`) strictly below 2 seconds, which occurs for
+  transient peer GET READ locks or post-restart background `delete-recovery`
+  locks rather than genuinely leaked locks."
+  [entry]
+  (let [elapsed (or (get entry "elapsed_secs")
+                    (get entry "elapsedSecs")
+                    (get entry :elapsed_secs)
+                    (get entry :elapsedSecs))]
+    (and (number? elapsed) (< (double elapsed) 2.0))))
+
+(defn poll-leaked-locks!
+  "Inspect `/rustfs/admin/v3/top/locks` for active locks matching `bucket-prefixes`.
+  Retries up to `max-attempts` (sleeping `poll-ms` between attempts) on transient
+  transport/keep-alive exceptions after cluster restart OR whenever any matching
+  lock has `elapsed_secs < 2`. A transient peer-read or background recovery lock
+  disappears on the next poll, whereas a genuinely leaked lock persists and ages."
+  [{:keys [http endpoint access-key secret-key bucket-prefixes timeout-ms
+           max-attempts poll-ms filter-lock-types?]
+    :or {timeout-ms 5000 max-attempts 6 poll-ms 1000 filter-lock-types? false}}]
+  (let [prefixes (vec (remove str/blank? (map str bucket-prefixes)))
+        attempts (max 1 (long max-attempts))
+        sleep-ms (max 0 (long poll-ms))]
+    (loop [attempt 1]
+      (let [res (try
+                  (let [resp (get-top-locks! {:http http
+                                              :endpoint endpoint
+                                              :access-key access-key
+                                              :secret-key secret-key
+                                              :timeout-ms timeout-ms})
+                        ok? (and (number? (:status resp)) (<= 200 (:status resp) 299))
+                        doc (when ok? (response-json resp))
+                        locks (cond
+                                (vector? doc) doc
+                                (vector? (get doc "locks")) (get doc "locks")
+                                :else [])
+                        matching (vec
+                                  (filter (fn [entry]
+                                            (let [res-path (str (get entry "resource" (get entry "path" "")))
+                                                  ltype (str/upper-case (str (get entry "type" (get entry "lockType" "WRITE"))))]
+                                              (and (or (not filter-lock-types?)
+                                                       (empty? ltype)
+                                                       (contains? #{"WRITE" "READ" "R" "W"} ltype))
+                                                   (some (fn [b]
+                                                           (or (= res-path b)
+                                                               (str/starts-with? res-path (str b "/"))))
+                                                         prefixes))))
+                                          locks))]
+                    {:checked? ok? :status (:status resp) :leaked matching :transient-err? false})
+                  (catch Throwable e
+                    {:checked? false :status 0 :leaked [] :error (.getMessage e) :transient-err? true}))]
+        (cond
+          (and (:transient-err? res) (< attempt attempts))
+          (do (when (pos? sleep-ms) (Thread/sleep sleep-ms))
+              (recur (inc attempt)))
+
+          (and (:checked? res)
+               (seq (:leaked res))
+               (some transient-fresh-lock? (:leaked res))
+               (< attempt attempts))
+          (do (when (pos? sleep-ms) (Thread/sleep sleep-ms))
+              (recur (inc attempt)))
+
+          :else
+          (dissoc res :transient-err?))))))
+
 (defn get-object-data-cache-stats!
   "Inspect object data cache telemetry via `GET /rustfs/admin/v3/object-data-cache/stats`."
   [{:keys [http endpoint access-key secret-key timeout-ms]

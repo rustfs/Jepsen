@@ -129,6 +129,11 @@
                                                  :access-key (:access-key test) :secret-key (:secret-key test)})]
               (when (<= 200 (:status resp) 299)
                 (swap! state assoc :quota-limit-bytes limit-bytes)))
+            (catch Throwable _))
+          ;; Seed a tiny permanent source key (64 bytes << 4096B hard limit) so
+          ;; CopyObject operations are never starved by 404 or full-bucket 512B puts.
+          (try
+            (s3/put-object! c bucket "q-seed" (apply str (repeat 64 "S")))
             (catch Throwable _)))
 
         :worm
@@ -1063,20 +1068,31 @@
 
 (defn quota-workload [opts]
   (let [n (atom 0)
+        copy-n (atom 0)
         bucket (:bucket opts "jepsen")]
-    (mk-enterprise-workload
-     :quota opts
-     (gen/mix [(fn [_ _]
-                 (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "q-" (mod i 12)) :body (apply str (repeat 512 "Q"))}}))
-               (fn [_ _]
-                 {:type :invoke :f :copy :value {:src-key "q-0" :dst-key (str "q-copy-" (rand-int 4))}})
-               (fn [_ _]
-                 {:type :invoke :f :delete-plain :value {:key (str "q-" (rand-int 12))}})
-               (fn [_ _]
-                 {:type :invoke :f :admin-probe :value {:path (admin/quota-stats-path bucket)}})])
-     (echeck/quota-checker)
-     :final-op :quota-check)))
+    (assoc (mk-enterprise-workload
+            :quota opts
+            (gen/mix [(fn [_ _]
+                        (let [i (swap! n inc)]
+                          {:type :invoke :f :put :value {:key (str "q-" (mod i 12)) :body (apply str (repeat 512 "Q"))}}))
+                      (fn [_ _]
+                        (let [c (swap! copy-n inc)
+                              ;; Copy the 64-byte permanent seed most of the time so CopyObject
+                              ;; succeeds cleanly while 512B puts hammer the 4096B ceiling; also
+                              ;; periodically copy a 512B key to exercise quota rejection on copy.
+                              src (if (zero? (mod c 3)) "q-1" "q-seed")]
+                          {:type :invoke :f :copy :value {:src-key src :dst-key (str "q-copy-" (rand-int 4))}}))
+                      (fn [_ _]
+                        (let [k (if (zero? (rand-int 4))
+                                  (str "q-copy-" (rand-int 4))
+                                  (str "q-" (rand-int 12)))]
+                          {:type :invoke :f :delete-plain :value {:key k}}))
+                      (fn [_ _]
+                        {:type :invoke :f :admin-probe :value {:path (admin/quota-stats-path bucket)}})])
+            (echeck/quota-checker)
+            :final-op :quota-check)
+           :warmup-generator (gen/once {:type :invoke :f :copy
+                                        :value {:src-key "q-seed" :dst-key "q-copy-0"}}))))
 
 (defn on-demand-migration-workload [opts]
   (assoc (mk-enterprise-workload

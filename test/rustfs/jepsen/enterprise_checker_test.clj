@@ -578,4 +578,21 @@
         (is (= 1 @setup-calls))
         (client/teardown! c1 opts)
         (client/teardown! c2 opts)
-        (is (= 1 @stop-calls))))))
+        (is (= 1 @stop-calls)))))
+
+  (testing "quota-workload seeds 64-byte q-seed during setup and warms up CopyObject from q-seed"
+    (let [opts {:nodes ["n1"] :bucket "q-bkt" :s3-port 9000 :quota-limit-bytes 4096}
+          wl (ew/quota-workload opts)
+          seeded (atom [])]
+      (with-redefs [s3/make-client (constantly :c)
+                    s3/close-client! (constantly nil)
+                    s3/ensure-bucket! (constantly :ok)
+                    s3/put-object! (fn [_ b k body & _]
+                                     (swap! seeded conj [b k (count body)])
+                                     {:etag "e" :sha256 "s"})
+                    admin/make-http-client (constantly :h)
+                    admin/close-http-client! (constantly nil)
+                    admin/set-bucket-quota! (constantly {:status 200 :body "{}"})]
+        (client/setup! (:client wl) opts)
+        (is (= [["q-bkt" "q-seed" 64]] @seeded))
+        (is (some? (:warmup-generator wl)))))))

@@ -24,8 +24,11 @@
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo])
-  (:import [java.time Instant]
-           [java.time.temporal ChronoUnit]))
+  (:import [java.io IOException]
+           [java.time Instant]
+           [java.time.temporal ChronoUnit]
+           [software.amazon.awssdk.core.exception SdkClientException]
+           [software.amazon.awssdk.services.s3.model S3Exception]))
 
 (defn- node-client
   [test node]
@@ -63,31 +66,56 @@
     (catch Throwable _
       {:cluster-status 0 :read-status 0})))
 
-(defn- fetch-leaked-locks [http test endpoint bucket-prefixes]
-  (try
-    (let [resp (admin/get-top-locks! {:http http
-                                      :endpoint endpoint
-                                      :access-key (:access-key test)
-                                      :secret-key (:secret-key test)
-                                      :timeout-ms (:request-timeout-ms test 5000)})
-          ok? (and (number? (:status resp)) (<= 200 (:status resp) 299))
-          doc (when ok? (admin/response-json resp))
-          locks (cond
-                  (vector? doc) doc
-                  (vector? (get doc "locks")) (get doc "locks")
-                  :else [])
-          matching (vec
-                    (filter (fn [entry]
-                              (let [res (str (get entry "resource" (get entry "path" "")))
-                                    ltype (str/upper-case (str (get entry "type" (get entry "lockType" "WRITE"))))]
-                                (and (or (empty? ltype) (contains? #{"WRITE" "READ" "R" "W"} ltype))
-                                     (some (fn [b]
-                                             (or (= res b) (str/starts-with? res (str b "/"))))
-                                           bucket-prefixes))))
-                            locks))]
-      {:checked? ok? :status (:status resp) :leaked matching})
-    (catch Throwable e
-      {:checked? false :status 0 :leaked [] :error (.getMessage e)})))
+(defn transient-transport-error?
+  "True when `e` is a transient client/socket/keep-alive transport error
+  (such as `SdkClientException` 'failed to respond', `Connection reset`, or
+  `NoHttpResponseException`) after a cluster restart, never an `S3Exception`."
+  [^Throwable e]
+  (when (and e (not (instance? S3Exception e)))
+    (let [causes (take-while some? (iterate #(.getCause ^Throwable %) e))
+          msg (str/join " " (keep #(.getMessage ^Throwable %) causes))]
+      (boolean
+       (or (instance? SdkClientException e)
+           (some #(or (instance? SdkClientException %)
+                      (instance? IOException %))
+                 causes)
+           (re-find #"(?i)failed to respond|connection reset|nohttpresponseexception|connection refused|broken pipe|eof|closed|socket"
+                    msg))))))
+
+(defn retry-transient-read!
+  "Invoke idempotent read `f`, retrying up to `max-attempts` (default 5) with
+  `delay-ms` (default 500ms) sleep on transient keep-alive/socket transport errors."
+  ([f] (retry-transient-read! 5 500 f))
+  ([max-attempts delay-ms f]
+   (let [attempts (max 1 (long max-attempts))
+         sleep-ms (max 0 (long delay-ms))]
+     (loop [attempt 1]
+       (let [res (try
+                   {:ok true :val (f)}
+                   (catch Throwable e
+                     {:ok false :err e}))]
+         (if (:ok res)
+           (:val res)
+           (if (and (< attempt attempts)
+                    (transient-transport-error? (:err res)))
+             (do (when (pos? sleep-ms) (Thread/sleep sleep-ms))
+                 (recur (inc attempt)))
+             (throw ^Throwable (:err res)))))))))
+
+(defn- fetch-leaked-locks
+  ([http test endpoint bucket-prefixes]
+   (fetch-leaked-locks http test endpoint bucket-prefixes {}))
+  ([http test endpoint bucket-prefixes {:keys [max-attempts poll-ms]
+                                        :or {max-attempts 5 poll-ms 500}}]
+   (admin/poll-leaked-locks! {:http http
+                              :endpoint endpoint
+                              :access-key (:access-key test)
+                              :secret-key (:secret-key test)
+                              :bucket-prefixes bucket-prefixes
+                              :timeout-ms (:request-timeout-ms test 5000)
+                              :max-attempts max-attempts
+                              :poll-ms poll-ms
+                              :filter-lock-types? true})))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Rolling Upgrade & Rollback Workload (`:rolling-upgrade-rollback`)
@@ -381,24 +409,28 @@
                                           :reject-status (:status del-res)}))))
 
         :xpool-final-verify
-        (try
-          (let [vers (:versions (s3/list-versions! conn ver-bkt))
-                locks-res (fetch-leaked-locks http test endpoint [ver-bkt worm-bkt])
-                worm-checks (vec
-                             (for [[k {:keys [version-id sha256]}] (:worm @state)]
-                               (let [obs (observe-object conn worm-bkt k :version-id version-id)]
-                                 {:key k
-                                  :found? (boolean (:found? obs))
-                                  :sha-ok? (= sha256 (:sha256 obs))})))]
-            (assoc op :type :ok
-                   :value {:endpoint endpoint
-                           :top-locks-checked? (:checked? locks-res)
-                           :top-locks-status (:status locks-res)
-                           :leaked-locks (:leaked locks-res)
-                           :listed-versions (mapv #(select-keys % [:key :version-id :latest?]) vers)
-                           :dual-pool-versions []
-                           :worm-checks worm-checks}))
-          (catch Throwable e (read-err op e))))))
+        (locking state
+          (try
+            (let [vers (:versions (retry-transient-read! #(s3/list-versions! conn ver-bkt)))
+                  worm-checks (vec
+                               (for [[k {:keys [version-id sha256]}] (:worm @state)]
+                                 (let [obs (retry-transient-read! #(observe-object conn worm-bkt k :version-id version-id))]
+                                   {:key k
+                                    :found? (boolean (:found? obs))
+                                    :sha-ok? (= sha256 (:sha256 obs))})))
+                  ;; Inspect locks only after all S3 reads finish (serialized across workers),
+                  ;; polling up to 5 attempts if any fresh (elapsed_secs < 2) lock appears.
+                  locks-res (fetch-leaked-locks http test endpoint [ver-bkt worm-bkt]
+                                                {:max-attempts 5 :poll-ms 500})]
+              (assoc op :type :ok
+                     :value {:endpoint endpoint
+                             :top-locks-checked? (:checked? locks-res)
+                             :top-locks-status (:status locks-res)
+                             :leaked-locks (:leaked locks-res)
+                             :listed-versions (mapv #(select-keys % [:key :version-id :latest?]) vers)
+                             :dual-pool-versions []
+                             :worm-checks worm-checks}))
+            (catch Throwable e (read-err op e)))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
@@ -1729,7 +1761,9 @@
                 (c/on-nodes test [n]
                             (fn [_ _]
                               (c/su (c/exec :chmod "755" dir))))
-                (catch Throwable _)))))))))
+                (catch Throwable _)))
+            (when (seq @faulted)
+              (Thread/sleep 300))))))))
 
 (defrecord BulkDeleteWindowedS3C1307Client [conn http endpoint base-bucket state]
   client/Client
@@ -1935,7 +1969,10 @@
                   (assoc op :type :fail
                          :value {:bucket target-bkt :key target-k :status 503 :code code :http-503? true}
                          :error [class status code message])
-                  (write-err op e))))))
+                  (let [res (write-err op e)]
+                    (if (= :info (:type res))
+                      (assoc res :value {:bucket target-bkt :key target-k})
+                      res)))))))
 
         :s3c1307-conditional-pair
         ;; PR #9892-B4: duplicate [valid If-Match, stale If-Match] in BOTH orders must
@@ -2021,29 +2058,35 @@
             (read-err op e)))
 
         :s3c1307-final-verify
-        (try
-          (let [inv-en (s3/list-versions! conn en-bkt)
-                inv-susp (s3/list-versions! conn susp-bkt)
-                inv-worm (s3/list-versions! conn worm-bkt)
-                locks-res (fetch-leaked-locks http test endpoint [en-bkt susp-bkt worm-bkt unver-bkt])
-                worm-checks (vec
-                             (for [[k {:keys [version-id sha256]}] (:worm @state)]
-                               (let [obs (observe-object conn worm-bkt k :version-id version-id)]
-                                 {:key k
-                                  :version-id version-id
-                                  :found? (boolean (:found? obs))
-                                  :sha-ok? (= sha256 (:sha256 obs))})))]
-            (assoc op :type :ok
-                   :value {:endpoint endpoint
-                           :inventories {en-bkt inv-en
-                                         susp-bkt inv-susp
-                                         worm-bkt inv-worm}
-                           :top-locks-checked? (:checked? locks-res)
-                           :top-locks-status (:status locks-res)
-                           :leaked-locks (:leaked locks-res)
-                           :worm-checks worm-checks}))
-          (catch Throwable e
-            (read-err op e))))))
+        (locking state
+          (try
+            (let [inv-en (retry-transient-read! #(s3/list-versions! conn en-bkt))
+                  inv-susp (retry-transient-read! #(s3/list-versions! conn susp-bkt))
+                  inv-worm (retry-transient-read! #(s3/list-versions! conn worm-bkt))
+                  worm-checks (vec
+                               (for [[k {:keys [version-id sha256]}] (:worm @state)]
+                                 (let [obs (retry-transient-read! #(observe-object conn worm-bkt k :version-id version-id))]
+                                   {:key k
+                                    :version-id version-id
+                                    :found? (boolean (:found? obs))
+                                    :sha-ok? (= sha256 (:sha256 obs))})))
+                  ;; Inspect locks only after all S3 inventory and WORM reads finish
+                  ;; (serialized across workers). Poll up to 5s (1s apart) when any fresh
+                  ;; (elapsed_secs < 2) lock appears so transient background delete-recovery
+                  ;; locks settle while genuinely leaked locks persist and age.
+                  locks-res (fetch-leaked-locks http test endpoint [en-bkt susp-bkt worm-bkt unver-bkt]
+                                                {:max-attempts 6 :poll-ms 1000})]
+              (assoc op :type :ok
+                     :value {:endpoint endpoint
+                             :inventories {en-bkt inv-en
+                                           susp-bkt inv-susp
+                                           worm-bkt inv-worm}
+                             :top-locks-checked? (:checked? locks-res)
+                             :top-locks-status (:status locks-res)
+                             :leaked-locks (:leaked locks-res)
+                             :worm-checks worm-checks}))
+            (catch Throwable e
+              (read-err op e)))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
@@ -2060,7 +2103,8 @@
     - Multi-pool unversioned & explicit-version batches;
     - `dir/` + `dir/?versionId=null` suspended pair;
     - Duplicate `[valid If-Match, stale If-Match]` in both orders;
-    - Degraded WORM (`AccessDenied` preservation under `rq <= online < wq`);
+    - Isolated sequential degraded WORM (`AccessDenied` preservation under
+      `rq <= online < wq`) after concurrent bulk deletes drain and before restart;
     - Post-restart cross-node `ListObjectVersions` reconciliation + `/top/locks` leak check."
   [opts]
   (let [seq-n (atom 100)
@@ -2076,7 +2120,6 @@
                   (fn [_ _]
                     {:type :invoke :f :s3c1307-conditional-pair
                      :value {:order order :seq-id (swap! seq-n inc)}}))
-        worm-gen (fn [_ _] {:type :invoke :f :s3c1307-degraded-worm-delete})
         overlap-gen (fn [_ _] {:type :invoke :f :s3c1307-overlap-put})
         initial-matrix
         [(gen/once {:type :invoke :f :s3c1307-batch-delete :value {:batch-size 32 :mode :enabled :seq-id 1}})
@@ -2085,8 +2128,7 @@
          (gen/once {:type :invoke :f :s3c1307-batch-delete :value {:batch-size 128 :mode :suspended :seq-id 4}})
          (gen/once {:type :invoke :f :s3c1307-multipool-batch :value {:seq-id 5}})
          (gen/once {:type :invoke :f :s3c1307-conditional-pair :value {:order :valid-first :seq-id 6}})
-         (gen/once {:type :invoke :f :s3c1307-conditional-pair :value {:order :stale-first :seq-id 7}})
-         (gen/once {:type :invoke :f :s3c1307-degraded-worm-delete})]]
+         (gen/once {:type :invoke :f :s3c1307-conditional-pair :value {:order :stale-first :seq-id 7}})]]
     {:client (BulkDeleteWindowedS3C1307Client. nil nil nil (:bucket opts) state)
      :generator (gen/phases
                  initial-matrix
@@ -2097,11 +2139,14 @@
                            mp-gen
                            (cond-op :valid-first)
                            (cond-op :stale-first)
-                           worm-gen
                            overlap-gen
                            overlap-gen
                            overlap-gen]))
      :final-generator (gen/phases
+                       ;; Run degraded WORM delete in its own isolated single-threaded phase
+                       ;; after all concurrent bulk-delete workers drain, restoring all drives
+                       ;; before the restart barrier.
+                       (gen/once {:type :invoke :f :s3c1307-degraded-worm-delete})
                        (gen/once {:type :invoke :f :s3c1307-restart-barrier})
                        (gen/each-node (gen/once {:type :invoke :f :s3c1307-final-verify})))
      :checker (acheck/bulk-delete-windowed-s3c1307-checker)}))

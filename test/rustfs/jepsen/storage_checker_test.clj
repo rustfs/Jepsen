@@ -4,7 +4,11 @@
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.control :as c]
+            [jepsen.generator :as gen]
+            [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.s3 :as s3]
@@ -413,3 +417,81 @@
           (is (= :ok (:type verify-op)))
           (is (= [[2 2] [3 3]]
                  (mapv (juxt :get-tag-count :head-tag-count) (get-in verify-op [:value :versions])))))))))
+
+(deftest unversioned-overwrite-recovery-isolation-and-geometry-test
+  (testing "overwrite-split-geometry stages k_new = R = W - 1 on 1x4 (2/4), 3x2 (3/6), and 4x2 (4/8)"
+    (let [g1x4 (stw/overwrite-split-geometry {:topology :1x4})
+          g3x2 (stw/overwrite-split-geometry {:topology :3x2})
+          g4x2 (stw/overwrite-split-geometry {:topology :4x2})
+          g4x4 (stw/overwrite-split-geometry {:topology :4x4})]
+      (is (= 2 (:sub-w-count g1x4)))
+      (is (= (:rq g1x4) (:sub-w-count g1x4)))
+      (is (= (dec (:wq g1x4)) (:sub-w-count g1x4)))
+      (is (= 3 (:sub-w-count g3x2)))
+      (is (= (:rq g3x2) (:sub-w-count g3x2)))
+      (is (= (dec (:wq g3x2)) (:sub-w-count g3x2)))
+      (is (= 4 (:sub-w-count g4x2)))
+      (is (= 5 (:sub-w-count g4x4)))))
+
+  (testing "serialized-wait-bucket-heal! retries HTTP 409 HealAlreadyRunning and succeeds"
+    (let [calls (atom 0)
+          lock (Object.)]
+      (with-redefs [admin/wait-bucket-heal!
+                    (fn [_]
+                      (if (< (swap! calls inc) 3)
+                        {:status 409 :body "HealAlreadyRunning"}
+                        {:status 200 :body "{\"summary\":\"finished\"}"}))]
+        (let [resp (stw/serialized-wait-bucket-heal! lock {:bucket "b"} 1)]
+          (is (= 200 (:status resp)))
+          (is (= 3 @calls))))))
+
+  (testing "UnversionedOverwriteRecoveryClient allocates unique keys per probe invocation"
+    (let [wl (stw/unversioned-overwrite-recovery-workload {:bucket "ovr-bkt"})
+          cl (assoc (:client wl) :conn :mock-conn :http :mock-http :node "n1" :endpoint "http://n1:9000")
+          put-keys (atom [])]
+      (with-redefs [s3/put-object! (fn [_ _ k body & _]
+                                     (swap! put-keys conj k)
+                                     {:sha256 (s3/sha256-hex body) :etag "e"})
+                    s3/get-object! (fn [_ _ k & _]
+                                     (let [id (Long/parseLong (re-find #"\d+$" k))
+                                           p1 (s3/deterministic-payload-bytes (+ 101 (* 10 id))
+                                                                              (topo/non-inline-object-bytes :3x2 false))]
+                                       {:sha256 (s3/sha256-hex p1) :etag "e" :bytes p1}))
+                    c/on-nodes (fn [_ _ _] {"n1" "" "n2" "" "n3" ""})
+                    admin/wait-bucket-heal! (constantly {:status 200 :body "{\"summary\":\"finished\"}"})]
+        (let [test-map {:topology :3x2 :nodes ["n1" "n2" "n3"] :s3-port 9000}
+              op1 (client/invoke! cl test-map {:type :invoke :f :witnessed-overwrite-heal-probe :value {:probe-id 1}})
+              op2 (client/invoke! cl test-map {:type :invoke :f :witnessed-overwrite-heal-probe :value {:probe-id 2}})]
+          (is (= :ok (:type op1)))
+          (is (= :ok (:type op2)))
+          (is (= "ovr-witnessed-1" (get-in op1 [:value :key])))
+          (is (= "ovr-witnessed-2" (get-in op2 [:value :key])))
+          (is (= #{"ovr-witnessed-1" "ovr-witnessed-2"} (set @put-keys)))
+          (is (= #{"ovr-witnessed-1" "ovr-witnessed-2"} (:witnessed-keys @(:state cl))))))))
+
+  (testing "unversioned-overwrite-recovery isolates :ec2-split-slowtail-probe before restart and assigns unique probe-ids"
+    (let [opts {:workload :unversioned-overwrite-recovery :topology :3x2 :host-template "n%d" :pools 1
+                :nodes ["n1" "n2" "n3"] :concurrency 3 :rate 100 :time-limit 1 :faults #{} :bucket "ovr-bkt"
+                :s3-port 9000 :access-key "k" :secret-key "s"}
+          test (core/rustfs-test opts)
+          complete (fn [_ op] (-> op (assoc :type :ok) (update :time + 10000000)))
+          events (gtest/simulate test (gen/context test) (:generator test) complete)
+          invokes (vec (gtest/invocations events))
+          ec2-idx (first (keep-indexed (fn [i op] (when (= :ec2-split-slowtail-probe (:f op)) i)) invokes))
+          restart-idx (first (keep-indexed (fn [i op] (when (= :overwrite-restart-barrier (:f op)) i)) invokes))
+          probe-ids (keep #(get-in % [:value :probe-id]) invokes)
+          ec2-events (filter #(= :ec2-split-slowtail-probe (:f %)) events)
+          ec2-start (:time (first (filter #(= :invoke (:type %)) ec2-events)))
+          ec2-end (:time (first (filter #(= :ok (:type %)) ec2-events)))
+          overlapping (filter (fn [op]
+                                (and (not= :ec2-split-slowtail-probe (:f op))
+                                     (= :invoke (:type op))
+                                     (>= (:time op) ec2-start)
+                                     (< (:time op) ec2-end)))
+                              events)]
+      (is (= 1 (count (filter #(= :ec2-split-slowtail-probe (:f %)) invokes))))
+      (is (number? ec2-idx))
+      (is (number? restart-idx))
+      (is (< ec2-idx restart-idx))
+      (is (empty? overlapping))
+      (is (= (count probe-ids) (count (set probe-ids)))))))
