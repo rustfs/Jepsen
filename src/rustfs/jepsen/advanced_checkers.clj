@@ -16,6 +16,7 @@
   required transitions, probes, or post-heal verifications were not observed."
   (:require [clojure.string :as str]
             [jepsen.checker :as checker]
+            [jepsen.history :as h]
             [rustfs.jepsen.checker :as rcheck]))
 
 (defn- ok-ops [history f]
@@ -497,6 +498,35 @@
 ;; 6. Slow Lock RPC & HTTP/2 Streaming Chaos Checker (#7962, #9811, #8843)
 ;; ---------------------------------------------------------------------------
 
+(defn- cold-restart-progress?
+  [history nodes puts listings]
+  (let [nodes (set nodes)
+        transitions (filter #(and (= :nemesis (:process %))
+                                  (or (= :crash-all (:f %))
+                                      (and (= :info (:type %))
+                                           (= :restart-all (:f %))
+                                           (map? (:value %)))))
+                            history)
+        all-nodes? (fn [op status]
+                     (let [result (:value op)]
+                       (and (seq nodes)
+                            (= :info (:type op))
+                            (map? result)
+                            (= nodes (set (keys result)))
+                            (every? #{status} (vals result)))))]
+    (boolean
+     (some (fn [[killed restarted next-transition]]
+             (when (and (= :crash-all (:f killed)) (all-nodes? killed :killed)
+                        (= :restart-all (:f restarted)) (all-nodes? restarted :started))
+               (let [in-window? (fn [op]
+                                  (when-let [invoke (h/invocation history op)]
+                                    (< (:index restarted)
+                                       (:index invoke)
+                                       (:index op)
+                                       (:index next-transition Long/MAX_VALUE))))]
+                 (and (some in-window? puts) (some in-window? listings)))))
+           (partition 3 1 (concat transitions [nil]))))))
+
 (defn slow-lock-rpc-h2-chaos-checker
   "Verifies cluster resilience under `:slow-lock-peer` (exceeding 3s lock RPC
   deadline) combined with small PUTs and 16 MiB streaming GETs:
@@ -504,13 +534,18 @@
     2. Zero `internode body stalled` streaming read failures.
     3. No `namespace_lock_timeout` avalanche (bounded <= 5 timeouts).
     4. Zero corrupted 16 MiB streaming GET payloads.
-    5. Quorum forward progress maintained for both small PUTs and streaming GETs."
+    5. Quorum forward progress maintained for both small PUTs and streaming GETs.
+    6. With crash-all, small PUTs and exact seeded listings after a full restart."
   []
   (reify checker/Checker
-    (check [_ _test history opts]
+    (check [_ test history opts]
       (let [max-lock-timeouts (long (or (:max-lock-timeouts opts) 5))
             small-puts (ok-ops history :h2-small-put)
             stream-gets (ok-ops history :h2-stream-get)
+            listings (ok-ops history :h2-list)
+            cold-restart? (boolean (some #{:crash-all} (:faults test)))
+            restart-progress? (when cold-restart?
+                                (cold-restart-progress? history (:nodes test) small-puts listings))
             verifies (ok-ops history :h2-log-metrics-verify)
             logs-inspected? (boolean (some #(true? (get-in % [:value :logs-inspected?])) verifies))
             stream-errors
@@ -519,6 +554,12 @@
                   :when (and expected-sha256 (or (not found?) (not= expected-sha256 actual-sha256)))]
               {:type :streaming-get-payload-corrupted
                :key key :expected expected-sha256 :actual actual-sha256 :index (:index op)})
+            list-errors
+            (for [op listings
+                  :let [{:keys [expected observed]} (:value op)]
+                  :when (or (empty? expected) (not= expected observed))]
+              {:type :incorrect-stream-object-listing
+               :expected expected :observed observed :index (:index op)})
             verify-errors
             (for [op verifies
                   :let [{:keys [goaway-calm-count internode-body-stalled-count
@@ -541,16 +582,19 @@
                         (false? quorum-progress-ok?)
                         (conj {:type :quorum-progress-stalled-under-slow-lock-peer}))]
               err)
-            errors (vec (concat stream-errors verify-errors))]
+            errors (vec (concat stream-errors list-errors verify-errors))]
         {:valid? (cond
                    (seq errors) false
                    (or (empty? small-puts)
                        (empty? stream-gets)
                        (empty? verifies)
+                       (and cold-restart? (not restart-progress?))
                        (not logs-inspected?)) :unknown
                    :else true)
          :ok-small-puts (count small-puts)
          :ok-stream-gets (count stream-gets)
+         :ok-listings (count listings)
+         :cold-restart-progress? restart-progress?
          :logs-inspected? logs-inspected?
          :errors errors}))))
 
