@@ -397,7 +397,15 @@
           (is (= 131072 (get-in res [:value :size]))))
         (let [restored (nemesis/invoke! ds test {:f :restore-donor-shard})]
           (is (= 1 (count (:value restored))))
-          (is (clojure.string/includes? (second @scripts) "/var/lib/rustfs/.jepsen-donor-backups/n1-d1.part1"))))))
+          (is (clojure.string/includes? (second @scripts) "/var/lib/rustfs/.jepsen-donor-backups/n1-d1.part1"))))
+      (testing "captures target and donor shard sha256 digests when present in swap output"
+        (with-redefs [c/on-nodes (fn [t [node] f] {node (f t node)})
+                      c/exec (fn [_ _ _]
+                               "SWAPPED|/var/lib/rustfs/data1/prov-bkt/target-0/part.1|/var/lib/rustfs/data1/prov-bkt/donor-0/part.1|/var/lib/rustfs/.jepsen-donor-backups/n1-d1.part1|131072|tsha123|dsha456")]
+          (let [res (rnem/inject-donor-shard-swap! test "n1" 1 "prov-bkt" "target-" "donor-" (atom []))]
+            (is (true? (:swapped? res)))
+            (is (= "tsha123" (:target-shard-sha256 res)))
+            (is (= "dsha456" (:donor-shard-sha256 res))))))))
 
   (testing "slow-lock-peer nemesis injects selective port-9000 tc netem >= 3500ms without touching SSH and heals cleanly"
     (let [test {:nodes ["n1" "n2" "n3"] :topology :3x1 :s3-port 9000 :slow-lock-delay-ms 3500}

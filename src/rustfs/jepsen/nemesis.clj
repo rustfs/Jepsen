@@ -1274,23 +1274,27 @@
                     "  done; "
                     "fi; "
                     "if [ -z \"$donor\" ]; then echo 'SKIPPED|no-equal-length-donor-part1'; exit 0; fi; "
+                    "tsha=$(sha256sum \"$target\" 2>/dev/null | awk '{print $1}'); "
+                    "dsha=$(sha256sum \"$donor\" 2>/dev/null | awk '{print $1}'); "
                     "mkdir -p \"" donor-backup-dir "\"; "
                     "cp -f \"$target\" \"" backup-file "\"; "
                     "cat \"$donor\" > \"$target\"; "
-                    "echo \"SWAPPED|$target|$donor|" backup-file "|$tsz\"")
+                    "echo \"SWAPPED|$target|$donor|" backup-file "|$tsz|$tsha|$dsha\"")
         res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
         raw (str/trim (str (get res node "SKIPPED|no-output")))
         parts (str/split raw #"\|")]
     (if (= "SWAPPED" (first parts))
-      (let [[_ target-part donor-part backup-path sz-str] parts
-            entry {:node node
-                   :drive-idx drive-idx
-                   :bucket bucket
-                   :target-part target-part
-                   :donor-part donor-part
-                   :backup-part backup-path
-                   :size (try (Long/parseLong sz-str) (catch Throwable _ 0))
-                   :swapped? true}]
+      (let [[_ target-part donor-part backup-path sz-str target-sha donor-sha] parts
+            entry (cond-> {:node node
+                           :drive-idx drive-idx
+                           :bucket bucket
+                           :target-part target-part
+                           :donor-part donor-part
+                           :backup-part backup-path
+                           :size (try (Long/parseLong sz-str) (catch Throwable _ 0))
+                           :swapped? true}
+                    (not (str/blank? target-sha)) (assoc :target-shard-sha256 (str/trim target-sha))
+                    (not (str/blank? donor-sha)) (assoc :donor-shard-sha256 (str/trim donor-sha)))]
         (when backups-atom
           (swap! backups-atom conj entry))
         entry)
