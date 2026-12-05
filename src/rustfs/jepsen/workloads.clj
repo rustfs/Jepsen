@@ -49,7 +49,7 @@
 (defrecord RegisterClient [conn bucket key]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node)))
+    (assoc this :conn (make-node-client test node) :coordinator node))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -57,8 +57,9 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
-    (let [key (get op :register-key key)]
+  (invoke! [this _test op]
+    (let [key (get op :register-key key)
+          op (assoc op :coordinator (:coordinator this))]
       (case (:f op)
         :read
         ;; Keep HTTP GET separate from strict EDN parsing so HTTP 200 silent
@@ -178,6 +179,35 @@
                {:linearizable (rcheck/linearizable-register-checker)
                 :conditional-coverage (rcheck/register-conditional-coverage-checker)
                 :conditional (rcheck/conditional-write-checker :cas)})}))
+
+(defn degraded-put-register-workload
+  "Exercise ordinary same-key PUTs on EC12+4 during a witnessed single-node restart."
+  [opts]
+  (when-not (and (= :4x4 (:topology opts))
+                 (= 1 (:pools opts 1))
+                 (= #{:kill} (:faults opts))
+                 (<= 15000 (:request-timeout-ms opts 0)))
+    (throw (ex-info "Use --topology 4x4 --pools 1 --faults kill and --request-timeout-ms of at least 15000."
+                    (select-keys opts [:topology :pools :faults :request-timeout-ms]))))
+  (let [key "degraded-put-register"
+        victim (last (:nodes opts))
+        write-op {:type :invoke :f :write :register-key key :admission-phase :outage}
+        final-read {:type :invoke :f :read :register-key key :admission-phase :rejoined}]
+    {:client (RegisterClient. nil (:bucket opts) key)
+     :phased-generator-fn
+     (fn [test _nemesis recovery]
+       (gen/phases
+        (gen/clients (gen/once {:type :invoke :f :write :register-key key :value 0}))
+        (gen/nemesis (gen/once {:type :info :f :kill :value [victim]}))
+        (gen/clients
+         (gen/time-limit (:time-limit test)
+                         (gen/stagger (/ 1.0 (:rate test))
+                                      (->RegisterGenerator (repeat write-op) 0 {}))))
+        recovery
+        (gen/clients (gen/each-node (gen/once final-read)))))
+     :checker (checker/compose
+               {:linearizable (rcheck/linearizable-register-checker)
+                :degraded-admission (rcheck/degraded-put-admission-checker victim)})}))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Elle List-Append Workload (Conditional S3 Append)
@@ -621,4 +651,5 @@
          identity-and-encryption-workloads))
 
 (def explicitly-configured-workloads
-  {:expansion-gate expansion/workload})
+  {:expansion-gate expansion/workload
+   :degraded-put-register degraded-put-register-workload})

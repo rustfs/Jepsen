@@ -91,6 +91,8 @@ docker exec -it rustfs-jepsen-control ./scripts/run-suite.sh 4x4
 ./scripts/up.sh 3x2
 ```
 
+For rustfs/rustfs#9933, use `--topology 4x4 --pools 1 --workload degraded-put-register --faults kill --request-timeout-ms 15000` with at least four clients. The workload stops a known node, drives ordinary concurrent writes to one unversioned key, and performs reads from every coordinator after the node returns. Knossos checks the history. The outage checker requires successful writes through two surviving endpoints and flags failed or indeterminate writes from surviving coordinators during the witnessed outage, reporting HTTP 503s separately. This case uses an actual node outage and does not inject MRF receipt delays.
+
 ### 3. Testing a Locally Built RustFS Binary
 
 ```bash

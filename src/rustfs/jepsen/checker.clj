@@ -1293,3 +1293,40 @@
          :read-latency-ms {:p50 (percentile read-lats 0.50) :p95 (percentile read-lats 0.95) :p99 (percentile read-lats 0.99)}
          :verified-endpoints (count verifies)
          :errors errors}))))
+
+(defn degraded-put-admission-checker
+  "Check coverage and availability for a phased EC12+4 single-node outage."
+  [victim]
+  (reify checker/Checker
+    (check [_ test history _]
+      (let [killed? (some #(and (= :info (:type %)) (= :kill (:f %))
+                                (= {victim :killed} (:value %))) history)
+            started? (some #(and (= :info (:type %)) (= :start (:f %))
+                                 (= :started (get (:value %) victim))) history)
+            ready? (some #(and (= :info (:type %)) (= :wait-cluster-ready (:f %))
+                               (= :all-nodes-ready (:value %))) history)
+            survivors (disj (set (:nodes test)) victim)
+            writes (filter #(and (= :write (:f %)) (= :outage (:admission-phase %))
+                                 (survivors (:coordinator %))
+                                 (#{:ok :info :fail} (:type %))) history)
+            acked (into #{} (comp (filter #(= :ok (:type %))) (map :coordinator)) writes)
+            failed (remove #(= :ok (:type %)) writes)
+            unavailable (filter #(and (vector? (:error %))
+                                      (= 503 (nth (:error %) 1 nil))) writes)
+            reads (filter #(and (= :read (:f %)) (= :rejoined (:admission-phase %))
+                                (#{:ok :info :fail} (:type %))) history)
+            observed (into {} (map (juxt :coordinator :value)) (filter #(= :ok (:type %)) reads))]
+        {:valid? (cond
+                   (not (and killed? started? ready?)) :unknown
+                   (seq failed) false
+                   (< (count acked) 2) :unknown
+                   (or (not= (set (:nodes test)) (set (keys observed)))
+                       (not= 1 (count (set (vals observed))))
+                       (some nil? (vals observed))) false
+                   :else true)
+         :outage-observed? (boolean killed?)
+         :rejoin-observed? (boolean (and started? ready?))
+         :successful-coordinators acked
+         :survivor-put-errors (count failed)
+         :survivor-503s (count unavailable)
+         :post-rejoin-values observed}))))

@@ -6,6 +6,7 @@
             [knossos.linear :as linear]
             [knossos.search :as search]
             [rustfs.jepsen.checker :as rcheck]
+            [rustfs.jepsen.core :as core]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.workloads :as workloads]))
 
@@ -411,3 +412,32 @@
             {:process 2 :type :ok :f :final-list :value []}])]
       (is (true? (:valid? (checker/check chk nil concurrent-inflight {}))))
       (is (false? (:valid? (checker/check chk nil diverged {})))))))
+
+(deftest degraded-single-node-put-admission-test
+  (let [checker (rcheck/degraded-put-admission-checker "n4")
+        check (fn [events]
+                (:valid? (checker/check checker {:nodes ["n1" "n2" "n3" "n4"]} events {})))
+        outage {:type :info :f :kill :value {"n4" :killed}}
+        started {:type :info :f :start :value {"n4" :started}}
+        ready {:type :info :f :wait-cluster-ready :value :all-nodes-ready}
+        put {:type :ok :f :write :admission-phase :outage}
+        read {:type :ok :f :read :admission-phase :rejoined :value 2}
+        history (into [outage (assoc put :coordinator "n1") (assoc put :coordinator "n2") started ready]
+                      (map #(assoc read :coordinator %) ["n1" "n2" "n3" "n4"]))]
+    (is (true? (check history)))
+    (is (= :unknown (check (subvec history 1))))
+    (is (= :unknown (check (assoc-in history [3 :value "n4"] :inactive-pool-node))))
+    (is (= :unknown (check (assoc-in history [2 :coordinator] "n4"))))
+    (is (false? (check (assoc-in history [8 :value] 1))))
+    (is (false? (check (conj history (assoc put :type :info :coordinator "n2"
+                                               :error [:unavailable 503 "SlowDown"])))))))
+
+(deftest degraded-put-workload-is-explicitly-registered
+  (let [opts {:workload :degraded-put-register :topology :4x4 :pools 1
+              :nodes ["n1" "n2" "n3" "n4"] :faults #{:kill}
+              :bucket "test-bucket" :rate 5 :time-limit 10 :request-timeout-ms 15000}]
+    (is (some? (:generator (core/rustfs-test opts))))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (core/rustfs-test (assoc opts :topology :4x2))))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (core/rustfs-test (assoc opts :request-timeout-ms 5000))))))
