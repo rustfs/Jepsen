@@ -304,6 +304,24 @@
               (catch Throwable e
                 (write-err op e)))))
 
+        :reload-replication-config
+        ;; Concurrent replication config reload churn during repeated deletes (#9892)
+        (let [{:keys [replication-configured? replication-arn]} @state
+              priority (long (get-in op [:value :priority] 1))
+              rule-id (or (get-in op [:value :rule-id]) "jepsen-repl")]
+          (if-not (and replication-configured? (seq replication-arn))
+            (assoc op :type :fail :error :bucket-replication-not-configured)
+            (try
+              (s3/put-bucket-replication! conn bucket replication-arn
+                                          :rule-id rule-id
+                                          :prefix "prod/"
+                                          :priority priority
+                                          :delete-marker-replication? true)
+              (swap! state update :config-reloads (fnil inc 0))
+              (assoc op :type :ok :value {:rule-id rule-id :priority priority :reloaded? true})
+              (catch Throwable e
+                (write-err op e)))))
+
         :toggle-webhook-fault
         (if-let [ws (:webhook-sink @state)]
           (let [next-mode (rand-nth [:healthy :error-500 :blackhole-slow :healthy])]
@@ -626,9 +644,22 @@
                                                   (false? (:delete-marker? t))
                                                   (= (:sha256 m) (:sha256 t))))))
                                        matching-puts))
-                  deadline (+ (System/currentTimeMillis) 20000)]
+                  deadline (+ (System/currentTimeMillis) 20000)
+                  read-in-flight (fn []
+                                   (try
+                                     (let [r (admin/replication-mrf! {:http http
+                                                                      :endpoint endpoint
+                                                                      :bucket bucket
+                                                                      :aggregate? true
+                                                                      :access-key (:access-key test)
+                                                                      :secret-key (:secret-key test)
+                                                                      :timeout-ms (:request-timeout-ms test 5000)})
+                                           counts (admin/parse-replication-mrf-counts r)]
+                                       (when (and (map? counts) (number? (:in-flight counts)))
+                                         (long (:in-flight counts))))
+                                     (catch Throwable _ nil)))]
               (try
-                (let [snapshot
+                (let [[snapshot in-flight]
                       (loop []
                         (let [vers (s3/list-versions! tc replication-target-bucket)
                               latest-dms (into #{} (comp (filter :latest?) (map :key)) (:delete-markers vers))
@@ -645,12 +676,15 @@
                                                [k {:sha256 (:sha256 obs)
                                                    :generation (parse-generation-from-body (:body obs))
                                                    :delete-marker? false
-                                                   :status (if (= "REPLICA" rstatus) :replica (keyword (str/lower-case (or rstatus "unknown"))))}]))))]
-                          (if (or (converged? snap)
+                                                   :status (if (= "REPLICA" rstatus) :replica (keyword (str/lower-case (or rstatus "unknown"))))}]))))
+                              inf (read-in-flight)]
+                          (if (or (and (converged? snap) (or (nil? inf) (zero? inf)))
                                   (> (System/currentTimeMillis) deadline))
-                            snap
+                            [snap inf]
                             (do (Thread/sleep 500) (recur)))))]
-                  (assoc op :type :ok :value snapshot))
+                  (cond-> (assoc op :type :ok :value snapshot
+                                 :config-reloads (long (:config-reloads @state 0)))
+                    (number? in-flight) (assoc :in-flight in-flight)))
                 (catch Throwable e (read-err op e))
                 (finally (s3/close-client! tc))))))
 
@@ -810,7 +844,15 @@
                     :value {:key k :generation i :body (str "repl-body-" i) :matches-rule? matching?}}))
                (fn [_ _]
                  {:type :invoke :f :source-delete-marker
-                  :value {:key (str "prod/repl-" (rand-int 5)) :matches-rule? true}})])
+                  :value {:key (str "prod/repl-" (rand-int 5)) :matches-rule? true}})
+               (fn [_ _]
+                 {:type :invoke :f :source-delete-marker
+                  :value {:key (str "prod/repl-" (rand-int 5)) :matches-rule? true}})
+               (fn [_ _]
+                 (let [i (swap! n inc)]
+                   {:type :invoke :f :reload-replication-config
+                    :value {:priority (if (even? i) 1 2)
+                            :rule-id (if (even? i) "jepsen-repl" "jepsen-repl-churn")}}))])
      (echeck/bucket-replication-checker)
      :final-op :target-snapshot)))
 

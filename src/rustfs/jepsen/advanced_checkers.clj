@@ -1,6 +1,6 @@
 (ns rustfs.jepsen.advanced-checkers
-  "Dedicated Jepsen checkers for the 10 advanced chaos & upgrade workloads:
-    1. rolling-upgrade-rollback-checker      (#6747, #5922, #8003, #9815)
+  "Dedicated Jepsen checkers for the 11 advanced chaos & upgrade workloads:
+    1. rolling-upgrade-rollback-checker      (#6747, #5922, #8003, #9815, #9892)
     2. cross-pool-lock-and-dual-commit-checker (#9081)
     3. ec1-rejoin-and-double-fault-checker   (#9480, #8953, #9474, #9815)
     4. donor-shard-provenance-checker
@@ -10,6 +10,7 @@
     8. versioned-site-repl-bulk-purge-checker (#9068, #9670)
     9. worm-adversarial-chaos-checker
    10. fresh-cluster-mrf-no-legacy-storm-checker (#9810, #9790)
+   11. bulk-delete-windowed-s3c1307-checker  (#9707, #9893, #9892-B4)
 
   Every checker fails closed (`:valid? false`) on any observed invariant
   violation and returns `:valid? :unknown` (never a vacuous `true`) whenever
@@ -116,15 +117,83 @@
                              (not= 200 cluster-status))]
               {:type :cluster-health-not-200-with-quorum
                :endpoint endpoint :status cluster-status :index (:index op)})
+            ovr-tag-completed (completed-ops history :upgrade-overwrite-and-tag)
+            ovr-tag-ok (ok-ops history :upgrade-overwrite-and-tag)
+            ovr-tag-errors
+            (concat
+             (for [op ovr-tag-completed
+                   :when (http-503? op)]
+               {:type :mixed-version-overwrite-tag-503
+                :index (:index op)
+                :key (get-in op [:value :key])
+                :error (:error op)})
+             (for [op ovr-tag-ok
+                   :let [{:keys [key expected-sha256 actual-sha256 stale-sha256 stale-rollback?
+                                 expected-tag-count get-tag-count head-tag-count
+                                 expected-tags actual-tags]} (:value op)]
+                   err (cond-> []
+                         (or (true? stale-rollback?)
+                             (and stale-sha256 actual-sha256
+                                  (not= stale-sha256 expected-sha256)
+                                  (= actual-sha256 stale-sha256)))
+                         (conj {:type :upgrade-overwrite-undo-stale-rollback
+                                :index (:index op) :key key
+                                :expected expected-sha256 :stale stale-sha256 :actual actual-sha256})
+
+                         (and expected-sha256 actual-sha256 (not= expected-sha256 actual-sha256)
+                              (not= actual-sha256 stale-sha256))
+                         (conj {:type :upgrade-overwrite-payload-mismatch
+                                :index (:index op) :key key
+                                :expected expected-sha256 :actual actual-sha256})
+
+                         (and (number? expected-tag-count) (not= expected-tag-count get-tag-count))
+                         (conj {:type :upgrade-get-tag-count-mismatch
+                                :index (:index op) :key key
+                                :expected expected-tag-count :actual get-tag-count})
+
+                         (and (number? expected-tag-count) (not= expected-tag-count head-tag-count))
+                         (conj {:type :upgrade-head-tag-count-mismatch
+                                :index (:index op) :key key
+                                :expected expected-tag-count :actual head-tag-count})
+
+                         (and (map? expected-tags) (map? actual-tags) (not= expected-tags actual-tags))
+                         (conj {:type :upgrade-tags-mismatch
+                                :index (:index op) :key key
+                                :expected expected-tags :actual actual-tags}))]
+               err))
             verifies (ok-ops history :upgrade-final-verify)
             final-errors
             (concat
              (for [op verifies
-                   :let [{:keys [endpoint objects cluster-health-status]} (:value op)]
+                   :let [{:keys [endpoint objects tagged-objects cluster-health-status]} (:value op)]
                    err (concat
                         (when (and (some? cluster-health-status) (not= 200 cluster-health-status))
                           [{:type :cluster-health-not-200-with-quorum
                             :endpoint endpoint :status cluster-health-status}])
+                        (for [[k tobj] (or tagged-objects {})
+                              :let [{:keys [found? sha256 expected-sha256
+                                            expected-tag-count get-tag-count head-tag-count
+                                            expected-tags actual-tags]} tobj]
+                              e (cond-> []
+                                  (not found?)
+                                  (conj {:type :upgrade-tagged-object-lost :endpoint endpoint :key k})
+
+                                  (and found? expected-sha256 (not= expected-sha256 sha256))
+                                  (conj {:type :upgrade-overwrite-payload-mismatch
+                                         :endpoint endpoint :key k :expected expected-sha256 :actual sha256})
+
+                                  (and found? (number? expected-tag-count) (not= expected-tag-count get-tag-count))
+                                  (conj {:type :upgrade-get-tag-count-mismatch
+                                         :endpoint endpoint :key k :expected expected-tag-count :actual get-tag-count})
+
+                                  (and found? (number? expected-tag-count) (not= expected-tag-count head-tag-count))
+                                  (conj {:type :upgrade-head-tag-count-mismatch
+                                         :endpoint endpoint :key k :expected expected-tag-count :actual head-tag-count})
+
+                                  (and found? (map? expected-tags) (map? actual-tags) (not= expected-tags actual-tags))
+                                  (conj {:type :upgrade-tags-mismatch
+                                         :endpoint endpoint :key k :expected expected-tags :actual actual-tags}))]
+                          e)
                         (for [[k intervals] by-key
                               :let [{:keys [acked candidates]} (rcheck/terminal-candidates intervals)
                                     put-cands (filter #(= :upgrade-put (:f %)) candidates)
@@ -147,15 +216,20 @@
                           e))]
                err)
              (when (> (count verifies) 1)
-               (let [obs (mapv #(get-in % [:value :objects]) verifies)]
-                 (when-not (apply = obs)
-                   [{:type :upgrade-cross-node-divergence
-                     :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}]))))
+               (let [obs (mapv #(get-in % [:value :objects]) verifies)
+                     tagged-obs (keep #(get-in % [:value :tagged-objects]) verifies)]
+                 (concat
+                  (when-not (apply = obs)
+                    [{:type :upgrade-cross-node-divergence
+                      :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}])
+                  (when (and (> (count tagged-obs) 1) (not (apply = tagged-obs)))
+                    [{:type :upgrade-tagged-cross-node-divergence
+                      :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}])))))
             upgrade-observed? (or (seq upgrade-ops)
                                   (some #(true? (get-in % [:value :upgrade-observed?])) verifies))
             rollback-observed? (or (seq rollback-ops)
                                    (some #(true? (get-in % [:value :rollback-observed?])) verifies))
-            errors (vec (concat get-503-errors mid-read-errors health-errors final-errors))]
+            errors (vec (concat get-503-errors mid-read-errors health-errors ovr-tag-errors final-errors))]
         {:valid? (cond
                    (seq errors) false
                    (or (not upgrade-observed?)
@@ -167,6 +241,7 @@
          :upgrade-transitions (count upgrade-ops)
          :rollback-transitions (count rollback-ops)
          :ok-puts (count ok-puts)
+         :overwrite-tag-probes (count ovr-tag-ok)
          :health-probes (count health-probes)
          :verified-endpoints (count verifies)
          :errors errors}))))
@@ -834,4 +909,263 @@
                    :else true)
          :held-unverified-legacy held
          :scanner-cycles-completed? cycles-ok?
+         :errors errors}))))
+
+;; ---------------------------------------------------------------------------
+;; 11. Windowed Bulk Delete S3C-1307 & Precondition Preservation Checker
+;;     (#9707, #9893, #9892-B4)
+;; ---------------------------------------------------------------------------
+
+(def ^:private s3c1307-deadline-ms 10000.0)
+
+(defn- normalize-inventory-map
+  "Normalize `{bucket {:versions [...] :delete-markers [...]}}` to comparable sets."
+  [inventories]
+  (into {}
+        (for [[b {:keys [versions delete-markers]}] (or inventories {})]
+          [b {:versions (set (map #(select-keys % [:key :version-id :latest?]) (or versions [])))
+              :delete-markers (set (map #(select-keys % [:key :version-id :latest?]) (or delete-markers [])))}])))
+
+(defn- timeout-or-deadline-error?
+  [op]
+  (let [v (:value op)
+        lat (when (map? v) (:latency-ms v))
+        err (:error op)
+        msg (str (when (sequential? err) (last err)) " " (when (map? v) (:error v)))]
+    (or (and (number? lat) (>= (double lat) s3c1307-deadline-ms))
+        (and (#{:fail :info} (:type op))
+             (or (true? (:timed-out? v))
+                 (re-find #"(?i)timeout|timed out|deadline|SocketTimeout|ApiCallTimeout" msg))))))
+
+(defn bulk-delete-windowed-s3c1307-checker
+  "Verifies PRs `#9707`, `#9893`, and `#9892-B4` windowed `DeleteObjects` invariants:
+    1. Every 32-key and 128-key `S3C-1307` `DeleteObjects` completes in `< 10,000 ms`
+       (under `maxAttempts=1` 10s read deadline).
+    2. Zero HTTP 503 responses on overlapping concurrent PUTs (hot & tail keys).
+    3. All 16 repeated hot-key rows share a single committed delete-marker ID that is
+       listed on every cluster node after restart.
+    4. `Suspended` versioning cleanly replaces older `null` delete markers, preserves
+       overlapping PUT `null` data slots, and handles `dir/` + `dir/?versionId=null`.
+    5. Duplicate `[valid If-Match, stale If-Match]` batches (in BOTH orders) return
+       per-row `Deleted` for the valid row and `PreconditionFailed` for the stale row.
+    6. Degraded WORM batch deletes preserve `:code \"AccessDenied\"` (NEVER
+       `ServiceUnavailable`, `ErasureWriteQuorum`, or accidental deletion).
+    7. Post-restart `ListObjectVersions` inventories match across all nodes and
+       `/rustfs/admin/v3/top/locks` reports 0 leaked locks."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [batch-completed (completed-ops history :s3c1307-batch-delete)
+            batch-ok (ok-ops history :s3c1307-batch-delete)
+            multipool-completed (completed-ops history :s3c1307-multipool-batch)
+            overlap-puts (completed-ops history :s3c1307-overlap-put)
+            cond-ops (completed-ops history :s3c1307-conditional-pair)
+            cond-ok (ok-ops history :s3c1307-conditional-pair)
+            worm-ops (completed-ops history :s3c1307-degraded-worm-delete)
+            verifies (ok-ops history :s3c1307-final-verify)
+            ;; Track expected hot-key markers committed by successful batches
+            expected-hot-markers
+            (vec
+             (for [op batch-ok
+                   :let [{:keys [bucket mode hot-key hot-key-slots deleted]} (:value op)
+                         slots (or hot-key-slots
+                                   (filter #(= hot-key (:key %)) (or deleted [])))
+                         mids (distinct (map #(or (:delete-marker-version-id %)
+                                                  (when (= :suspended mode) "null"))
+                                             slots))]
+                   :when (and bucket hot-key (= 1 (count mids)) (not (str/blank? (str (first mids)))))]
+               {:bucket bucket :mode mode :key hot-key :marker-id (first mids) :index (:index op)}))
+
+            batch-errors
+            (for [op batch-completed
+                  :let [{:keys [batch-size mode latency-ms overlap-put-503-count
+                                hot-key hot-key-slot-count hot-key-slots deleted errors
+                                suspended-older-null-replaced? suspended-overlap-null-slot-ok?
+                                dir-null-pair-ok?] :as v} (:value op)
+                        ok? (= :ok (:type op))
+                        slots (or hot-key-slots
+                                  (when hot-key (filter #(= hot-key (:key %)) (or deleted []))))
+                        expected-slot-cnt (long (or hot-key-slot-count 16))
+                        slot-mids (when (seq slots)
+                                    (distinct (map #(or (:delete-marker-version-id %)
+                                                        (when (= :suspended mode) "null"))
+                                                   slots)))]
+                  err (cond-> []
+                        (timeout-or-deadline-error? op)
+                        (conj {:type :s3c1307-delete-deadline-exceeded
+                               :index (:index op) :batch-size batch-size :mode mode
+                               :latency-ms latency-ms :error (:error op)})
+
+                        (and (not ok?) (not (timeout-or-deadline-error? op)))
+                        (conj {:type :s3c1307-batch-delete-failed
+                               :index (:index op) :batch-size batch-size :mode mode
+                               :error (:error op)})
+
+                        (and (number? overlap-put-503-count) (pos? overlap-put-503-count))
+                        (conj {:type :s3c1307-overlapping-put-503
+                               :index (:index op) :batch-size batch-size :mode mode
+                               :count overlap-put-503-count})
+
+                        (and ok? hot-key (not= expected-slot-cnt (count slots)))
+                        (conj {:type :s3c1307-hot-key-slot-count-mismatch
+                               :index (:index op) :hot-key hot-key
+                               :expected expected-slot-cnt :actual (count slots)})
+
+                        (and ok? hot-key (seq slots)
+                             (or (not= 1 (count slot-mids))
+                                 (str/blank? (str (first slot-mids)))))
+                        (conj {:type :s3c1307-hot-key-marker-divergence
+                               :index (:index op) :hot-key hot-key :mode mode
+                               :marker-ids (vec slot-mids)})
+
+                        (and ok? (seq errors))
+                        (conj {:type :s3c1307-batch-unexpected-errors
+                               :index (:index op) :batch-size batch-size :mode mode
+                               :errors (vec (take 8 errors))})
+
+                        (and ok? (= :suspended mode) (false? suspended-older-null-replaced?))
+                        (conj {:type :s3c1307-suspended-older-null-not-replaced
+                               :index (:index op) :batch-size batch-size})
+
+                        (and ok? (= :suspended mode) (false? suspended-overlap-null-slot-ok?))
+                        (conj {:type :s3c1307-suspended-null-data-slot-corrupted
+                               :index (:index op) :batch-size batch-size})
+
+                        (and ok? (false? dir-null-pair-ok?))
+                        (conj {:type :s3c1307-dir-null-pair-failed
+                               :index (:index op) :mode mode}))]
+              err)
+
+            multipool-errors
+            (for [op multipool-completed
+                  :let [{:keys [latency-ms errors explicit-version-ok? unversioned-ok?]} (:value op)]
+                  err (cond-> []
+                        (timeout-or-deadline-error? op)
+                        (conj {:type :s3c1307-delete-deadline-exceeded
+                               :index (:index op) :op :multipool :latency-ms latency-ms :error (:error op)})
+
+                        (or (not= :ok (:type op))
+                            (seq errors)
+                            (false? explicit-version-ok?)
+                            (false? unversioned-ok?))
+                        (conj {:type :s3c1307-multipool-batch-failed
+                               :index (:index op) :errors (vec (take 8 (or errors [])))
+                               :explicit-version-ok? explicit-version-ok?
+                               :unversioned-ok? unversioned-ok?
+                               :error (:error op)}))]
+              err)
+
+            overlap-put-errors
+            (for [op overlap-puts
+                  :when (http-503? op)]
+              {:type :s3c1307-overlapping-put-503
+               :index (:index op)
+               :key (get-in op [:value :key])
+               :error (:error op)})
+
+            cond-errors
+            (for [op cond-ops
+                  :let [{:keys [order key deleted errors latency-ms
+                                valid-deleted? stale-precondition-failed?]} (:value op)
+                        ok? (= :ok (:type op))
+                        del-cnt (count (or deleted []))
+                        precond-err? (or (true? stale-precondition-failed?)
+                                         (some #(= "PreconditionFailed" (:code %)) (or errors [])))
+                        val-del? (if (boolean? valid-deleted?) valid-deleted? (= 1 del-cnt))]
+                  err (cond-> []
+                        (timeout-or-deadline-error? op)
+                        (conj {:type :s3c1307-delete-deadline-exceeded
+                               :index (:index op) :op :conditional-pair :order order :latency-ms latency-ms})
+
+                        (or (not ok?)
+                            (not val-del?)
+                            (not precond-err?)
+                            (not= 1 del-cnt)
+                            (not= 1 (count (or errors []))))
+                        (conj {:type :s3c1307-conditional-row-precondition-violated
+                               :index (:index op) :order order :key key
+                               :deleted deleted :errors errors :error (:error op)}))]
+              err)
+
+            worm-errors
+            (for [op worm-ops
+                  :let [{:keys [key worm-deleted? worm-error-code deleted errors]} (:value op)
+                        ok? (= :ok (:type op))
+                        top-code (error-code-str op)
+                        actual-deleted? (or (true? worm-deleted?)
+                                            (boolean (some #(= key (:key %)) (or deleted []))))
+                        actual-code (or worm-error-code
+                                        (:code (first (filter #(= key (:key %)) (or errors []))))
+                                        top-code)]
+                  err (cond-> []
+                        actual-deleted?
+                        (conj {:type :s3c1307-worm-deleted-in-batch
+                               :index (:index op) :key key})
+
+                        (or (not ok?)
+                            (http-503? op)
+                            (http-500? op)
+                            (contains? #{"ServiceUnavailable" "ErasureWriteQuorum"} actual-code)
+                            (not= "AccessDenied" actual-code))
+                        (conj {:type :s3c1307-degraded-worm-error-masked
+                               :index (:index op) :key key
+                               :expected-code "AccessDenied"
+                               :actual-code actual-code
+                               :error (:error op)}))]
+              err)
+
+            locks-checked? (boolean (and (seq verifies)
+                                         (every? #(true? (get-in % [:value :top-locks-checked?])) verifies)))
+            final-errors
+            (concat
+             (for [op verifies
+                   :let [{:keys [endpoint inventories leaked-locks worm-checks]} (:value op)
+                         norm-inv (normalize-inventory-map inventories)]
+                   err (concat
+                        (when (seq leaked-locks)
+                          [{:type :s3c1307-leaked-locks-after-bulk-delete
+                            :endpoint endpoint :count (count leaked-locks)
+                            :locks (vec (take 8 leaked-locks))}])
+                        (for [{:keys [bucket key marker-id]} expected-hot-markers
+                              :let [dms (get-in norm-inv [bucket :delete-markers] #{})
+                                    found-marker? (some #(and (= key (:key %))
+                                                              (= marker-id (:version-id %)))
+                                                        dms)]
+                              :when (and (contains? norm-inv bucket) (not found-marker?))]
+                          {:type :s3c1307-hot-key-marker-missing-on-node
+                           :endpoint endpoint :bucket bucket :key key :expected-marker-id marker-id})
+                        (for [wc (or worm-checks [])
+                              :when (or (not (:found? wc)) (false? (:sha-ok? wc)))]
+                          {:type :s3c1307-worm-object-lost-or-corrupt
+                           :endpoint endpoint :key (:key wc) :details wc}))]
+               err)
+             (when (> (count verifies) 1)
+               (let [invs (mapv #(normalize-inventory-map (get-in % [:value :inventories])) verifies)]
+                 (when-not (apply = invs)
+                   [{:type :s3c1307-cross-node-inventory-divergence
+                     :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}]))))
+
+            batch-sizes-seen (set (keep #(get-in % [:value :batch-size]) batch-ok))
+            modes-seen (set (keep #(get-in % [:value :mode]) batch-ok))
+            cond-orders-seen (set (keep #(get-in % [:value :order]) cond-ok))
+            errors (vec (concat batch-errors multipool-errors overlap-put-errors
+                                cond-errors worm-errors final-errors))]
+        {:valid? (cond
+                   (seq errors) false
+                   (or (not (contains? batch-sizes-seen 32))
+                       (not (contains? batch-sizes-seen 128))
+                       (not (contains? modes-seen :enabled))
+                       (not (contains? modes-seen :suspended))
+                       (not (contains? cond-orders-seen :valid-first))
+                       (not (contains? cond-orders-seen :stale-first))
+                       (empty? worm-ops)
+                       (empty? verifies)
+                       (not locks-checked?)) :unknown
+                   :else true)
+         :batch-sizes-verified (vec (sort batch-sizes-seen))
+         :versioning-modes-verified (vec (sort modes-seen))
+         :conditional-orders-verified (vec (sort cond-orders-seen))
+         :worm-probes (count worm-ops)
+         :verified-endpoints (count verifies)
+         :top-locks-checked? locks-checked?
          :errors errors}))))

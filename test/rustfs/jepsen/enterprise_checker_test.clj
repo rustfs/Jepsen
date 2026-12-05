@@ -18,15 +18,15 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 54 (count workloads/workloads)))
+  (is (= 56 (count workloads/workloads)))
   (is (= 5 (count workloads/core-workloads)))
-  (is (= 6 (count workloads/storage-workloads)))
+  (is (= 7 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
   (is (= 9 (count workloads/scanner-workloads)))
   (is (contains? workloads/scanner-full-workloads :scanner-all-responsibilities))
   (is (contains? workloads/scanner-full-workloads :scanner-foreground-sla))
   (is (= 2 (count workloads/composite-workloads)))
-  (is (= 10 (count workloads/advanced-workloads)))
+  (is (= 11 (count workloads/advanced-workloads)))
   (is (= 1 (count workloads/upgrade-workloads)))
   (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
   (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))
@@ -537,11 +537,23 @@
                                {:process 0 :type :ok :f :source-delete-marker :value {:key "prod/a" :matches-rule? true}}
                                {:process 1 :type :ok :f :target-snapshot :value {"prod/a" {:delete-marker? true :status :replica}}}])
           missing-dm (mk-history [{:process 0 :type :ok :f :source-delete-marker :value {:key "prod/a" :matches-rule? true}}
-                                  {:process 1 :type :ok :f :target-snapshot :value {"prod/a" {:delete-marker? false :status :replica}}}])]
+                                  {:process 1 :type :ok :f :target-snapshot :value {"prod/a" {:delete-marker? false :status :replica}}}])
+          reload-churn-ok (mk-history [{:process 0 :type :ok :f :source-put :value {:key "prod/a" :generation 1 :sha256 "h1" :matches-rule? true}}
+                                       {:process 1 :type :ok :f :reload-replication-config :value {:rule-id "jepsen-repl-churn" :priority 2 :reloaded? true}}
+                                       {:process 0 :type :ok :f :source-delete-marker :value {:key "prod/a" :matches-rule? true}}
+                                       {:process 0 :type :ok :f :source-delete-marker :value {:key "prod/a" :matches-rule? true}}
+                                       {:process 1 :type :ok :f :target-snapshot :in-flight 0 :config-reloads 1
+                                        :value {"prod/a" {:delete-marker? true :status :replica}}}])
+          reload-leaked (assoc-in (vec reload-churn-ok) [4 :in-flight] 2)
+          reload-unobserved (update (vec reload-churn-ok) 4 dissoc :in-flight)]
       (is (= :unknown (:valid? (checker/check chk nil empty-repl {}))))
       (is (= :unknown (:valid? (checker/check nchk nil empty-notif {}))))
       (is (true? (:valid? (checker/check chk nil ok-hist {}))))
-      (is (false? (:valid? (checker/check chk nil missing-dm {}))))))
+      (is (false? (:valid? (checker/check chk nil missing-dm {}))))
+      (is (true? (:valid? (checker/check chk nil reload-churn-ok {}))))
+      (is (= :replication-in-flight-nonzero
+             (-> (checker/check chk nil (mk-history reload-leaked) {}) :errors first :type)))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history reload-unobserved) {}))))))
 
   (testing "EnterpriseS3Client setup! and teardown! execute once across concurrent workers"
     (let [opts {:nodes ["n1"] :bucket "once-bkt" :s3-port 9000}

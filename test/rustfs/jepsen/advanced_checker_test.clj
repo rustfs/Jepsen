@@ -1,14 +1,18 @@
 (ns rustfs.jepsen.advanced-checker-test
   "Positive (PASS), negative (FAIL), and anti-vacuous (:unknown) unit tests
-  for all 10 advanced chaos & upgrade checkers, workload registries, suites,
+  for all 11 advanced chaos & upgrade checkers, workload registries, suites,
   and new admin helpers."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.tools.cli :as tools-cli]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-checkers :as ac]
             [rustfs.jepsen.advanced-workloads :as aw]
             [rustfs.jepsen.core :as core]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as workloads]))
 
@@ -16,7 +20,7 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest advanced-registry-and-suites-test
-  (is (= 10 (count aw/advanced-workloads)))
+  (is (= 11 (count aw/advanced-workloads)))
   (is (= 1 (count aw/upgrade-workloads)))
   (is (= #{:rolling-upgrade-rollback
            :cross-pool-lock-and-dual-commit
@@ -27,18 +31,29 @@
            :s3-tables-rename-chaos
            :versioned-site-repl-bulk-purge
            :worm-adversarial-chaos
-           :fresh-cluster-mrf-no-legacy-storm}
+           :fresh-cluster-mrf-no-legacy-storm
+           :bulk-delete-windowed-s3c1307}
          (set (keys aw/advanced-workloads))))
   (doseq [k (keys aw/advanced-workloads)]
-    (is (contains? workloads/workloads k)))
+    (is (contains? workloads/workloads k))
+    (is (contains? core/cli-workloads k)))
   (let [base-opts {:topology :3x1 :nodes topo/default-jepsen-nodes :host-template "n%d"
                    :pools 1 :rate 10 :time-limit 10 :faults #{:partition}
                    :bucket "test-bkt" :s3-port 9000 :access-key "k" :secret-key "s"}]
     (is (= 1 (count (core/all-tests (assoc base-opts :suite :upgrade)))))
-    (is (= 10 (count (core/all-tests (assoc base-opts :suite :advanced)))))
+    (is (= 11 (count (core/all-tests (assoc base-opts :suite :advanced)))))
+    (is (some #{:bulk-delete-windowed-s3c1307} (core/suite-workloads :advanced)))
+    (is (some #{:unversioned-overwrite-recovery} (core/suite-workloads :storage)))
     (is (= (set (keys workloads/workloads)) (set (map :workload (core/all-tests (assoc base-opts :suite :all))))))
     (is (= #{:encrypted-version-history :encrypted-tier-history :oidc-jwks-rotation}
-           (set (map :workload (core/all-tests (assoc base-opts :suite :identity-encryption))))))))
+           (set (map :workload (core/all-tests (assoc base-opts :suite :identity-encryption))))))
+    (testing "bulk-delete-windowed-s3c1307 instantiates cleanly on single-pool and multi-pool (--pools 2)"
+      (let [t1 (core/rustfs-test (assoc base-opts :workload :bulk-delete-windowed-s3c1307 :topology :4x4 :pools 1))
+            t2 (core/rustfs-test (assoc base-opts :workload :bulk-delete-windowed-s3c1307 :topology :3x2 :pools 2))]
+        (is (= "rustfs-4x4-bulk-delete-windowed-s3c1307" (:name t1)))
+        (is (= 4 (count (:nodes t1))))
+        (is (= "rustfs-3x2-bulk-delete-windowed-s3c1307" (:name t2)))
+        (is (= 6 (count (:nodes t2))))))))
 
 (deftest extract-held-unverified-legacy-count-test
   (testing "returns nil on non-2xx or unrelated payloads (anti-vacuous)"
@@ -87,7 +102,40 @@
             corrupt (assoc-in base [7 :value :objects "upg-k-0" :sha256] "corrupt")]
         (is (= :mixed-version-get-503 (-> (checker/check chk nil (mk-history get-503) {}) :errors first :type)))
         (is (= :cluster-health-not-200-with-quorum (-> (checker/check chk nil (mk-history bad-health) {}) :errors first :type)))
-        (is (= :upgrade-payload-corrupted (-> (checker/check chk nil (mk-history corrupt) {}) :errors first :type)))))))
+        (is (= :upgrade-payload-corrupted (-> (checker/check chk nil (mk-history corrupt) {}) :errors first :type)))))
+    (testing "PASS & FAIL on :upgrade-overwrite-and-tag mixed-version undo safety and :tag-count survival (#9892)"
+      (let [ovr-ok {:process 1 :type :ok :f :upgrade-overwrite-and-tag
+                    :value {:key "upg-ovr-tag-0"
+                            :stale-sha256 "sha-v1"
+                            :expected-sha256 "sha-v2"
+                            :actual-sha256 "sha-v2"
+                            :stale-rollback? false
+                            :expected-tag-count 3
+                            :get-tag-count 3
+                            :head-tag-count 3
+                            :expected-tags {"a" "1" "b" "2" "c" "3"}
+                            :actual-tags {"a" "1" "b" "2" "c" "3"}}}
+            tagged-final {"upg-ovr-tag-0" {:found? true :sha256 "sha-v2" :expected-sha256 "sha-v2"
+                                           :expected-tag-count 3 :get-tag-count 3 :head-tag-count 3
+                                           :expected-tags {"a" "1" "b" "2" "c" "3"}
+                                           :actual-tags {"a" "1" "b" "2" "c" "3"}}}
+            with-ovr (-> base
+                         (assoc-in [7 :value :tagged-objects] tagged-final)
+                         (assoc-in [8 :value :tagged-objects] tagged-final)
+                         (conj ovr-ok))
+            stale-rollback (conj base (assoc-in ovr-ok [:value :actual-sha256] "sha-v1"))
+            get-tag-lost (conj base (assoc-in ovr-ok [:value :get-tag-count] 0))
+            head-tag-lost (conj base (assoc-in ovr-ok [:value :head-tag-count] nil))
+            post-restart-tag-lost (assoc-in with-ovr [7 :value :tagged-objects "upg-ovr-tag-0" :get-tag-count] 0)]
+        (is (true? (:valid? (checker/check chk nil (mk-history with-ovr) {}))))
+        (is (= :upgrade-overwrite-undo-stale-rollback
+               (-> (checker/check chk nil (mk-history stale-rollback) {}) :errors first :type)))
+        (is (= :upgrade-get-tag-count-mismatch
+               (-> (checker/check chk nil (mk-history get-tag-lost) {}) :errors first :type)))
+        (is (= :upgrade-head-tag-count-mismatch
+               (-> (checker/check chk nil (mk-history head-tag-lost) {}) :errors first :type)))
+        (is (= :upgrade-get-tag-count-mismatch
+               (-> (checker/check chk nil (mk-history post-restart-tag-lost) {}) :errors first :type)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. :cross-pool-lock-and-dual-commit
@@ -411,3 +459,239 @@
                (-> (checker/check chk nil (mk-history stalled) {}) :errors first :type)))
         (is (= :usage-bkp-retry-bucket-storm
                (-> (checker/check chk nil (mk-history retry-storm) {}) :errors first :type)))))))
+
+;; ---------------------------------------------------------------------------
+;; 11. :bulk-delete-windowed-s3c1307 (#9707, #9893, #9892-B4)
+;; ---------------------------------------------------------------------------
+
+(deftest bulk-delete-windowed-s3c1307-checker-test
+  (let [chk (ac/bulk-delete-windowed-s3c1307-checker)
+        mk-slots (fn [k mid]
+                   (vec (repeat 16 {:key k :delete-marker? true :delete-marker-version-id mid})))
+        base [{:process 0 :type :ok :f :s3c1307-batch-delete
+               :value {:bucket "b-en" :batch-size 32 :mode :enabled :latency-ms 1250.4
+                       :hot-key "b32-en-hot/k-000" :hot-key-slot-count 16
+                       :hot-key-slots (mk-slots "b32-en-hot/k-000" "dm-en-32")
+                       :errors [] :overlap-put-503-count 0}}
+              {:process 0 :type :ok :f :s3c1307-batch-delete
+               :value {:bucket "b-en" :batch-size 128 :mode :enabled :latency-ms 3920.1
+                       :hot-key "b128-en-hot/k-000" :hot-key-slot-count 16
+                       :hot-key-slots (mk-slots "b128-en-hot/k-000" "dm-en-128")
+                       :errors [] :overlap-put-503-count 0}}
+              {:process 1 :type :ok :f :s3c1307-batch-delete
+               :value {:bucket "b-susp" :batch-size 32 :mode :suspended :latency-ms 980.0
+                       :hot-key "b32-susp-hot/k-000" :hot-key-slot-count 16
+                       :hot-key-slots (mk-slots "b32-susp-hot/k-000" "null")
+                       :errors [] :overlap-put-503-count 0
+                       :suspended-older-null-replaced? true
+                       :suspended-overlap-null-slot-ok? true
+                       :dir-null-pair-ok? true}}
+              {:process 1 :type :ok :f :s3c1307-batch-delete
+               :value {:bucket "b-susp" :batch-size 128 :mode :suspended :latency-ms 4410.5
+                       :hot-key "b128-susp-hot/k-000" :hot-key-slot-count 16
+                       :hot-key-slots (mk-slots "b128-susp-hot/k-000" "null")
+                       :errors [] :overlap-put-503-count 0
+                       :suspended-older-null-replaced? true
+                       :suspended-overlap-null-slot-ok? true
+                       :dir-null-pair-ok? true}}
+              {:process 2 :type :ok :f :s3c1307-multipool-batch
+               :value {:pools 2 :latency-ms 1500.0 :unversioned-ok? true :explicit-version-ok? true :errors []}}
+              {:process 2 :type :ok :f :s3c1307-overlap-put
+               :value {:bucket "b-en" :key "b128-en-hot/k-000" :version-id "v-overlap-1"}}
+              {:process 2 :type :ok :f :s3c1307-conditional-pair
+               :value {:order :valid-first :key "cond-1" :latency-ms 210.0
+                       :deleted [{:key "cond-1"}]
+                       :errors [{:key "cond-1" :code "PreconditionFailed"}]
+                       :valid-deleted? true :stale-precondition-failed? true}}
+              {:process 2 :type :ok :f :s3c1307-conditional-pair
+               :value {:order :stale-first :key "cond-2" :latency-ms 220.0
+                       :deleted [{:key "cond-2"}]
+                       :errors [{:key "cond-2" :code "PreconditionFailed"}]
+                       :valid-deleted? true :stale-precondition-failed? true}}
+              {:process 3 :type :ok :f :s3c1307-degraded-worm-delete
+               :value {:key "s3c-worm-locked-0" :degraded? true :rq 2 :wq 3 :online-drives 2
+                       :worm-deleted? false :worm-error-code "AccessDenied"
+                       :deleted [] :errors [{:key "s3c-worm-locked-0" :code "AccessDenied"}]}}
+              {:process 0 :type :ok :f :s3c1307-final-verify
+               :value {:endpoint "http://n1:9000"
+                       :top-locks-checked? true
+                       :leaked-locks []
+                       :worm-checks [{:key "s3c-worm-locked-0" :found? true :sha-ok? true}]
+                       :inventories {"b-en" {:versions [{:key "b128-en-hot/k-000" :version-id "v-overlap-1" :latest? true}]
+                                             :delete-markers [{:key "b32-en-hot/k-000" :version-id "dm-en-32" :latest? true}
+                                                              {:key "b128-en-hot/k-000" :version-id "dm-en-128" :latest? false}]}
+                                     "b-susp" {:versions []
+                                               :delete-markers [{:key "b32-susp-hot/k-000" :version-id "null" :latest? true}
+                                                                {:key "b128-susp-hot/k-000" :version-id "null" :latest? true}]}
+                                     "b-worm" {:versions [{:key "s3c-worm-locked-0" :version-id "wv1" :latest? true}]
+                                               :delete-markers []}}}}
+              {:process 1 :type :ok :f :s3c1307-final-verify
+               :value {:endpoint "http://n2:9000"
+                       :top-locks-checked? true
+                       :leaked-locks []
+                       :worm-checks [{:key "s3c-worm-locked-0" :found? true :sha-ok? true}]
+                       :inventories {"b-en" {:versions [{:key "b128-en-hot/k-000" :version-id "v-overlap-1" :latest? true}]
+                                             :delete-markers [{:key "b32-en-hot/k-000" :version-id "dm-en-32" :latest? true}
+                                                              {:key "b128-en-hot/k-000" :version-id "dm-en-128" :latest? false}]}
+                                     "b-susp" {:versions []
+                                               :delete-markers [{:key "b32-susp-hot/k-000" :version-id "null" :latest? true}
+                                                                {:key "b128-susp-hot/k-000" :version-id "null" :latest? true}]}
+                                     "b-worm" {:versions [{:key "s3c-worm-locked-0" :version-id "wv1" :latest? true}]
+                                               :delete-markers []}}}}]]
+    (testing "PASS when all S3C-1307, conditional, degraded WORM, inventory, and lock invariants hold"
+      (let [res (checker/check chk nil (mk-history base) {})]
+        (is (true? (:valid? res)))
+        (is (= [32 128] (:batch-sizes-verified res)))
+        (is (= [:enabled :suspended] (:versioning-modes-verified res)))
+        (is (= [:stale-first :valid-first] (:conditional-orders-verified res)))))
+
+    (testing ":unknown when required matrix coverage or /top/locks check is missing"
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (remove #(= 128 (get-in % [:value :batch-size])) base)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (remove #(= :suspended (get-in % [:value :mode])) base)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (remove #(= :stale-first (get-in % [:value :order])) base)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (remove #(= :s3c1307-degraded-worm-delete (:f %)) base)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in base [9 :value :top-locks-checked?] false)) {})))))
+
+    (testing "FAIL on deadline >= 10s, overlapping PUT 503, hot-key marker divergence, and missing marker on node"
+      (let [slow (assoc-in base [1 :value :latency-ms] 10050.0)
+            put-503-emb (assoc-in base [1 :value :overlap-put-503-count] 1)
+            put-503-op (conj base {:process 2 :type :fail :f :s3c1307-overlap-put
+                                   :value {:key "k" :status 503 :http-503? true}
+                                   :error [:indeterminate 503 "ServiceUnavailable" "busy"]})
+            slot-count-bad (assoc-in base [0 :value :hot-key-slots] (subvec (mk-slots "b32-en-hot/k-000" "dm-en-32") 0 15))
+            marker-diverge (assoc-in base [0 :value :hot-key-slots 7 :delete-marker-version-id] "dm-phantom")
+            marker-missing (assoc-in base [10 :value :inventories "b-en" :delete-markers]
+                                     [{:key "b32-en-hot/k-000" :version-id "dm-en-32" :latest? true}])]
+        (is (= :s3c1307-delete-deadline-exceeded (-> (checker/check chk nil (mk-history slow) {}) :errors first :type)))
+        (is (= :s3c1307-overlapping-put-503 (-> (checker/check chk nil (mk-history put-503-emb) {}) :errors first :type)))
+        (is (= :s3c1307-overlapping-put-503 (-> (checker/check chk nil (mk-history put-503-op) {}) :errors first :type)))
+        (is (= :s3c1307-hot-key-slot-count-mismatch (-> (checker/check chk nil (mk-history slot-count-bad) {}) :errors first :type)))
+        (is (= :s3c1307-hot-key-marker-divergence (-> (checker/check chk nil (mk-history marker-diverge) {}) :errors first :type)))
+        (is (some #(= :s3c1307-hot-key-marker-missing-on-node (:type %))
+                  (:errors (checker/check chk nil (mk-history marker-missing) {}))))))
+
+    (testing "FAIL on Suspended null regressions, conditional pair collapse, degraded WORM masking, divergence, and leaked locks"
+      (let [older-null-bad (assoc-in base [2 :value :suspended-older-null-replaced?] false)
+            null-slot-bad (assoc-in base [2 :value :suspended-overlap-null-slot-ok?] false)
+            dir-null-bad (assoc-in base [2 :value :dir-null-pair-ok?] false)
+            cond-collapsed (assoc-in base [7 :value] {:order :stale-first :key "cond-2" :latency-ms 100.0
+                                                      :deleted [{:key "cond-2"} {:key "cond-2"}] :errors []
+                                                      :valid-deleted? true :stale-precondition-failed? false})
+            worm-503 (assoc-in base [8 :value :worm-error-code] "ServiceUnavailable")
+            worm-quorum (assoc-in base [8 :value :worm-error-code] "ErasureWriteQuorum")
+            worm-deleted (assoc-in base [8 :value :worm-deleted?] true)
+            inv-diverge (assoc-in base [10 :value :inventories "b-worm" :versions] [])
+            leaked-locks (assoc-in base [9 :value :leaked-locks] [{"resource" "b-en/k" "type" "WRITE"}])]
+        (is (= :s3c1307-suspended-older-null-not-replaced (-> (checker/check chk nil (mk-history older-null-bad) {}) :errors first :type)))
+        (is (= :s3c1307-suspended-null-data-slot-corrupted (-> (checker/check chk nil (mk-history null-slot-bad) {}) :errors first :type)))
+        (is (= :s3c1307-dir-null-pair-failed (-> (checker/check chk nil (mk-history dir-null-bad) {}) :errors first :type)))
+        (is (= :s3c1307-conditional-row-precondition-violated (-> (checker/check chk nil (mk-history cond-collapsed) {}) :errors first :type)))
+        (is (= :s3c1307-degraded-worm-error-masked (-> (checker/check chk nil (mk-history worm-503) {}) :errors first :type)))
+        (is (= :s3c1307-degraded-worm-error-masked (-> (checker/check chk nil (mk-history worm-quorum) {}) :errors first :type)))
+        (is (= :s3c1307-worm-deleted-in-batch (-> (checker/check chk nil (mk-history worm-deleted) {}) :errors first :type)))
+        (is (= :s3c1307-cross-node-inventory-divergence (-> (checker/check chk nil (mk-history inv-diverge) {}) :errors first :type)))
+        (is (= :s3c1307-leaked-locks-after-bulk-delete (-> (checker/check chk nil (mk-history leaked-locks) {}) :errors first :type)))))))
+
+(deftest bulk-delete-windowed-s3c1307-client-shape-test
+  (testing "BulkDeleteWindowedS3C1307Client mixes lowercase/Uppercase/UTF-8/dir keys, 16x hot rows, dir/+null pair, and 10s deadline"
+    (let [wl (aw/bulk-delete-windowed-s3c1307-workload {:bucket "bkt"})
+          c (assoc (:client wl) :conn :mock-conn :http :mock-http :endpoint "http://n1:9000")
+          captured (atom nil)]
+      (with-redefs [s3/make-client (constantly :mock-c)
+                    s3/close-client! (constantly nil)
+                    s3/put-object! (fn [_ _ k _ & _] {:etag "e1" :version-id "null" :sha256 (s3/sha256-hex k)})
+                    s3/delete-object! (fn [_ _ _ & _] {:version-id "null" :delete-marker? true})
+                    s3/get-object! (fn [_ _ k & _] {:sha256 (s3/sha256-hex k) :etag "e1" :bytes (.getBytes "ok")})
+                    s3/list-versions! (fn [_ _ & {:keys [prefix]}]
+                                        {:versions []
+                                         :delete-markers [{:key prefix :version-id "null" :latest? true}]})
+                    s3/delete-objects! (fn [_ _ objects & {:keys [timeout-ms]}]
+                                         (reset! captured {:objects objects :timeout-ms timeout-ms})
+                                         {:deleted (mapv (fn [{:keys [key version-id]}]
+                                                           {:key key :version-id version-id
+                                                            :delete-marker? true
+                                                            :delete-marker-version-id "null"})
+                                                         objects)
+                                          :errors []})]
+        (let [op (client/invoke! c {:nodes ["n1"] :s3-port 9000 :pools 2}
+                                 {:type :invoke :f :s3c1307-batch-delete
+                                  :value {:batch-size 32 :mode :suspended :seq-id 1}})
+              objs (:objects @captured)
+              ks (map :key objs)]
+          (is (= :ok (:type op)))
+          (is (= 10000 (:timeout-ms @captured)))
+          (is (= 16 (count (filter #(= "b32-suspended-1-hot/k-000" %) ks))))
+          (is (some #(str/includes? % "-lower/k-") ks))
+          (is (some #(str/includes? % "-Upper/K-") ks))
+          (is (some #(str/includes? % "-café/k-") ks))
+          (is (some #(str/ends-with? % "/") ks))
+          (is (some #(and (= "b32-suspended-1-dir-null/" (:key %)) (nil? (:version-id %))) objs))
+          (is (some #(and (= "b32-suspended-1-dir-null/" (:key %)) (= "null" (:version-id %))) objs))))))
+
+  (testing "CLI parses -w bulk-delete-windowed-s3c1307 and -w unversioned-overwrite-recovery cleanly"
+    (let [p1 (tools-cli/parse-opts ["-w" "bulk-delete-windowed-s3c1307" "--pools" "2" "--topology" "3x2"] core/cli-opts)
+          p2 (tools-cli/parse-opts ["-w" "unversioned-overwrite-recovery" "--topology" "4x1"] core/cli-opts)
+          bad (tools-cli/parse-opts ["-w" "nonexistent-workload"] core/cli-opts)]
+      (is (empty? (:errors p1)))
+      (is (= :bulk-delete-windowed-s3c1307 (get-in p1 [:options :workload])))
+      (is (= 2 (get-in p1 [:options :pools])))
+      (is (empty? (:errors p2)))
+      (is (= :unversioned-overwrite-recovery (get-in p2 [:options :workload])))
+      (is (seq (:errors bad)))
+      (is (str/includes? (first (:errors bad)) "bulk-delete-windowed-s3c1307"))
+      (is (str/includes? (first (:errors bad)) "unversioned-overwrite-recovery"))))
+
+  (testing "BulkDeleteWindowedS3C1307Client sends duplicate [valid If-Match, stale If-Match] in both orders"
+    (let [wl (aw/bulk-delete-windowed-s3c1307-workload {:bucket "bkt"})
+          c (assoc (:client wl) :conn :mock-conn :http :mock-http :endpoint "http://n1:9000")
+          sent-rows (atom [])]
+      (with-redefs [s3/put-object! (fn [_ _ _ body & _] {:etag "valid-etag-1" :sha256 (s3/sha256-hex body)})
+                    s3/head-object! (fn [_ _ _ & _] {:etag "valid-etag-1" :content-length 24 :last-modified 1700000000000})
+                    s3/delete-objects! (fn [_ _ objs & {:keys [timeout-ms]}]
+                                         (swap! sent-rows conj {:objs objs :timeout-ms timeout-ms})
+                                         {:deleted [{:key (:key (first objs))}]
+                                          :errors [{:key (:key (first objs)) :code "PreconditionFailed"}]})]
+        (let [op1 (client/invoke! c {:nodes ["n1"] :s3-port 9000}
+                                  {:type :invoke :f :s3c1307-conditional-pair :value {:order :valid-first :seq-id 1}})
+              op2 (client/invoke! c {:nodes ["n1"] :s3-port 9000}
+                                  {:type :invoke :f :s3c1307-conditional-pair :value {:order :stale-first :seq-id 2}})]
+          (is (= :ok (:type op1)))
+          (is (= :ok (:type op2)))
+          (is (true? (get-in op1 [:value :valid-deleted?])))
+          (is (true? (get-in op1 [:value :stale-precondition-failed?])))
+          (is (= "\"valid-etag-1\"" (get-in @sent-rows [0 :objs 0 :if-match])))
+          (is (= "\"00000000000000000000000000000000\"" (get-in @sent-rows [0 :objs 1 :if-match])))
+          (is (= "\"00000000000000000000000000000000\"" (get-in @sent-rows [1 :objs 0 :if-match])))
+          (is (= "\"valid-etag-1\"" (get-in @sent-rows [1 :objs 1 :if-match])))
+          (is (= 24 (get-in @sent-rows [1 :objs 1 :if-match-size])))
+          (is (= 1700000000000 (get-in @sent-rows [1 :objs 1 :if-match-last-modified-time])))))))
+
+  (testing "RollingUpgradeClient :upgrade-overwrite-and-tag populates GET/HEAD :tag-count and final tagged-objects"
+    (let [wl (aw/rolling-upgrade-rollback-workload {:bucket "upg-bkt"})
+          c (assoc (:client wl) :conn :mock-conn :http :mock-http :endpoint "http://n1:9000")
+          store (atom {})]
+      (with-redefs [s3/put-object! (fn [_ _ k body & _]
+                                     (let [sha (s3/sha256-hex body)]
+                                       (swap! store assoc-in [k :sha256] sha)
+                                       {:sha256 sha :etag "e2"}))
+                    s3/put-object-tagging! (fn [_ _ k tags & _]
+                                             (swap! store assoc-in [k :tags] tags)
+                                             :ok)
+                    s3/get-object! (fn [_ _ k & _]
+                                     (let [{:keys [sha256 tags]} (get @store k)]
+                                       {:sha256 sha256 :etag "e2" :bytes (.getBytes "v2") :tag-count (count tags)}))
+                    s3/head-object! (fn [_ _ k & _]
+                                      {:etag "e2" :tag-count (count (get-in @store [k :tags]))})
+                    s3/get-object-tagging! (fn [_ _ k & _] (get-in @store [k :tags]))
+                    admin/health-cluster! (constantly {:status 200 :body ""})]
+        (let [probe (client/invoke! c {:s3-port 9000}
+                                    {:type :invoke :f :upgrade-overwrite-and-tag
+                                     :value {:key "upg-ovr-tag-0" :body-v1 "v1" :body-v2 "v2"
+                                             :tags {"upgrade-gen" "1" "audit" "pr9892"}}})
+              final (client/invoke! c {:s3-port 9000} {:type :invoke :f :upgrade-final-verify})]
+          (is (= :ok (:type probe)))
+          (is (false? (get-in probe [:value :stale-rollback?])))
+          (is (= 2 (get-in probe [:value :get-tag-count])))
+          (is (= 2 (get-in probe [:value :head-tag-count])))
+          (is (= 2 (get-in final [:value :tagged-objects "upg-ovr-tag-0" :get-tag-count])))
+          (is (= 2 (get-in final [:value :tagged-objects "upg-ovr-tag-0" :head-tag-count]))))))))

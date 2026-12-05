@@ -431,7 +431,8 @@
                                  (assoc-in [:written key] {:key key :sha256 (:sha256 res)
                                                            :version-id (:version-id res)
                                                            :size byte-len})
-                                 (update :deleted disj key))))
+                                 (update :deleted disj key)
+                                 (update :repl-deleted-keys (fnil disj #{}) key))))
               (assoc op :type :ok :value (merge (dissoc (:value op) :body) res)))
             (catch Throwable e (write-err op e))))
 
@@ -442,9 +443,31 @@
               (swap! state (fn [s]
                              (cond-> s
                                (contains? (:written s) key) (-> (update :written dissoc key)
-                                                                (update :deleted (fnil conj #{}) key)))))
+                                                                (update :deleted (fnil conj #{}) key))
+                               (and (= domain :scanner-ilm-repl-coupling)
+                                    (str/starts-with? (str key) "ilm-repl/"))
+                               (update :repl-deleted-keys (fnil conj #{}) key))))
               (assoc op :type :ok :value (merge (:value op) res)))
             (catch Throwable e (write-err op e))))
+
+        :scanner-repl-config-reload
+        ;; Concurrent replication configuration reload churn during repeated deletes (#9892)
+        (let [{:keys [repl-configured? repl-arn]} @state
+              priority (long (get-in op [:value :priority] 1))
+              rule-id (or (get-in op [:value :rule-id]) "s6-repl-backfill")]
+          (if-not (and repl-configured? (seq repl-arn))
+            (assoc op :type :fail :error :replication-not-configured)
+            (try
+              (s3/put-bucket-replication! conn bucket repl-arn
+                                          :rule-id rule-id
+                                          :prefix "ilm-repl/"
+                                          :priority priority
+                                          :delete-marker-replication? true
+                                          :existing-object-replication? true
+                                          :replica-modifications? true)
+              (swap! state update :repl-config-reloads (fnil inc 0))
+              (assoc op :type :ok :value {:rule-id rule-id :priority priority :reloaded? true})
+              (catch Throwable e (write-err op e)))))
 
         :scanner-get
         (let [{:keys [key]} (:value op)]
@@ -824,17 +847,25 @@
               scan-snap (scanner-snapshot scan-doc)
               ilm-resp (probe-admin http test endpoint (:ilm-expiry-status admin/paths))
               ilm-doc (admin/response-json ilm-resp)
-              repl-mrf-resp (try
-                              (admin/replication-mrf! {:http http
-                                                       :endpoint endpoint
-                                                       :bucket bucket
-                                                       :aggregate? true
-                                                       :access-key (:access-key test)
-                                                       :secret-key (:secret-key test)
-                                                       :timeout-ms (:request-timeout-ms test 5000)})
-                              (catch Throwable e
-                                {:status 0 :body (or (.getMessage e) "") :headers {}}))
-              repl-mrf-counts (admin/parse-replication-mrf-counts repl-mrf-resp)
+              repl-mrf-deadline (+ (System/currentTimeMillis) (if (seq (:nodes test)) 15000 0))
+              repl-mrf-counts
+              (loop []
+                (let [mrf-resp (try
+                                 (admin/replication-mrf! {:http http
+                                                          :endpoint endpoint
+                                                          :bucket bucket
+                                                          :aggregate? true
+                                                          :access-key (:access-key test)
+                                                          :secret-key (:secret-key test)
+                                                          :timeout-ms (:request-timeout-ms test 5000)})
+                                 (catch Throwable e
+                                   {:status 0 :body (or (.getMessage e) "") :headers {}}))
+                      counts (admin/parse-replication-mrf-counts mrf-resp)]
+                  (if (or (nil? counts)
+                          (zero? (long (or (:in-flight counts) 0)))
+                          (>= (System/currentTimeMillis) repl-mrf-deadline))
+                    counts
+                    (do (Thread/sleep 500) (recur)))))
               tier-stats-resp (try
                                 (admin/tier-stats! {:http http
                                                     :endpoint endpoint
@@ -846,7 +877,7 @@
               tier-stats-doc (admin/response-json tier-stats-resp)
               usage-doc (admin/response-json (probe-admin http test endpoint (:data-usage admin/paths)))
               {:keys [written ilm-rule-deleted? repl-configured? repl-target-endpoint repl-target-bucket
-                      backfill-key backfill-sha256]} @state
+                      backfill-key backfill-sha256 repl-deleted-keys repl-config-reloads]} @state
               post-del-keys (for [[k _] written :when (str/starts-with? k "ilm-repl/temp-")] k)
               still-present? (when (and ilm-rule-deleted? (seq post-del-keys))
                                (let [statuses (mapv #(check-deleted-key conn bucket %) post-del-keys)]
@@ -874,6 +905,32 @@
                                        ok?
                                        (do (Thread/sleep 1000) (recur)))))
                                  (finally (s3/close-client! tc)))))
+              del-convergence
+              (when (and repl-configured? (seq repl-target-endpoint) (seq repl-target-bucket) (seq repl-deleted-keys))
+                (let [tc (s3/make-client {:endpoint repl-target-endpoint
+                                          :access-key (:access-key test)
+                                          :secret-key (:secret-key test)
+                                          :timeout-ms (:request-timeout-ms test 5000)})
+                      deadline (+ (System/currentTimeMillis)
+                                  (if (seq (:nodes test)) 20000 0))]
+                  (try
+                    (loop []
+                      (let [res (try
+                                  (let [lv (s3/list-versions! tc repl-target-bucket :prefix "ilm-repl/")
+                                        latest-vs (into #{} (comp (filter :latest?) (map :key)) (:versions lv))
+                                        latest-dms (into #{} (comp (filter :latest?) (map :key)) (:delete-markers lv))
+                                        unconv (vec (remove (fn [k]
+                                                              (and (not (contains? latest-vs k))
+                                                                   (contains? latest-dms k)))
+                                                            repl-deleted-keys))]
+                                    {:checked? true :converged? (empty? unconv) :unconverged unconv})
+                                  (catch Throwable _ {:checked? false :converged? false :unconverged (vec repl-deleted-keys)}))]
+                        (if (or (:converged? res) (>= (System/currentTimeMillis) deadline))
+                          res
+                          (do (Thread/sleep 500) (recur)))))
+                    (finally (s3/close-client! tc)))))
+              in-flight-count (when (and (map? repl-mrf-counts) (number? (:in-flight repl-mrf-counts)))
+                                (long (:in-flight repl-mrf-counts)))
               bkt-usage (get-in usage-doc ["buckets_usage" bucket])
               site-repl-inflated? (when (and (map? bkt-usage) (number? (get bkt-usage "size")) (seq written))
                                     (let [reported-sz (long (get bkt-usage "size"))
@@ -917,7 +974,8 @@
                  :value (cond-> {:admin-status (:status resp)
                                  :ilm-expiry-status (:status ilm-resp)
                                  :lifetime-ilm (get-in scan-doc ["metrics" "life_time_ilm"])
-                                 :lifecycle-expiry (get ilm-doc "lifecycle_expiry")}
+                                 :lifecycle-expiry (get ilm-doc "lifecycle_expiry")
+                                 :repl-config-reloads (long (or repl-config-reloads 0))}
                           (boolean? still-present?) (assoc :deleted-rule-still-expiring? (not still-present?))
                           (number? already-del-storm) (assoc :already-deleted-error-storm already-del-storm)
                           (boolean? backfill-ok?) (assoc :backfill-completed? backfill-ok?)
@@ -925,7 +983,10 @@
                           (number? head405-retries) (assoc :head405-heal-retries head405-retries)
                           (boolean? premature-restore?) (assoc :premature-restore-expiry? premature-restore?)
                           (number? tierless-walks) (assoc :tierless-bucket-walks tierless-walks)
-                          (boolean? tier-corrupt-skipped?) (assoc :tier-corrupt-orphan-skipped? tier-corrupt-skipped?))))
+                          (boolean? tier-corrupt-skipped?) (assoc :tier-corrupt-orphan-skipped? tier-corrupt-skipped?)
+                          (number? in-flight-count) (assoc :in-flight in-flight-count)
+                          (:checked? del-convergence) (assoc :repl-delete-converged? (boolean (:converged? del-convergence))
+                                                             :repl-delete-unconverged-keys (:unconverged del-convergence)))))
 
         :scanner-pool-fence-verify
         (let [resp (probe-admin http test endpoint (:scanner-status admin/paths))
@@ -1058,11 +1119,23 @@
   (let [n (atom 0)
         put (fn [_ _]
               (let [i (swap! n inc)
-                    prefix (if (even? i) "ilm-repl/temp-" "ilm-repl/keep-")]
-                {:type :invoke :f :scanner-put :value {:key (str prefix i)}}))
+                    k (case (long (mod i 3))
+                        0 (str "ilm-repl/temp-" i)
+                        1 (str "ilm-repl/keep-" i)
+                        2 (str "ilm-repl/del-churn-" (mod i 4)))]
+                {:type :invoke :f :scanner-put :value {:key k}}))
+        del-churn (fn [_ _]
+                    {:type :invoke :f :scanner-delete
+                     :value {:key (str "ilm-repl/del-churn-" (rand-int 4))}})
+        reload-repl (fn [_ _]
+                      (let [i (swap! n inc)]
+                        {:type :invoke :f :scanner-repl-config-reload
+                         :value {:priority (if (even? i) 1 2)
+                                 :rule-id (if (even? i) "s6-repl-backfill" "s6-repl-reload-churn")}}))
         del-rule (fn [_ _] {:type :invoke :f :scanner-delete-ilm-rule})
         poll (fn [_ _] {:type :invoke :f :scanner-status-poll})]
-    (mk-scanner-workload :scanner-ilm-repl-coupling opts (gen/mix [put put del-rule poll])
+    (mk-scanner-workload :scanner-ilm-repl-coupling opts
+                         (gen/mix [put put del-churn del-churn reload-repl del-rule poll])
                          :scanner-ilm-repl-verify (scheck/scanner-ilm-repl-coupling-checker))))
 
 (defn scanner-pool-fence-workload

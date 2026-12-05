@@ -1,21 +1,34 @@
 (ns rustfs.jepsen.storage-checker-test
-  "Positive, negative, and anti-vacuous unit tests for the 5 core storage-engine
-  chaos workloads and checkers added during the full Jepsen audit."
+  "Positive, negative, and anti-vacuous unit tests for all 7 storage-engine
+  chaos workloads and checkers."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
             [jepsen.history :as h]
             [rustfs.jepsen.checker :as rcheck]
+            [rustfs.jepsen.core :as core]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.storage-workloads :as stw]
+            [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as workloads]))
 
 (defn- mk-history [ops]
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest storage-workloads-registry-test
-  (is (= #{:crash-recovery :bitrot-heal :batch-delete :dlock-cache-coherence :bucket-lifecycle :hdd-slow-disk}
+  (is (= #{:crash-recovery :bitrot-heal :batch-delete :dlock-cache-coherence
+           :bucket-lifecycle :hdd-slow-disk :unversioned-overwrite-recovery}
          (set (keys stw/storage-workloads))))
   (doseq [k (keys stw/storage-workloads)]
-    (is (contains? workloads/workloads k))))
+    (is (contains? workloads/workloads k))
+    (is (contains? core/cli-workloads k)))
+  (let [base-opts {:nodes topo/default-jepsen-nodes :host-template "n%d"
+                   :pools 1 :rate 10 :time-limit 10 :faults #{:partition}
+                   :bucket "ovr-bkt" :s3-port 9000 :access-key "k" :secret-key "s"}]
+    (is (some #{:unversioned-overwrite-recovery} (core/suite-workloads :storage)))
+    (doseq [topo-kw [:4x1 :2x2 :1x4]]
+      (let [t (core/rustfs-test (assoc base-opts :workload :unversioned-overwrite-recovery :topology topo-kw))]
+        (is (= (str "rustfs-" (name topo-kw) "-unversioned-overwrite-recovery") (:name t)))))))
 
 (deftest crash-recovery-checker-test
   (let [chk (rcheck/crash-recovery-checker)
@@ -276,3 +289,127 @@
                (-> (checker/check chk nil (mk-history corrupt-concurrent) {}) :errors first :type)))
         (is (= :hdd-mid-run-corrupt-read
                (-> (checker/check chk nil (mk-history stale-after-overwrite) {}) :errors first :type)))))))
+
+(deftest unversioned-overwrite-recovery-checker-test
+  (let [chk (rcheck/unversioned-overwrite-recovery-checker)
+        base [{:process 0 :type :ok :f :witnessed-overwrite-heal-probe
+               :value {:key "ovr-witnessed-0" :v1-sha256 "sha-v1" :actual-sha256 "sha-v1"
+                       :found? true :heal-succeeded? true
+                       :residue-checked? true :residual-backup-files [] :residual-receipt-files []}}
+              {:process 0 :type :ok :f :unwitnessed-clock-skew-probe
+               :value {:key "ovr-clockskew-0" :v1-sha256 "sha-v1" :v2-sha256 "sha-v2"
+                       :found? false :failed-closed? true :returned-sha256 nil :rolled-back-to-v1? false}}
+              {:process 0 :type :ok :f :consecutive-failed-overwrite-probe
+               :value {:key "ovr-consec-v4v3-0" :rq 2 :wq 3
+                       :v2-sha256 "sha-v2" :v3-sha256 "sha-v3" :v4-sha256 "sha-v4"
+                       :committed-shas ["sha-v2" "sha-v4"]
+                       :found? false :failed-closed? true :returned-sha256 nil :resurrected-v3? false}}
+              {:process 1 :type :ok :f :delayed-undo-race-probe
+               :value {:key "ovr-race-undo-0" :older-sha256 "sha-v1" :newer-sha256 "sha-new"
+                       :actual-sha256 "sha-new" :clobbered-to-older? false
+                       :expected-tag-count 2 :get-tag-count 2 :head-tag-count 2
+                       :expected-tags {"race" "post-undo" "owner" "jepsen"}
+                       :actual-tags {"race" "post-undo" "owner" "jepsen"}}}
+              {:process 1 :type :ok :f :ec2-split-slowtail-probe
+               :value {:key "ovr-ec2-slowtail-0" :topology :4x1 :drives 4 :parity 2 :rq 2 :wq 3 :ec2-2plus2? true
+                       :sub-w-write-acknowledged? false :converged? true
+                       :endpoint-shas {"http://n1:9000" "sha-ec2" "http://n2:9000" "sha-ec2"}}}
+              {:process 0 :type :ok :f :versioned-tag-restart-verify
+               :value {:endpoint "http://n1:9000"
+                       :versions [{:key "ver-tagged-0" :version-id "v1" :found? true
+                                   :expected-sha256 "s1" :actual-sha256 "s1"
+                                   :expected-tag-count 2 :get-tag-count 2 :head-tag-count 2
+                                   :expected-tags {"a" "1" "b" "2"} :actual-tags {"a" "1" "b" "2"}}
+                                  {:key "ver-tagged-0" :version-id "v2" :found? true
+                                   :expected-sha256 "s2" :actual-sha256 "s2"
+                                   :expected-tag-count 3 :get-tag-count 3 :head-tag-count 3
+                                   :expected-tags {"a" "1" "b" "2" "c" "3"} :actual-tags {"a" "1" "b" "2" "c" "3"}}]}}
+              {:process 1 :type :ok :f :versioned-tag-restart-verify
+               :value {:endpoint "http://n2:9000"
+                       :versions [{:key "ver-tagged-0" :version-id "v1" :found? true
+                                   :expected-sha256 "s1" :actual-sha256 "s1"
+                                   :expected-tag-count 2 :get-tag-count 2 :head-tag-count 2
+                                   :expected-tags {"a" "1" "b" "2"} :actual-tags {"a" "1" "b" "2"}}
+                                  {:key "ver-tagged-0" :version-id "v2" :found? true
+                                   :expected-sha256 "s2" :actual-sha256 "s2"
+                                   :expected-tag-count 3 :get-tag-count 3 :head-tag-count 3
+                                   :expected-tags {"a" "1" "b" "2" "c" "3"} :actual-tags {"a" "1" "b" "2" "c" "3"}}]}}
+              {:process 0 :type :ok :f :overwrite-final-verify
+               :value {:endpoint "http://n1:9000" :residue-checked? true
+                       :residual-backup-files [] :residual-receipt-files []
+                       :objects {"ovr-witnessed-0" {:found? true :sha256 "sha-v1"}
+                                 "ovr-race-undo-0" {:found? true :sha256 "sha-new"}
+                                 "ovr-ec2-slowtail-0" {:found? true :sha256 "sha-ec2"}}}}
+              {:process 1 :type :ok :f :overwrite-final-verify
+               :value {:endpoint "http://n2:9000" :residue-checked? true
+                       :residual-backup-files [] :residual-receipt-files []
+                       :objects {"ovr-witnessed-0" {:found? true :sha256 "sha-v1"}
+                                 "ovr-race-undo-0" {:found? true :sha256 "sha-new"}
+                                 "ovr-ec2-slowtail-0" {:found? true :sha256 "sha-ec2"}}}}]]
+    (testing "PASS when all #9892 overwrite recovery, residue, tag-count, and EC:2 slowtail invariants hold"
+      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
+    (testing ":unknown when any required probe or residue check is missing"
+      (doseq [f [:witnessed-overwrite-heal-probe :unwitnessed-clock-skew-probe
+                 :consecutive-failed-overwrite-probe :delayed-undo-race-probe
+                 :ec2-split-slowtail-probe :versioned-tag-restart-verify :overwrite-final-verify]]
+        (is (= :unknown (:valid? (checker/check chk nil (mk-history (remove #(= f (:f %)) base)) {}))) f))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in base [0 :value :residue-checked?] false)) {})))))
+    (testing "FAIL on unwitnessed V1 rollback, uncommitted V3 resurrection, backup/receipt residue, delayed undo clobber, tag-count loss, and EC:2 slowtail divergence"
+      (let [v1-rollback (assoc-in base [1 :value]
+                                  {:key "ovr-clockskew-0" :v1-sha256 "sha-v1" :v2-sha256 "sha-v2"
+                                   :found? true :failed-closed? false :returned-sha256 "sha-v1" :rolled-back-to-v1? true})
+            v3-resurrect (assoc-in base [2 :value]
+                                   {:key "ovr-consec-v4v3-0" :v3-sha256 "sha-v3" :committed-shas ["sha-v2" "sha-v4"]
+                                    :found? true :failed-closed? false :returned-sha256 "sha-v3" :resurrected-v3? true})
+            bkp-residue (assoc-in base [0 :value :residual-backup-files] ["n1:/var/lib/rustfs/data1/b/k/d/xl.meta.bkp"])
+            rcpt-residue (assoc-in base [0 :value :residual-receipt-files] ["n1:/var/lib/rustfs/data1/b/k/d/xl.meta.overwrite-aborted"])
+            undo-clobber (assoc-in base [3 :value :actual-sha256] "sha-v1")
+            undo-strip-tags (assoc-in base [3 :value :head-tag-count] 0)
+            get-tag-bad (assoc-in base [5 :value :versions 1 :get-tag-count] 0)
+            head-tag-bad (assoc-in base [5 :value :versions 0 :head-tag-count] nil)
+            ec2-subw (assoc-in base [4 :value :sub-w-write-acknowledged?] true)
+            ec2-diverge (assoc-in base [4 :value :endpoint-shas "http://n2:9000"] "sha-stale")
+            final-diverge (assoc-in base [8 :value :objects "ovr-ec2-slowtail-0" :sha256] "sha-diverged")]
+        (is (= :unwitnessed-clock-skew-v1-rollback (-> (checker/check chk nil (mk-history v1-rollback) {}) :errors first :type)))
+        (is (= :consecutive-overwrite-uncommitted-v3-resurrected (-> (checker/check chk nil (mk-history v3-resurrect) {}) :errors first :type)))
+        (is (= :overwrite-backup-residue-after-heal (-> (checker/check chk nil (mk-history bkp-residue) {}) :errors first :type)))
+        (is (= :overwrite-abort-receipt-residue-after-heal (-> (checker/check chk nil (mk-history rcpt-residue) {}) :errors first :type)))
+        (is (= :delayed-undo-clobbered-newer-put (-> (checker/check chk nil (mk-history undo-clobber) {}) :errors first :type)))
+        (is (= :delayed-undo-stripped-newer-tags (-> (checker/check chk nil (mk-history undo-strip-tags) {}) :errors first :type)))
+        (is (= :post-restart-get-tag-count-mismatch (-> (checker/check chk nil (mk-history get-tag-bad) {}) :errors first :type)))
+        (is (= :post-restart-head-tag-count-mismatch (-> (checker/check chk nil (mk-history head-tag-bad) {}) :errors first :type)))
+        (is (= :ec2-sub-w-write-acknowledged (-> (checker/check chk nil (mk-history ec2-subw) {}) :errors first :type)))
+        (is (= :ec2-slowtail-convergence-failed (-> (checker/check chk nil (mk-history ec2-diverge) {}) :errors first :type)))
+        (is (= :overwrite-cross-node-divergence (-> (checker/check chk nil (mk-history final-diverge) {}) :errors first :type)))))))
+
+(deftest unversioned-overwrite-recovery-tag-count-client-test
+  (testing "UnversionedOverwriteRecoveryClient seeds versioned tagged objects and verifies GET/HEAD :tag-count across restart"
+    (let [wl (stw/unversioned-overwrite-recovery-workload {:bucket "ovr-bkt"})
+          c (assoc (:client wl) :conn :mock-conn :http :mock-http :node "n1" :endpoint "http://n1:9000")
+          seq-v (atom 0)
+          versions (atom {})]
+      (with-redefs [s3/put-object! (fn [_ _ k body & _]
+                                     (let [vid (str "vid-" (swap! seq-v inc))
+                                           sha (s3/sha256-hex body)]
+                                       (swap! versions assoc [k vid] {:sha256 sha :tags {}})
+                                       {:version-id vid :sha256 sha :etag vid}))
+                    s3/put-object-tagging! (fn [_ _ k tags & {:keys [version-id]}]
+                                             (swap! versions assoc-in [[k version-id] :tags] tags)
+                                             :ok)
+                    s3/get-object! (fn [_ _ k & {:keys [version-id]}]
+                                     (let [{:keys [sha256 tags]} (get @versions [k version-id])]
+                                       {:sha256 sha256 :version-id version-id :tag-count (count tags)}))
+                    s3/head-object! (fn [_ _ k & {:keys [version-id]}]
+                                      {:version-id version-id
+                                       :tag-count (count (get-in @versions [[k version-id] :tags]))})
+                    s3/get-object-tagging! (fn [_ _ k & {:keys [version-id]}]
+                                             (get-in @versions [[k version-id] :tags]))]
+        (let [seed-op (client/invoke! c {:topology :4x1 :nodes ["n1" "n2" "n3" "n4"] :s3-port 9000}
+                                      {:type :invoke :f :versioned-tag-seed})
+              verify-op (client/invoke! c {:topology :4x1 :nodes ["n1" "n2" "n3" "n4"] :s3-port 9000}
+                                        {:type :invoke :f :versioned-tag-restart-verify})]
+          (is (= :ok (:type seed-op)))
+          (is (= 2 (get-in seed-op [:value :seeded-versions])))
+          (is (= :ok (:type verify-op)))
+          (is (= [[2 2] [3 3]]
+                 (mapv (juxt :get-tag-count :head-tag-count) (get-in verify-op [:value :versions])))))))))

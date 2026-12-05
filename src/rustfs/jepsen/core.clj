@@ -55,7 +55,9 @@
     :expansion-rebalance-all-features
     :expansion-gate})
 
-(def ^:private cli-workloads
+(def cli-workloads
+  "All workloads accepted by `-w / --workload`, including `:bulk-delete-windowed-s3c1307`
+  (`:advanced`) and `:unversioned-overwrite-recovery` (`:storage`)."
   (merge rwork/workloads rwork/explicitly-configured-workloads))
 
 (defn- file-sha256 [path]
@@ -387,22 +389,26 @@
              (:db-env workload) (assoc :workload-db-env (:db-env workload))
              (:silent-bitrot-buckets workload) (assoc :silent-bitrot-buckets (:silent-bitrot-buckets workload))))))
 
+(defn suite-workloads
+  "Return the ordered collection of workload keywords selected by `--suite`."
+  [suite]
+  (case (or suite :core)
+    :core (keys rwork/core-workloads)
+    :storage (sort (keys rwork/storage-workloads))
+    :enterprise (sort (keys rwork/enterprise-workloads))
+    :scanner (sort (keys rwork/scanner-workloads))
+    :scanner-full (sort (keys rwork/scanner-full-workloads))
+    :composite (sort (keys rwork/composite-workloads))
+    :upgrade (sort (keys rwork/upgrade-workloads))
+    :advanced (sort (keys rwork/advanced-workloads))
+    :identity-encryption (sort (keys rwork/identity-and-encryption-workloads))
+    :all (sort (keys rwork/workloads))))
+
 (defn all-tests
   "Matrix of workloads for `lein run test-all` selected by `--suite`."
   [opts]
-  (let [selected (case (:suite opts :core)
-                   :core (keys rwork/core-workloads)
-                   :storage (sort (keys rwork/storage-workloads))
-                   :enterprise (sort (keys rwork/enterprise-workloads))
-                   :scanner (sort (keys rwork/scanner-workloads))
-                   :scanner-full (sort (keys rwork/scanner-full-workloads))
-                   :composite (sort (keys rwork/composite-workloads))
-                   :upgrade (sort (keys rwork/upgrade-workloads))
-                   :advanced (sort (keys rwork/advanced-workloads))
-                   :identity-encryption (sort (keys rwork/identity-and-encryption-workloads))
-                   :all (sort (keys rwork/workloads)))]
-    (for [w selected]
-      (rustfs-test (assoc opts :workload w)))))
+  (for [w (suite-workloads (:suite opts :core))]
+    (rustfs-test (assoc opts :workload w))))
 
 (defn -main
   [& args]
