@@ -9,8 +9,10 @@
                         Jepsen :info on writes so Knossos & Elle model ambiguous
                         commits accurately)."
   (:require [clojure.edn :as edn]
-            [clojure.string :as str])
-  (:import [java.net ConnectException UnknownHostException URI]
+            [clojure.string :as str]
+            [rustfs.jepsen.admin :as admin])
+  (:import [java.io BufferedInputStream ByteArrayOutputStream EOFException InputStream OutputStream]
+           [java.net ConnectException InetSocketAddress Socket SocketTimeoutException UnknownHostException URI]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
            [java.time Duration Instant]
@@ -728,6 +730,93 @@
                             (.build)))
   :deleted)
 
+(defn bucket-not-empty-error?
+  "True when a classified S3 error map or Throwable represents S3 `BucketNotEmpty`."
+  [err]
+  (if-not err
+    false
+    (let [{:keys [code message]} (if (instance? Throwable err)
+                                   (classify-exception err)
+                                   err)]
+      (boolean
+       (or (and (string? code) (= "bucketnotempty" (str/lower-case code)))
+           (and (string? message)
+                (re-find #"(?i)BucketNotEmpty|bucket.{0,40}not\s+empty" message)))))))
+
+(defn service-unavailable-error?
+  "True when a classified S3 error map or Throwable represents HTTP 503
+  `ServiceUnavailable` (e.g. Bug #21 `DeleteBucket` usage-cleanup starvation)."
+  [err]
+  (if-not err
+    false
+    (let [{:keys [status code message]} (if (instance? Throwable err)
+                                          (classify-exception err)
+                                          err)]
+      (boolean
+       (or (= 503 status)
+           (and (string? code) (= "serviceunavailable" (str/lower-case code)))
+           (and (string? message)
+                (re-find #"(?i)ServiceUnavailable|service\s+unavailable|http[/\s]*503|status[=:\s]+503"
+                         message)))))))
+
+(defn purge-and-delete-bucket!
+  "Delete every remaining live object (plus every version and delete marker when
+  `:versioned? true`) in `bucket`, verify the listing is empty, execute
+  `DeleteBucket`, and confirm `HeadBucket` returns absent (`false`).
+
+  Never masks `BucketNotEmpty` or HTTP 503 `ServiceUnavailable`: returns
+  structured cleanliness evidence (including `:service-unavailable?` and
+  `:delete-bucket-duration-ms`) so partitioned overwrite-then-delete storm
+  regressions (Bugs #15 & #18) and `data_movement_operation_gate` starvation
+  stalls (Bug #21) fail closed."
+  [^S3Client client bucket & {:keys [versioned?] :or {versioned? false}}]
+  (let [purged-objects (atom 0)
+        purged-versions (atom 0)
+        purged-markers (atom 0)]
+    (if versioned?
+      (let [{:keys [versions delete-markers]} (list-versions! client bucket)]
+        (doseq [{:keys [key version-id]} versions]
+          (delete-object! client bucket key :version-id version-id)
+          (swap! purged-versions inc))
+        (doseq [{:keys [key version-id]} delete-markers]
+          (delete-object! client bucket key :version-id version-id)
+          (swap! purged-markers inc)))
+      (let [objs (list-objects! client bucket)]
+        (doseq [{:keys [key]} objs]
+          (delete-object! client bucket key)
+          (swap! purged-objects inc))))
+    (let [remaining-objects (count (list-objects! client bucket))
+          remaining-versions (if versioned?
+                               (let [{:keys [versions delete-markers]} (list-versions! client bucket)]
+                                 (+ (count versions) (count delete-markers)))
+                               0)
+          delete-t0 (System/nanoTime)
+          delete-outcome (try
+                           (delete-bucket! client bucket)
+                           {:delete-bucket-ok? true
+                            :bucket-not-empty? false
+                            :service-unavailable? false
+                            :delete-bucket-duration-ms (quot (- (System/nanoTime) delete-t0) 1000000)}
+                           (catch Throwable e
+                             (let [classified (classify-exception e)]
+                               {:delete-bucket-ok? false
+                                :bucket-not-empty? (bucket-not-empty-error? classified)
+                                :service-unavailable? (service-unavailable-error? classified)
+                                :delete-bucket-duration-ms (quot (- (System/nanoTime) delete-t0) 1000000)
+                                :delete-error classified})))
+          absent-after-delete? (try
+                                 (not (head-bucket! client bucket))
+                                 (catch Throwable _ false))]
+      (merge {:bucket bucket
+              :versioned? (boolean versioned?)
+              :purged-objects @purged-objects
+              :purged-versions @purged-versions
+              :purged-delete-markers @purged-markers
+              :remaining-objects remaining-objects
+              :remaining-versions remaining-versions
+              :absent-after-delete? absent-after-delete?}
+             delete-outcome))))
+
 (defn list-buckets!
   "Return sorted vector of bucket names visible on this node."
   [^S3Client client]
@@ -1031,3 +1120,441 @@
                                        (.bucket bucket)
                                        (.build)))
   :ok)
+
+;; ---------------------------------------------------------------------------
+;; HTTP/1.1 `Expect: 100-continue` 0-Byte + Non-Empty Keep-Alive Interop Probe
+;; (Regression detector for Bug #20)
+;; ---------------------------------------------------------------------------
+
+(def ^:private expect-continue-anomaly-pattern
+  #"(?i)expectation\s*failed|100-continue|100\s+continue|ProtocolException|ClientProtocolException|NoHttpResponseException|ConnectionClosedException|premature\s+end\s+of\s+content-length|failed\s+to\s+respond|unexpected\s+eof|framing\s+desync")
+
+(defn expect-continue-client-anomaly?
+  "True when a client exception or classified S3 error exhibits HTTP/1.1
+  `Expect: 100-continue` or persistent keep-alive framing desynchronization
+  (Bug #20)."
+  [err]
+  (let [throwable? (instance? Throwable err)
+        causes (when throwable? (take-while some? (iterate #(.getCause ^Throwable %) ^Throwable err)))
+        classified (if throwable? (classify-exception err) err)
+        status (:status classified)
+        code (str (or (:code classified) ""))
+        texts (cond-> [(str (or (:message classified) "")) code]
+                throwable?
+                (into (mapcat (fn [^Throwable t]
+                                [(.getName (class t)) (or (.getMessage t) "")])
+                              causes)))]
+    (boolean
+     (or (= 417 status)
+         (= "ExpectationFailed" code)
+         (some #(re-find expect-continue-anomaly-pattern %) texts)))))
+
+(defn- read-crlf-line!
+  "Read a single CRLF-terminated HTTP/1.1 header/status line directly from
+  `BufferedInputStream` without buffering ahead across response boundaries.
+  Returns `nil` on clean EOF before any bytes."
+  [^BufferedInputStream in]
+  (let [buf (ByteArrayOutputStream.)]
+    (loop [prev -1]
+      (let [b (.read in)]
+        (cond
+          (= -1 b)
+          (if (zero? (.size buf))
+            nil
+            (String. (.toByteArray buf) StandardCharsets/ISO_8859_1))
+
+          (= 10 b)
+          (let [raw (.toByteArray buf)
+                len (int (if (and (= 13 prev) (pos? (alength raw)))
+                           (dec (alength raw))
+                           (alength raw)))]
+            (String. raw 0 len StandardCharsets/ISO_8859_1))
+
+          :else
+          (do (.write buf b)
+              (recur b)))))))
+
+(defn- read-exact-bytes!
+  ^bytes [^InputStream in ^long n]
+  (let [out (byte-array n)]
+    (loop [off 0]
+      (if (< off n)
+        (let [r (.read in out off (- n off))]
+          (when (= -1 r)
+            (throw (EOFException. (str "Unexpected EOF after " off " of " n " bytes"))))
+          (recur (+ off r)))
+        out))))
+
+(defn- read-chunked-body!
+  ^bytes [^BufferedInputStream in]
+  (let [baos (ByteArrayOutputStream.)]
+    (loop []
+      (let [size-line (read-crlf-line! in)]
+        (when (nil? size-line)
+          (throw (EOFException. "Unexpected EOF reading HTTP chunk size")))
+        (let [hex-part (str/trim (first (str/split size-line #";" 2)))
+              chunk-len (Long/parseLong hex-part 16)]
+          (if (zero? chunk-len)
+            (do
+              (loop []
+                (let [trailer (read-crlf-line! in)]
+                  (when (and (some? trailer) (not= "" trailer))
+                    (recur))))
+              (.toByteArray baos))
+            (do
+              (let [^bytes chunk (read-exact-bytes! in chunk-len)]
+                (.write baos chunk 0 (alength chunk)))
+              (read-crlf-line! in)
+              (recur))))))))
+
+(defn- read-http-block!
+  [^BufferedInputStream in]
+  (let [status-line (read-crlf-line! in)]
+    (cond
+      (nil? status-line)
+      {:eof? true}
+
+      :else
+      (if-let [[_ code-str reason] (re-matches #"^HTTP/1\.[01]\s+(\d{3})(?:\s+(.*))?$" status-line)]
+        (loop [headers {}]
+          (let [line (read-crlf-line! in)]
+            (cond
+              (nil? line)
+              {:eof-in-headers? true :status (Long/parseLong code-str) :headers headers}
+
+              (= "" line)
+              {:status (Long/parseLong code-str)
+               :reason (or reason "")
+               :headers headers}
+
+              :else
+              (if-let [idx (str/index-of line ":")]
+                (let [k (str/lower-case (str/trim (subs line 0 idx)))
+                      v (str/trim (subs line (inc idx)))]
+                  (recur (assoc headers k v)))
+                (recur headers)))))
+        {:malformed-status-line status-line}))))
+
+(defn- read-http-response!
+  [^BufferedInputStream in {:keys [stop-on-100?] :or {stop-on-100? false}}]
+  (loop [interims []]
+    (let [block (read-http-block! in)]
+      (cond
+        (or (:eof? block) (:eof-in-headers? block) (:malformed-status-line block))
+        (assoc block :interim-statuses interims)
+
+        (<= 100 (:status block) 199)
+        (let [interims' (conj interims (:status block))]
+          (if (and stop-on-100? (= 100 (:status block)))
+            {:continue? true
+             :interim-statuses interims'
+             :headers (:headers block)}
+            (recur interims')))
+
+        :else
+        (let [headers (:headers block)
+              te (str/lower-case (str (get headers "transfer-encoding" "")))
+              cl (get headers "content-length")
+              conn-hdr (str/lower-case (str (get headers "connection" "")))
+              body (cond
+                     (str/includes? te "chunked") (read-chunked-body! in)
+                     (and cl (re-matches #"\d+" cl)) (read-exact-bytes! in (Long/parseLong cl))
+                     :else (byte-array 0))]
+          {:status (:status block)
+           :reason (:reason block)
+           :headers headers
+           :body body
+           :interim-statuses interims
+           :server-closed? (str/includes? conn-hdr "close")})))))
+
+(defn- write-http-request-head!
+  [^OutputStream out method path host headers]
+  (let [sb (StringBuilder.)]
+    (.append sb (str (str/upper-case method) " " path " HTTP/1.1\r\n"))
+    (.append sb (str "Host: " host "\r\n"))
+    (doseq [[k v] headers]
+      (.append sb (str k ": " v "\r\n")))
+    (.append sb "\r\n")
+    (.write out (.getBytes (.toString sb) StandardCharsets/ISO_8859_1))
+    (.flush out)))
+
+(defn- endpoint-host-port
+  [endpoint]
+  (let [^URI uri (URI/create (str endpoint))
+        host (.getHost uri)
+        raw-port (.getPort uri)
+        scheme (str/lower-case (or (.getScheme uri) "http"))
+        port (if (pos? raw-port) raw-port (if (= scheme "https") 443 80))
+        host-hdr (if (or (and (= scheme "http") (= port 80))
+                         (and (= scheme "https") (= port 443)))
+                   host
+                   (str host ":" port))]
+    {:uri uri :host host :port port :host-header host-hdr}))
+
+(defn- signed-wire-headers
+  [{:keys [method endpoint path body extra-headers access-key secret-key region]
+    :or {region "us-east-1" extra-headers {}}}]
+  (let [full-uri (str (str/replace (str endpoint) #"/$" "") path)
+        sig (if (and (not (str/blank? access-key)) (not (str/blank? secret-key)))
+              (admin/sign-sigv4-headers {:method method
+                                         :uri full-uri
+                                         :body body
+                                         :headers extra-headers
+                                         :access-key access-key
+                                         :secret-key secret-key
+                                         :region region})
+              {})]
+    (merge extra-headers sig)))
+
+(defn detect-expect-100-continue-anomalies
+  "Pure anomaly detector for Bug #20 (`Expect: 100-continue` 0-byte + non-empty
+  `PutObject` HTTP/1.1 keep-alive interop). Returns a vector of concrete anomaly
+  maps (empty vector means clean interop)."
+  [{:keys [reused-connection? steps]}]
+  (let [by-step (into {} (map (juxt :step identity)) steps)
+        s1 (:zero-byte-put by-step)
+        s2 (:nonempty-put by-step)
+        s3 (:get-nonempty by-step)
+        s4 (:get-zero-byte by-step)
+        framing-issue? (fn [step]
+                         (or (:eof? step)
+                             (:eof-in-headers? step)
+                             (some? (:malformed-status-line step))
+                             (some? (:io-error step))))
+        step-anomalies
+        (cond-> []
+          (nil? s1)
+          (conj {:type :zero-byte-put-failed :reason :missing-step})
+
+          (and s1 (framing-issue? s1))
+          (conj {:type :keepalive-framing-desync :step :zero-byte-put
+                 :detail (select-keys s1 [:eof? :eof-in-headers? :malformed-status-line :io-error])})
+
+          (and s1 (not (framing-issue? s1)) (not= 200 (:status s1)))
+          (conj {:type :zero-byte-put-failed :status (:status s1)})
+
+          (and s1 (> (count (:interim-statuses s1)) 1))
+          (conj {:type :duplicate-100-continue :step :zero-byte-put :interims (:interim-statuses s1)})
+
+          (and s1 (:server-closed? s1))
+          (conj {:type :keepalive-framing-desync :step :zero-byte-put :reason :server-sent-connection-close})
+
+          (and s2 (or (:expect-timeout? s2) (:missing-100-continue? s2)))
+          (conj {:type :missing-100-continue-on-nonempty-put :step :nonempty-put
+                 :detail (select-keys s2 [:expect-timeout? :missing-100-continue? :pre-body-status])})
+
+          (and s2 (framing-issue? s2))
+          (conj {:type :keepalive-framing-desync :step :nonempty-put
+                 :detail (select-keys s2 [:eof? :eof-in-headers? :malformed-status-line :io-error])})
+
+          (and s2 (seq (:post-body-interim-statuses s2)))
+          (conj {:type :keepalive-framing-desync :step :nonempty-put
+                 :reason :stray-100-continue-post-body
+                 :post-body-interims (:post-body-interim-statuses s2)})
+
+          (and s2 (> (count (:interim-statuses s2)) 1))
+          (conj {:type :duplicate-100-continue :step :nonempty-put :interims (:interim-statuses s2)})
+
+          (and s2 (not (framing-issue? s2)) (not (:expect-timeout? s2)) (not (:missing-100-continue? s2))
+               (not= 200 (:status s2)))
+          (conj {:type :nonempty-put-failed :status (:status s2)})
+
+          (and s2 (:server-closed? s2))
+          (conj {:type :keepalive-framing-desync :step :nonempty-put :reason :server-sent-connection-close})
+
+          (and s3 (framing-issue? s3))
+          (conj {:type :keepalive-framing-desync :step :get-nonempty
+                 :detail (select-keys s3 [:eof? :eof-in-headers? :malformed-status-line :io-error])})
+
+          (and s3 (seq (:interim-statuses s3)))
+          (conj {:type :keepalive-framing-desync :step :get-nonempty
+                 :reason :stray-100-continue-on-get :interims (:interim-statuses s3)})
+
+          (and s3 (not (framing-issue? s3)) (not= 200 (:status s3)))
+          (conj {:type :get-nonempty-failed :status (:status s3)})
+
+          (and s3 (= 200 (:status s3))
+               (or (not= (:expected-sha256 s3) (:actual-sha256 s3))
+                   (not= (:expected-length s3) (:actual-length s3))))
+          (conj {:type :nonempty-payload-mismatch
+                 :expected-length (:expected-length s3) :actual-length (:actual-length s3)
+                 :expected-sha256 (:expected-sha256 s3) :actual-sha256 (:actual-sha256 s3)})
+
+          (and s3 (:server-closed? s3))
+          (conj {:type :keepalive-framing-desync :step :get-nonempty :reason :server-sent-connection-close})
+
+          (and s4 (framing-issue? s4))
+          (conj {:type :keepalive-framing-desync :step :get-zero-byte
+                 :detail (select-keys s4 [:eof? :eof-in-headers? :malformed-status-line :io-error])})
+
+          (and s4 (seq (:interim-statuses s4)))
+          (conj {:type :keepalive-framing-desync :step :get-zero-byte
+                 :reason :stray-100-continue-on-get :interims (:interim-statuses s4)})
+
+          (and s4 (not (framing-issue? s4)) (not= 200 (:status s4)))
+          (conj {:type :get-zero-byte-failed :status (:status s4)})
+
+          (and s4 (= 200 (:status s4)) (not (== 0 (long (or (:actual-length s4) -1)))))
+          (conj {:type :zero-byte-payload-nonempty :actual-length (:actual-length s4)}))]
+    (if (seq step-anomalies)
+      step-anomalies
+      (cond-> []
+        (not (true? reused-connection?))
+        (conj {:type :keepalive-framing-desync :reason :connection-not-reused})
+
+        (nil? s2)
+        (conj {:type :nonempty-put-failed :reason :missing-step})
+
+        (nil? s3)
+        (conj {:type :get-nonempty-failed :reason :missing-step})
+
+        (nil? s4)
+        (conj {:type :get-zero-byte-failed :reason :missing-step})))))
+
+(defn probe-expect-100-continue-keepalive!
+  "Execute a 4-request HTTP/1.1 `Expect: 100-continue` keep-alive interop check
+  over a SINGLE persistent TCP socket against `endpoint`:
+    1. 0-byte `PutObject` with `Expect: 100-continue` + `Connection: keep-alive`
+    2. Non-empty `PutObject` with `Expect: 100-continue` + `Connection: keep-alive`
+       (waits for `100 Continue` before streaming body)
+    3. `GetObject` of the non-empty object on the same socket (verifies exact SHA-256)
+    4. `GetObject` of the 0-byte object on the same socket (verifies 0-byte length)
+
+  Detects Bug #20 (stray/duplicate `100 Continue`, missing `100 Continue` stall,
+  keep-alive socket framing desync, premature disconnect, or payload truncation)."
+  [{:keys [endpoint bucket key-prefix payload access-key secret-key region timeout-ms expect-timeout-ms]
+    :or {key-prefix "expect-100-probe"
+         payload "rustfs-expect-100-continue-keepalive-payload"
+         region "us-east-1"
+         timeout-ms 5000
+         expect-timeout-ms 2000}}]
+  (let [{:keys [host port host-header]} (endpoint-host-port endpoint)
+        payload-bytes (if (bytes? payload)
+                        ^bytes payload
+                        (.getBytes (str payload) StandardCharsets/UTF_8))
+        expected-sha (sha256-hex payload-bytes)
+        expected-len (alength payload-bytes)
+        empty-bytes (byte-array 0)
+        empty-path (str "/" bucket "/" key-prefix "-empty")
+        nonempty-path (str "/" bucket "/" key-prefix "-nonempty")
+        steps (atom [])
+        reused? (atom true)]
+    (with-open [sock (Socket.)]
+      (.connect sock (InetSocketAddress. ^String host (int port)) (int timeout-ms))
+      (.setTcpNoDelay sock true)
+      (.setSoTimeout sock (int timeout-ms))
+      (let [in (BufferedInputStream. (.getInputStream sock) 8192)
+            out (.getOutputStream sock)
+            proceed?
+            (fn [step]
+              (swap! steps conj step)
+              (and (= 200 (:status step))
+                   (not (:server-closed? step))
+                   (not (:eof? step))
+                   (not (:eof-in-headers? step))
+                   (nil? (:malformed-status-line step))
+                   (nil? (:io-error step))))]
+        ;; Step 1: 0-byte PUT with Expect: 100-continue + Connection: keep-alive
+        (let [s1 (try
+                   (let [hdrs (signed-wire-headers
+                               {:method "PUT" :endpoint endpoint :path empty-path :body empty-bytes
+                                :extra-headers {"Content-Length" "0"
+                                                "Expect" "100-continue"
+                                                "Connection" "keep-alive"}
+                                :access-key access-key :secret-key secret-key :region region})]
+                     (write-http-request-head! out "PUT" empty-path host-header hdrs)
+                     (let [resp (read-http-response! in {:stop-on-100? false})]
+                       (assoc (dissoc resp :body) :step :zero-byte-put)))
+                   (catch Throwable e
+                     (reset! reused? false)
+                     {:step :zero-byte-put :io-error (str (.getSimpleName (class e)) ": " (.getMessage e))}))]
+          (when (proceed? s1)
+            ;; Step 2: Non-empty PUT with Expect: 100-continue on the SAME socket
+            (let [s2 (try
+                       (let [hdrs (signed-wire-headers
+                                   {:method "PUT" :endpoint endpoint :path nonempty-path :body payload-bytes
+                                    :extra-headers {"Content-Length" (str expected-len)
+                                                    "Expect" "100-continue"
+                                                    "Connection" "keep-alive"}
+                                    :access-key access-key :secret-key secret-key :region region})]
+                         (write-http-request-head! out "PUT" nonempty-path host-header hdrs)
+                         (.setSoTimeout sock (int expect-timeout-ms))
+                         (let [pre (try
+                                     (read-http-response! in {:stop-on-100? true})
+                                     (catch SocketTimeoutException _
+                                       {:expect-timeout? true :missing-100-continue? true}))]
+                           (.setSoTimeout sock (int timeout-ms))
+                           (cond
+                             (:continue? pre)
+                             (do
+                               (.write out payload-bytes)
+                               (.flush out)
+                               (let [final-resp (read-http-response! in {:stop-on-100? false})]
+                                 (assoc (dissoc final-resp :body)
+                                        :step :nonempty-put
+                                        :interim-statuses (into (vec (:interim-statuses pre))
+                                                                (:interim-statuses final-resp))
+                                        :post-body-interim-statuses (vec (:interim-statuses final-resp)))))
+
+                             (:expect-timeout? pre)
+                             (do
+                               (reset! reused? false)
+                               (assoc pre :step :nonempty-put))
+
+                             (or (:eof? pre) (:eof-in-headers? pre) (:malformed-status-line pre))
+                             (do
+                               (reset! reused? false)
+                               (assoc pre :step :nonempty-put))
+
+                             :else
+                             (assoc (dissoc pre :body)
+                                    :step :nonempty-put
+                                    :missing-100-continue? true
+                                    :pre-body-status (:status pre)))))
+                       (catch Throwable e
+                         (reset! reused? false)
+                         {:step :nonempty-put :io-error (str (.getSimpleName (class e)) ": " (.getMessage e))}))]
+              (when (proceed? s2)
+                ;; Step 3: GET non-empty object on SAME keep-alive socket
+                (let [s3 (try
+                           (let [hdrs (signed-wire-headers
+                                       {:method "GET" :endpoint endpoint :path nonempty-path :body empty-bytes
+                                        :extra-headers {"Connection" "keep-alive"}
+                                        :access-key access-key :secret-key secret-key :region region})]
+                             (write-http-request-head! out "GET" nonempty-path host-header hdrs)
+                             (let [resp (read-http-response! in {:stop-on-100? false})
+                                   body ^bytes (:body resp)]
+                               (cond-> (assoc (dissoc resp :body)
+                                              :step :get-nonempty
+                                              :expected-length expected-len
+                                              :expected-sha256 expected-sha)
+                                 (bytes? body)
+                                 (assoc :actual-length (alength body)
+                                        :actual-sha256 (sha256-hex body)))))
+                           (catch Throwable e
+                             (reset! reused? false)
+                             {:step :get-nonempty :io-error (str (.getSimpleName (class e)) ": " (.getMessage e))}))]
+                  (when (proceed? s3)
+                    ;; Step 4: GET 0-byte object on SAME keep-alive socket
+                    (let [s4 (try
+                               (let [hdrs (signed-wire-headers
+                                           {:method "GET" :endpoint endpoint :path empty-path :body empty-bytes
+                                            :extra-headers {"Connection" "close"}
+                                            :access-key access-key :secret-key secret-key :region region})]
+                                 (write-http-request-head! out "GET" empty-path host-header hdrs)
+                                 (let [resp (read-http-response! in {:stop-on-100? false})
+                                       body ^bytes (:body resp)]
+                                   (cond-> (assoc (dissoc resp :body) :step :get-zero-byte)
+                                     (bytes? body)
+                                     (assoc :actual-length (alength body)
+                                            :actual-sha256 (sha256-hex body)))))
+                               (catch Throwable e
+                                 (reset! reused? false)
+                                 {:step :get-zero-byte :io-error (str (.getSimpleName (class e)) ": " (.getMessage e))}))]
+                      (swap! steps conj s4))))))))))
+    (let [result {:endpoint endpoint
+                  :bucket bucket
+                  :reused-connection? (and @reused? (= 4 (count @steps)))
+                  :steps @steps}
+          anomalies (detect-expect-100-continue-anomalies result)]
+      (assoc result :ok? (empty? anomalies) :anomalies anomalies))))

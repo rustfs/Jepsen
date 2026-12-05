@@ -76,14 +76,16 @@
       (not (str/blank? upgrade-from-binary))))
 
 (defn- expansion-options [opts]
-  (let [{:keys [topology expansion-mode expansion-scenario candidate-sha256 local-binary rustfs-env]} opts]
+  (let [{:keys [topology expansion-mode expansion-scenario candidate-sha256 local-binary rustfs-env]} opts
+        expected-pools (expansion/scenario-pool-count expansion-scenario)]
     (when-not (and (expansion/profiles topology) (#{:hot :cold} expansion-mode)
-                   local-binary candidate-sha256 (= 2 (:pools opts))
+                   local-binary candidate-sha256 (= expected-pools (:pools opts))
                    (>= (long (:concurrency opts)) 2)
                    (empty? rustfs-env)
                    (expansion/scenario-supported? topology expansion-mode expansion-scenario))
-      (throw (ex-info "Expansion gate requires a pinned candidate, two pools, at least two client threads and an explicit supported mode/profile. Geometry and environment are owned by the gate fixture."
+      (throw (ex-info "Expansion gate requires a pinned candidate, matching pool count, at least two client threads and an explicit supported mode/profile. Geometry and environment are owned by the gate fixture."
                       {:topology topology :mode expansion-mode :scenario expansion-scenario
+                       :expected-pools expected-pools :actual-pools (:pools opts)
                        :candidate-pinned? (boolean (and local-binary candidate-sha256))})))
     (when (binary-swap-requested? opts)
       (throw (ex-info "Expansion gate evidence must stay on the pinned candidate. Remove rolling-upgrade and upgrade-from-binary."
@@ -94,7 +96,7 @@
     (assoc opts :expansion-gate? true :expansion-policy (expansion/policy topology expansion-scenario))))
 
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, dual-3x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, 4x8, 8x8, 12x4, dual-3x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
@@ -312,16 +314,21 @@
                                  expand-single? 1
                                  :else pools))
         dynamic-env-atom (atom {})
-        nodes (topo/resolve-nodes (:nodes opts) (:topology opts) (:host-template opts) pools)
+        nodes (if expansion?
+                (topo/resolve-node-count (:nodes opts)
+                                         (expansion/required-nodes (:topology opts) (:expansion-scenario opts))
+                                         (:host-template opts))
+                (topo/resolve-nodes (:nodes opts) (:topology opts) (:host-template opts) pools))
         db-impl (rdb/db)
         opts' (cond-> (assoc opts
-                            :pools pools
-                            :active-pools-atom active-pools-atom
-                            :dynamic-env-atom dynamic-env-atom
-                            :nodes nodes
-                            :db db-impl)
+                             :pools pools
+                             :active-pools-atom active-pools-atom
+                             :dynamic-env-atom dynamic-env-atom
+                             :nodes nodes
+                             :db db-impl)
                 expansion?
-                (assoc :active-expansion-nodes
+                (assoc :node-drives (expansion/node-drives-map nodes (:topology opts) (:expansion-scenario opts))
+                       :active-expansion-nodes
                        (atom (if (pos? @active-pools-atom)
                                (subvec nodes 0 (:nodes (topo/topologies (:topology opts))))
                                []))))

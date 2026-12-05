@@ -44,11 +44,12 @@ Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemes
 
 ## Official Topologies
 
-| Topology | Nodes × Drives | Total Drives | Parity | Read Quorum (`R`) | Write Quorum (`W`) | `RUSTFS_VOLUMES` Expansion |
-|---|---:|---:|---:|---:|---:|---|
-| `4x4` | 4 × 4 | 16 | 4 | 12 | 12 | `http://n{1...4}:9000/var/lib/rustfs/data{1...4}` |
-| `3x2` | 3 × 2 | 6 | 3 | 3 | 4 | `http://n{1...3}:9000/var/lib/rustfs/data{1...2}` |
-| `4x2` | 4 × 2 | 8 | 4 | 4 | 5 | `http://n{1...4}:9000/var/lib/rustfs/data{1...2}` |
+| Topology | Nodes × Drives | Total Drives | Erasure Sets | Parity | Read Quorum (`R`) | Write Quorum (`W`) | `RUSTFS_VOLUMES` Expansion |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `4x8` | 4 × 8 | 32 | 2 × 16 | 4 | 12 | 12 | `http://n{1...4}:9000/var/lib/rustfs/data{1...8}` |
+| `4x4` | 4 × 4 | 16 | 1 × 16 | 4 | 12 | 12 | `http://n{1...4}:9000/var/lib/rustfs/data{1...4}` |
+| `3x2` | 3 × 2 | 6 | 1 × 6 | 3 | 3 | 4 | `http://n{1...3}:9000/var/lib/rustfs/data{1...2}` |
+| `4x2` | 4 × 2 | 8 | 1 × 8 | 4 | 4 | 5 | `http://n{1...4}:9000/var/lib/rustfs/data{1...2}` |
 
 The DB harness always exports a shared `RUSTFS_RPC_SECRET` (`--rpc-secret`, default `jepsen-rpc-secret`). RustFS will not derive internode RPC authentication when either root credential is still the public default `rustfsadmin`, which is what this suite uses. It sets `RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true` only when every data directory on a node has the same `st_dev` (the Docker one-volume-per-node layout). Separate disks keep RustFS's physical-disk independence check on.
 
@@ -116,9 +117,11 @@ Jepsen stores every run under `store/rustfs-<topology>-<workload>/latest/`:
 
 Run the [Jepsen Expansion Release Gate](.github/workflows/expansion-gate.yml) with the candidate URL and SHA-256. The workflow accepts a Linux executable or Debian package and records the executable digest in the evidence. The hosted harness provisions isolated SSH nodes and separate device mounts.
 
-The matrix uses CLI topology and RustFS STANDARD parity rules. Fresh two- and three-drive erasure sets start with EC1. The six-drive profile starts with EC3 and permits explicit EC0 and EC1 when configured. A standalone single-drive node starts with EC0 and rejects single-drive pool append. An eight-drive pool can append a four-drive pool with shared EC2, while shared EC4 exceeds the smaller pool's capacity. A separate case rejects parity drift between existing and joining members.
-
-Each supported append runs through both RustFS hot reload and cold restart. The gate stages each node's startup file before the hot cutover, checks retained process identity and live S3 writes, then validates the persisted configuration, disk format membership, object versions, paginated listing, and decommissioned pool removal. The `2x2` and `3x2` cases also check the distinct read and write outcomes when one node is stopped. Per-lane histories and comparison results stay available when a case fails.
+The matrix enforces the RustFS pool expansion product contract — strict uniform erasure stripe width `W` and effective EC parity `M` across all pools:
+- **Positive same-width appends**: `1x1 + 1x1`, `1x2`, `1x4`, `2x2`, `3x2`, `4x2`, `4x4`, `4x8`, plus multi-set variable-shape same-width layouts (`1x4 + 2x2` [W=4 EC:2], `4x4 [1×16] + 4x8 [2×16]` [W=16 EC:4]). Pass `--large` (or `JEPSEN_EXPANSION_LARGE=1`) on an 8-node fleet to run the `4x2`, `4x4`, `4x8`, and `multiset-4x4-4x8` lanes.
+- **File-staged (`append`) and direct API (`direct-append`) hot expansion**: covers both pre-staged startup files and direct `volumesSpec` submission while existing nodes retain their old `jepsen-expansion.env` on disk, verifying every node's persisted `jepsen-expansion.env` matches the new topology before any restart.
+- **Negative policy & config-drift rejections** (both hot and cold): rejects mixed stripe widths (`mixed-width`: `2x4` W=8 EC:2 + `1x4` W=4 EC:2; `snsd-mixed-width`: `1x1` W=1 + `1x4` W=4), parity-capacity violations (`parity-capacity`), and per-node config drift where all nodes share identical `RUSTFS_VOLUMES` yet differ in `RUSTFS_STORAGE_CLASS_STANDARD` (`parity-drift`, `retained-ec-drift`) or `RUSTFS_ERASURE_SET_DRIVE_COUNT` (`stripe-width-drift`).
+- **True `RUSTFS_CONFIG_FILE` restart, rolling + full restart, cross-node cutover canaries, faults, rebalance & decommission**: every node boots by sourcing only `RUSTFS_CONFIG_FILE` on the node itself (never merging parsed topology vars into child env), passes both node-by-node rolling restart and simultaneous full restart, spreads live cutover canaries across coordinator, non-coordinator retained peers, and joining nodes, injects expansion-window faults (`fault-peer-commit-drop`, `fault-config-write-ro`, `fault-retry-idempotency`), and verifies rebalance (`POST /rebalance/start`, `GET /rebalance/status`, 409 conflicts during maintenance/decommission) and decommission safety before retiring Pool 0. Per-lane histories and comparison results stay available when a case fails.
 
 ## Documentation
 
