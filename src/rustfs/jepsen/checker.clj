@@ -1295,38 +1295,58 @@
          :errors errors}))))
 
 (defn degraded-put-admission-checker
-  "Check coverage and availability for a phased EC12+4 single-node outage."
-  [victim]
+  "Check write availability in the first outage and verify the returned node is required for reads."
+  [victim cut-node]
   (reify checker/Checker
     (check [_ test history _]
-      (let [killed? (some #(and (= :info (:type %)) (= :kill (:f %))
-                                (= {victim :killed} (:value %))) history)
-            started? (some #(and (= :info (:type %)) (= :start (:f %))
-                                 (= :started (get (:value %) victim))) history)
-            ready? (some #(and (= :info (:type %)) (= :wait-cluster-ready (:f %))
-                               (= :all-nodes-ready (:value %))) history)
+      (let [events (vec history)
+            witness (fn [after pred]
+                      (when (some? after)
+                        (first (keep-indexed (fn [index op]
+                                               (when (and (> index after) (pred op)) index))
+                                             events))))
+            killed (fn [node op]
+                     (and (= :info (:type op)) (= :kill (:f op)) (= {node :killed} (:value op))))
+            started (fn [node op]
+                      (and (= :info (:type op)) (= :start (:f op))
+                           (= :started (get (:value op) node))))
+            outage (witness -1 (partial killed victim))
+            rejoin (witness outage (partial started victim))
+            ready (witness rejoin #(and (= :info (:type %)) (= :wait-cluster-ready (:f %))
+                                        (= :all-nodes-ready (:value %))))
+            drained (witness ready #(and (= :ok (:type %)) (= :await-mrf-drain (:f %))))
+            cut (witness drained (partial killed cut-node))
+            restored (witness cut (partial started cut-node))
             survivors (disj (set (:nodes test)) victim)
+            readers (disj (set (:nodes test)) cut-node)
             writes (filter #(and (= :write (:f %)) (= :outage (:admission-phase %))
                                  (survivors (:coordinator %))
-                                 (#{:ok :info :fail} (:type %))) history)
+                                 (#{:ok :info :fail} (:type %)))
+                           (when (and outage rejoin) (subvec events (inc outage) rejoin)))
             acked (into #{} (comp (filter #(= :ok (:type %))) (map :coordinator)) writes)
             failed (remove #(= :ok (:type %)) writes)
-            unavailable (filter #(and (vector? (:error %))
-                                      (= 503 (nth (:error %) 1 nil))) writes)
-            reads (filter #(and (= :read (:f %)) (= :rejoined (:admission-phase %))
-                                (#{:ok :info :fail} (:type %))) history)
-            observed (into {} (map (juxt :coordinator :value)) (filter #(= :ok (:type %)) reads))]
+            unavailable (filter #(and (vector? (:error %)) (= 503 (nth (:error %) 1 nil))) writes)
+            read-values (fn [phase start end]
+                          (into {}
+                                (for [op (subvec events (inc start) end)
+                                      :when (and (= :ok (:type op)) (= :read (:f op))
+                                                 (= phase (:admission-phase op)))]
+                                  [(:coordinator op) (:value op)])))
+            observed (when (and drained cut) (read-values :rejoined drained cut))
+            reduced (when (and cut restored) (read-values :reduced-quorum cut restored))]
         {:valid? (cond
-                   (not (and killed? started? ready?)) :unknown
                    (seq failed) false
-                   (< (count acked) 2) :unknown
+                   (not (and outage rejoin ready drained cut restored (<= 2 (count acked)))) :unknown
                    (or (not= (set (:nodes test)) (set (keys observed)))
-                       (not= 1 (count (set (vals observed))))
-                       (some nil? (vals observed))) false
+                       (not= readers (set (keys reduced)))
+                       (not= 1 (count (set (concat (vals observed) (vals reduced)))))
+                       (some nil? (vals reduced))) false
                    :else true)
-         :outage-observed? (boolean killed?)
-         :rejoin-observed? (boolean (and started? ready?))
+         :outage-observed? (some? outage)
+         :rejoin-observed? (some? ready)
+         :reduced-quorum-observed? (boolean (and cut restored))
          :successful-coordinators acked
          :survivor-put-errors (count failed)
          :survivor-503s (count unavailable)
-         :post-rejoin-values observed}))))
+         :post-rejoin-values observed
+         :reduced-quorum-values reduced}))))
