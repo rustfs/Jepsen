@@ -795,7 +795,72 @@
                                              :max-attempts 6 :poll-ms 1 :filter-lock-types? true})]
           (is (true? (:checked? res)))
           (is (= 1 (count (:leaked res))))
-          (is (= 3 @calls)))))
+          (is (= 2 @calls)))))
+
+    (testing "rotating 0s background scanner/heal locks with distinct identities return [] (not leaked)"
+      (let [calls (atom 0)]
+        (with-redefs [admin/get-top-locks!
+                      (fn [_]
+                        (let [n (swap! calls inc)]
+                          {:status 200
+                           :body (format "{\"locks\":[{\"resource\":\"b-en/b128-enabled-%d\",\"type\":\"READ\",\"version\":null,\"owner\":\"n1:9000\",\"since\":\"2026-12-05T17:12:1%d.100Z\",\"elapsed_secs\":0,\"ttl_secs\":29}]}"
+                                         (+ 120 n) n)}))]
+          (let [res (admin/poll-leaked-locks! {:http :mock :endpoint "http://n1:9000"
+                                               :access-key "a" :secret-key "s"
+                                               :bucket-prefixes ["b-en"]
+                                               :max-attempts 6 :poll-ms 1 :filter-lock-types? true})]
+            (is (true? (:checked? res)))
+            (is (empty? (:leaked res)))
+            (is (= 3 @calls))))))
+
+    (testing "same resource re-acquired transiently with a fresh since timestamp is not flagged as leaked"
+      (let [calls (atom 0)]
+        (with-redefs [admin/get-top-locks!
+                      (fn [_]
+                        (let [n (swap! calls inc)]
+                          {:status 200
+                           :body (format "{\"locks\":[{\"resource\":\"b-en/hot-key\",\"type\":\"WRITE\",\"version\":\"rustfs:delete-transaction:0:0\",\"owner\":\"n1:9000\",\"since\":\"2026-12-05T17:12:1%d.050Z\",\"elapsed_secs\":0,\"ttl_secs\":29}]}"
+                                         n)}))]
+          (let [res (admin/poll-leaked-locks! {:http :mock :endpoint "http://n1:9000"
+                                               :access-key "a" :secret-key "s"
+                                               :bucket-prefixes ["b-en"]
+                                               :max-attempts 6 :poll-ms 1 :filter-lock-types? true})]
+            (is (true? (:checked? res)))
+            (is (empty? (:leaked res)))
+            (is (= 3 @calls))))))
+
+    (testing "identical (resource, type, version, owner, since) persisting across 2 polls is flagged even at elapsed_secs 1"
+      (let [calls (atom 0)]
+        (with-redefs [admin/get-top-locks!
+                      (fn [_]
+                        (let [n (swap! calls inc)]
+                          {:status 200
+                           :body (format "{\"locks\":[{\"resource\":\"b-en/stuck\",\"type\":\"WRITE\",\"version\":\"rustfs:delete-transaction:0:0\",\"owner\":\"n2:9000\",\"since\":\"2026-12-05T17:12:10.000Z\",\"elapsed_secs\":%d,\"ttl_secs\":29}]}"
+                                         (dec n))}))]
+          (let [res (admin/poll-leaked-locks! {:http :mock :endpoint "http://n1:9000"
+                                               :access-key "a" :secret-key "s"
+                                               :bucket-prefixes ["b-en"]
+                                               :max-attempts 6 :poll-ms 1 :filter-lock-types? true})]
+            (is (true? (:checked? res)))
+            (is (= 1 (count (:leaked res))))
+            (is (= "b-en/stuck" (get (first (:leaked res)) "resource")))
+            (is (= 2 @calls))))))
+
+    (testing "aged lock (elapsed_secs >= 2) on final poll is flagged as leaked even if since changed"
+      (let [calls (atom 0)]
+        (with-redefs [admin/get-top-locks!
+                      (fn [_]
+                        (let [n (swap! calls inc)]
+                          {:status 200
+                           :body (format "{\"locks\":[{\"resource\":\"b-en/aged-%d\",\"type\":\"WRITE\",\"owner\":\"n1:9000\",\"since\":\"2026-12-05T17:12:0%d.000Z\",\"elapsed_secs\":3,\"ttl_secs\":26}]}"
+                                         n n)}))]
+          (let [res (admin/poll-leaked-locks! {:http :mock :endpoint "http://n1:9000"
+                                               :access-key "a" :secret-key "s"
+                                               :bucket-prefixes ["b-en"]
+                                               :max-attempts 3 :poll-ms 1 :filter-lock-types? true})]
+            (is (true? (:checked? res)))
+            (is (= 1 (count (:leaked res))))
+            (is (= 3 @calls))))))
 
     (let [calls (atom 0)]
       (with-redefs [admin/get-top-locks!

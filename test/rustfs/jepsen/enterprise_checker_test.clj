@@ -4,9 +4,12 @@
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.generator :as gen]
+            [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.composite-workloads :as cw]
+            [rustfs.jepsen.core :as core]
             [rustfs.jepsen.enterprise-checkers :as ec]
             [rustfs.jepsen.enterprise-workloads :as ew]
             [rustfs.jepsen.s3 :as s3]
@@ -580,19 +583,43 @@
         (client/teardown! c2 opts)
         (is (= 1 @stop-calls)))))
 
-  (testing "quota-workload seeds 64-byte q-seed during setup and warms up CopyObject from q-seed"
+  (testing "quota-workload retries q-seed PUT during setup and warms up :put q-seed before :copy"
     (let [opts {:nodes ["n1"] :bucket "q-bkt" :s3-port 9000 :quota-limit-bytes 4096}
           wl (ew/quota-workload opts)
+          attempts (atom 0)
           seeded (atom [])]
       (with-redefs [s3/make-client (constantly :c)
                     s3/close-client! (constantly nil)
                     s3/ensure-bucket! (constantly :ok)
                     s3/put-object! (fn [_ b k body & _]
-                                     (swap! seeded conj [b k (count body)])
-                                     {:etag "e" :sha256 "s"})
+                                     (if (< (swap! attempts inc) 3)
+                                       (throw (RuntimeException. "transient startup jitter"))
+                                       (do (swap! seeded conj [b k (count body)])
+                                           {:etag "e" :sha256 "s"})))
                     admin/make-http-client (constantly :h)
                     admin/close-http-client! (constantly nil)
                     admin/set-bucket-quota! (constantly {:status 200 :body "{}"})]
         (client/setup! (:client wl) opts)
-        (is (= [["q-bkt" "q-seed" 64]] @seeded))
-        (is (some? (:warmup-generator wl)))))))
+        (is (= 3 @attempts))
+        (is (= [["q-bkt" "q-seed" 64]] @seeded))))
+
+    (let [opts {:workload :quota :topology :1x4 :host-template "n%d" :pools 1
+                :nodes ["n1"] :concurrency 1 :rate 100 :time-limit 0 :faults #{} :bucket "q-bkt"
+                :s3-port 9000 :access-key "k" :secret-key "s"}
+          test (core/rustfs-test opts)
+          complete (fn [_ op] (-> op (assoc :type :ok) (update :time + 10000000)))
+          events (gtest/simulate test (gen/context test) (:generator test) complete)
+          invokes (vec (gtest/invocations events))
+          put-seed-idx (first (keep-indexed (fn [i op]
+                                              (when (and (= :put (:f op))
+                                                         (= "q-seed" (get-in op [:value :key])))
+                                                i))
+                                            invokes))
+          copy-seed-idx (first (keep-indexed (fn [i op]
+                                               (when (and (= :copy (:f op))
+                                                          (= "q-seed" (get-in op [:value :src-key])))
+                                                 i))
+                                             invokes))]
+      (is (number? put-seed-idx))
+      (is (number? copy-seed-idx))
+      (is (< put-seed-idx copy-seed-idx)))))

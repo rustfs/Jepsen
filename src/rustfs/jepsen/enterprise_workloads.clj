@@ -130,11 +130,18 @@
               (when (<= 200 (:status resp) 299)
                 (swap! state assoc :quota-limit-bytes limit-bytes)))
             (catch Throwable _))
-          ;; Seed a tiny permanent source key (64 bytes << 4096B hard limit) so
-          ;; CopyObject operations are never starved by 404 or full-bucket 512B puts.
-          (try
-            (s3/put-object! c bucket "q-seed" (apply str (repeat 64 "S")))
-            (catch Throwable _)))
+          ;; Seed a tiny permanent source key (64 bytes << 4096B hard limit) with
+          ;; retries so CopyObject operations are never starved by startup jitter
+          ;; or 404s.
+          (let [seed-body (apply str (repeat 64 "S"))]
+            (loop [attempt 1]
+              (let [seeded? (try
+                              (s3/put-object! c bucket "q-seed" seed-body)
+                              true
+                              (catch Throwable _ false))]
+                (when (and (not seeded?) (< attempt 5))
+                  (Thread/sleep 300)
+                  (recur (inc attempt)))))))
 
         :worm
         ;; Couple WORM + ILM Expiration + pre-lock upgrade candidate in the same Object Lock bucket
@@ -1091,8 +1098,11 @@
                         {:type :invoke :f :admin-probe :value {:path (admin/quota-stats-path bucket)}})])
             (echeck/quota-checker)
             :final-op :quota-check)
-           :warmup-generator (gen/once {:type :invoke :f :copy
-                                        :value {:src-key "q-seed" :dst-key "q-copy-0"}}))))
+           :warmup-generator (gen/phases
+                              (gen/once {:type :invoke :f :put
+                                         :value {:key "q-seed" :body (apply str (repeat 64 "S"))}})
+                              (gen/once {:type :invoke :f :copy
+                                         :value {:src-key "q-seed" :dst-key "q-copy-0"}})))))
 
 (defn on-demand-migration-workload [opts]
   (assoc (mk-enterprise-workload

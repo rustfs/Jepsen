@@ -445,10 +445,11 @@
           (is (= 200 (:status resp)))
           (is (= 3 @calls))))))
 
-  (testing "UnversionedOverwriteRecoveryClient allocates unique keys per probe invocation"
+  (testing "UnversionedOverwriteRecoveryClient allocates unique keys per probe and invokes object-scoped non-recursive heal"
     (let [wl (stw/unversioned-overwrite-recovery-workload {:bucket "ovr-bkt"})
           cl (assoc (:client wl) :conn :mock-conn :http :mock-http :node "n1" :endpoint "http://n1:9000")
-          put-keys (atom [])]
+          put-keys (atom [])
+          heal-calls (atom [])]
       (with-redefs [s3/put-object! (fn [_ _ k body & _]
                                      (swap! put-keys conj k)
                                      {:sha256 (s3/sha256-hex body) :etag "e"})
@@ -458,7 +459,9 @@
                                                                               (topo/non-inline-object-bytes :3x2 false))]
                                        {:sha256 (s3/sha256-hex p1) :etag "e" :bytes p1}))
                     c/on-nodes (fn [_ _ _] {"n1" "" "n2" "" "n3" ""})
-                    admin/wait-bucket-heal! (constantly {:status 200 :body "{\"summary\":\"finished\"}"})]
+                    admin/wait-bucket-heal! (fn [opts]
+                                              (swap! heal-calls conj (select-keys opts [:bucket :prefix :recursive?]))
+                                              {:status 200 :body "{\"summary\":\"finished\"}"})]
         (let [test-map {:topology :3x2 :nodes ["n1" "n2" "n3"] :s3-port 9000}
               op1 (client/invoke! cl test-map {:type :invoke :f :witnessed-overwrite-heal-probe :value {:probe-id 1}})
               op2 (client/invoke! cl test-map {:type :invoke :f :witnessed-overwrite-heal-probe :value {:probe-id 2}})]
@@ -467,7 +470,28 @@
           (is (= "ovr-witnessed-1" (get-in op1 [:value :key])))
           (is (= "ovr-witnessed-2" (get-in op2 [:value :key])))
           (is (= #{"ovr-witnessed-1" "ovr-witnessed-2"} (set @put-keys)))
-          (is (= #{"ovr-witnessed-1" "ovr-witnessed-2"} (:witnessed-keys @(:state cl))))))))
+          (is (= #{"ovr-witnessed-1" "ovr-witnessed-2"} (:witnessed-keys @(:state cl))))
+          (is (= [{:bucket "ovr-bkt" :prefix "ovr-witnessed-1" :recursive? false}
+                  {:bucket "ovr-bkt" :prefix "ovr-witnessed-2" :recursive? false}]
+                 @heal-calls))))))
+
+  (testing "wait-overwrite-residue-cleared! polls until async rollback residue clears and triggers reheal once if needed"
+    (let [scans (atom 0)
+          reheals (atom 0)
+          slots [{:node "n1" :drive-idx 1 :dir "/var/lib/rustfs/data1"}]]
+      (with-redefs [c/on-nodes
+                    (fn [_ _ _]
+                      (if (<= (swap! scans inc) 2)
+                        {"n1" "BKP|/var/lib/rustfs/data1/b/k/uuid/xl.meta.bkp\nRCPT|/var/lib/rustfs/data1/b/k/uuid/xl.meta.overwrite-aborted\n"}
+                        {"n1" ""}))]
+        (let [res (stw/wait-overwrite-residue-cleared!
+                   {:nodes ["n1"]} slots "b" "k"
+                   {:max-wait-ms 2000 :poll-ms 1 :reheal-fn #(swap! reheals inc)})]
+          (is (true? (:residue-checked? res)))
+          (is (empty? (:residual-backup-files res)))
+          (is (empty? (:residual-receipt-files res)))
+          (is (= 3 @scans))
+          (is (= 1 @reheals))))))
 
   (testing "unversioned-overwrite-recovery isolates :ec2-split-slowtail-probe before restart and assigns unique probe-ids"
     (let [opts {:workload :unversioned-overwrite-recovery :topology :3x2 :host-template "n%d" :pools 1

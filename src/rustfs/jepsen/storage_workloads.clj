@@ -1106,6 +1106,32 @@
      :residual-backup-files @bkps
      :residual-receipt-files @rcpts}))
 
+(defn wait-overwrite-residue-cleared!
+  "Verify that `<bucket>/<key>` has zero `xl.meta.bkp` or
+  `xl.meta.overwrite-aborted` residue after object-scoped heal. Returns
+  immediately when clean; otherwise polls up to `max-wait-ms` (default 5000ms,
+  sleeping `poll-ms` between scans) while invoking optional `reheal-fn` once
+  if async rollback cleanup is still finishing."
+  ([test slots bucket key]
+   (wait-overwrite-residue-cleared! test slots bucket key {}))
+  ([test slots bucket key {:keys [max-wait-ms poll-ms reheal-fn]
+                           :or {max-wait-ms 5000 poll-ms 500}}]
+   (let [deadline (+ (System/currentTimeMillis) (long max-wait-ms))
+         sleep-ms (max 0 (long poll-ms))]
+     (loop [attempt 1
+            rehealed? false]
+       (let [residue (scan-overwrite-residue! test slots bucket key)
+             clean? (and (empty? (:residual-backup-files residue))
+                         (empty? (:residual-receipt-files residue)))]
+         (if (or clean? (>= (System/currentTimeMillis) deadline))
+           residue
+           (do
+             (when (and reheal-fn (not rehealed?) (= attempt 2))
+               (try (reheal-fn) (catch Throwable _ nil)))
+             (when (pos? sleep-ms)
+               (Thread/sleep sleep-ms))
+             (recur (inc attempt) (or rehealed? (= attempt 2))))))))))
+
 (defrecord UnversionedOverwriteRecoveryClient [conn http node endpoint base-bucket state]
   client/Client
   (open! [this test node]
@@ -1162,18 +1188,23 @@
                   _ (stage-overwrite-split! test aborted-slots surviving-slots unver-bkt k
                                             {:live-gen "v2" :surviving-gen "v1" :backup-gen "v1"
                                              :write-receipt? true :skew-mtime? false})
-                  heal-resp (serialized-wait-bucket-heal! heal-lock
-                                                          {:http http
-                                                           :endpoint remote-ep
-                                                           :bucket unver-bkt
-                                                           :prefix k
-                                                           :scan-mode 1
-                                                           :access-key (:access-key test)
-                                                           :secret-key (:secret-key test)
-                                                           :wait-timeout-ms 30000})
+                  heal-opts {:http http
+                             :endpoint remote-ep
+                             :bucket unver-bkt
+                             :prefix k
+                             :recursive? false
+                             :scan-mode 1
+                             :access-key (:access-key test)
+                             :secret-key (:secret-key test)
+                             :wait-timeout-ms 30000}
+                  heal-resp (serialized-wait-bucket-heal! heal-lock heal-opts)
                   heal-ok? (and (number? (:status heal-resp)) (<= 200 (:status heal-resp) 299))
                   obs (observe-object conn unver-bkt k)
-                  residue (scan-overwrite-residue! test slots unver-bkt k)]
+                  residue (wait-overwrite-residue-cleared!
+                           test slots unver-bkt k
+                           {:max-wait-ms 5000
+                            :poll-ms 500
+                            :reheal-fn #(serialized-wait-bucket-heal! heal-lock heal-opts)})]
               (swap! state (fn [s]
                              (-> s
                                  (assoc-in [:expected-objects k] {:sha256 (:sha256 r1)})
@@ -1208,7 +1239,7 @@
                                              :write-receipt? false :skew-mtime? true})
                   _ (try (serialized-wait-bucket-heal! heal-lock
                                                        {:http http :endpoint remote-ep :bucket unver-bkt
-                                                        :prefix k :scan-mode 1
+                                                        :prefix k :recursive? false :scan-mode 1
                                                         :access-key (:access-key test) :secret-key (:secret-key test)
                                                         :wait-timeout-ms 15000})
                          (catch Throwable _ nil))
@@ -1250,7 +1281,7 @@
                                              :write-receipt? true :skew-mtime? false})
                   _ (try (serialized-wait-bucket-heal! heal-lock
                                                        {:http http :endpoint remote-ep :bucket unver-bkt
-                                                        :prefix k :scan-mode 1
+                                                        :prefix k :recursive? false :scan-mode 1
                                                         :access-key (:access-key test) :secret-key (:secret-key test)
                                                         :wait-timeout-ms 15000})
                          (catch Throwable _ nil))
@@ -1293,7 +1324,7 @@
                              (try
                                (serialized-wait-bucket-heal! heal-lock
                                                              {:http http :endpoint remote-ep :bucket unver-bkt
-                                                              :prefix k :scan-mode 1
+                                                              :prefix k :recursive? false :scan-mode 1
                                                               :access-key (:access-key test) :secret-key (:secret-key test)
                                                               :wait-timeout-ms 20000})
                                (catch Throwable _ nil)))
@@ -1384,7 +1415,7 @@
                   r-final (s3/put-object! conn unver-bkt k p-final)
                   _ (try (serialized-wait-bucket-heal! heal-lock
                                                        {:http http :endpoint remote-ep :bucket unver-bkt
-                                                        :prefix k :scan-mode 1
+                                                        :prefix k :recursive? false :scan-mode 1
                                                         :access-key (:access-key test) :secret-key (:secret-key test)
                                                         :wait-timeout-ms 20000})
                          (catch Throwable _ nil))
