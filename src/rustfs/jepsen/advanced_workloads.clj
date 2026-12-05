@@ -749,23 +749,21 @@
     (if (empty? nodes)
       {:logs-inspected? false}
       (try
-        (let [script (str "if [ -f \"" rdb/log-file "\" ]; then "
-                          "  c1=$(grep -ci 'ENHANCE_YOUR_CALM' \"" rdb/log-file "\" 2>/dev/null || true); "
-                          "  c2=$(grep -ci 'internode body stalled' \"" rdb/log-file "\" 2>/dev/null || true); "
-                          "  c3=$(grep -ci 'namespace_lock_timeout' \"" rdb/log-file "\" 2>/dev/null || true); "
-                          "  echo \"$c1 $c2 $c3\"; "
-                          "else echo '0 0 0'; fi")
-              res (c/on-nodes test nodes (fn [_ _] (c/su (c/exec :bash :-c script))))
-              totals (reduce (fn [[a b c] raw]
-                               (let [[x y z] (mapv #(try (Long/parseLong %) (catch Throwable _ 0))
-                                                   (str/split (str/trim (str raw)) #"\s+"))]
-                                 [(+ a (or x 0)) (+ b (or y 0)) (+ c (or z 0))]))
-                             [0 0 0]
-                             (vals res))]
+        (let [counts (c/on-nodes test nodes
+                       (fn [_ _]
+                         (let [raw (c/su
+                                    (c/exec :awk
+                                            (str "{line=tolower($0); if (line ~ /enhance_your_calm/) goaway++; "
+                                                 "if (line ~ /internode body stalled/) stalled++; "
+                                                 "if (line ~ /namespace_lock_timeout/) lock_timeout++} "
+                                                 "END {print goaway+0, stalled+0, lock_timeout+0}")
+                                            rdb/log-file))]
+                           (mapv #(Long/parseLong %) (str/split (str/trim raw) #"\s+")))))
+              [goaway stalled lock-timeout] (apply mapv + (vals counts))]
           {:logs-inspected? true
-           :goaway-calm-count (nth totals 0)
-           :internode-body-stalled-count (nth totals 1)
-           :namespace-lock-timeout-count (nth totals 2)})
+           :goaway-calm-count goaway
+           :internode-body-stalled-count stalled
+           :namespace-lock-timeout-count lock-timeout})
         (catch Throwable e
           {:logs-inspected? false :error (.getMessage e)})))))
 
@@ -805,6 +803,13 @@
             (assoc op :type :ok :value {:key key :sha256 sha256}))
           (catch Throwable e (write-err op e))))
 
+      :h2-list
+      (try
+        (let [expected (set (keys (:streams @state)))
+              observed (into #{} (map :key) (s3/list-objects! conn bucket :prefix "h2-stream-"))]
+          (assoc op :type :ok :value {:expected expected :observed observed}))
+        (catch Throwable e (read-err op e)))
+
       :h2-stream-get
       (if-let [entry (when-let [xs (seq (vals (:streams @state)))] (rand-nth xs))]
         (try
@@ -841,7 +846,9 @@
 (defn slow-lock-rpc-h2-chaos-workload
   "Combines `:slow-lock-peer` with concurrent 4 KiB PUTs and 16 MiB streaming
   GETs, inspecting server logs/metrics for `ENHANCE_YOUR_CALM`, `internode body
-  stalled`, and `namespace_lock_timeout` storms while verifying quorum progress."
+  stalled`, and `namespace_lock_timeout` storms while verifying quorum progress.
+  With `:crash-all`, also verifies that PUT and LIST recover after a cold restart
+  of the hostname-backed cluster."
   [opts]
   (let [stream-size (* 16 1024 1024)
         key-count (:key-count opts 6)
@@ -851,9 +858,10 @@
                   (let [i (swap! seq-n inc)]
                     {:type :invoke :f :h2-small-put
                      :value {:key (str "h2-small-" (mod i key-count)) :seed i}}))
-        get-gen (fn [_ _] {:type :invoke :f :h2-stream-get})]
+        get-gen (fn [_ _] {:type :invoke :f :h2-stream-get})
+        list-gen (fn [_ _] {:type :invoke :f :h2-list})]
     {:client (SlowLockH2Client. nil nil nil (:bucket opts) stream-size state)
-     :generator (gen/mix [put-gen put-gen put-gen get-gen])
+     :generator (gen/mix [put-gen put-gen put-gen get-gen list-gen])
      :final-generator (gen/once {:type :invoke :f :h2-log-metrics-verify})
      :checker (acheck/slow-lock-rpc-h2-chaos-checker)}))
 

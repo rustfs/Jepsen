@@ -251,6 +251,41 @@
         (is (= :internode-body-stalled (-> (checker/check chk nil (mk-history stalled) {}) :errors first :type)))
         (is (= :namespace-lock-timeout-avalanche (-> (checker/check chk nil (mk-history avalanche) {}) :errors first :type)))))))
 
+(deftest cold-restart-h2-recovery-requires-post-restart-put-and-list
+  (let [chk (ac/slow-lock-rpc-h2-chaos-checker)
+        test {:nodes ["n1" "n2" "n3"] :faults #{:crash-all}}
+        crash [{:type :info :process :nemesis :f :crash-all}
+               {:type :info :process :nemesis :f :crash-all
+                :value {"n1" :killed "n2" :killed "n3" :killed}}
+               {:type :info :process :nemesis :f :restart-all}]
+        restart {:type :info :process :nemesis :f :restart-all
+                 :value {"n1" :started "n2" :started "n3" :started}}
+        put [{:type :invoke :process 0 :f :h2-small-put}
+             {:type :ok :process 0 :f :h2-small-put}]
+        list-ops [{:type :invoke :process 1 :f :h2-list}
+                  {:type :ok :process 1 :f :h2-list
+                   :value {:expected #{"h2-stream-0"} :observed #{"h2-stream-0"}}}]
+        finish [{:type :invoke :process 2 :f :h2-stream-get}
+                {:type :ok :process 2 :f :h2-stream-get
+                 :value {:found? true :expected-sha256 "sha" :actual-sha256 "sha"}}
+                {:type :invoke :process 2 :f :h2-log-metrics-verify}
+                {:type :ok :process 2 :f :h2-log-metrics-verify
+                 :value {:logs-inspected? true :goaway-calm-count 0 :quorum-progress-ok? true}}]
+        check (fn [& phases] (checker/check chk test (mk-history (apply concat phases)) {}))]
+    (testing "all-node restart plus post-restart PUT and exact LIST"
+      (is (true? (:valid? (check crash [restart] put list-ops finish)))))
+    (testing "pre-restart traffic and requests that span the next crash cannot witness recovery"
+      (is (= :unknown (:valid? (check put list-ops crash [restart] finish))))
+      (is (= :unknown (:valid? (check crash [(first put) restart (second put)] list-ops finish))))
+      (is (= :unknown (:valid? (check crash [restart] put [(first list-ops)
+                                                         (first crash)
+                                                         (second list-ops)] finish)))))
+    (testing "partial restart is inconclusive and an incorrect successful LIST fails"
+      (is (= :unknown (:valid? (check crash [(update restart :value dissoc "n3")] put list-ops finish))))
+      (is (= :incorrect-stream-object-listing
+             (-> (check crash [restart] put (assoc-in list-ops [1 :value :observed] #{}) finish)
+                 :errors first :type))))))
+
 ;; ---------------------------------------------------------------------------
 ;; 7. :s3-tables-rename-chaos
 ;; ---------------------------------------------------------------------------
