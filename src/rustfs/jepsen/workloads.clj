@@ -405,6 +405,7 @@
     (let [c (make-node-client test (first (:nodes test)))]
       (try
         (s3/ensure-bucket! c bucket :versioned? false)
+        (s3/verify-upload-part-checksum! c bucket "multipart-checksum-probe")
         (finally (s3/close-client! c)))))
 
   (invoke! [_ _test op]
