@@ -623,4 +623,5 @@
 (def explicitly-configured-workloads
   {:expansion-gate expansion/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
+   :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
    :http1-expect-continue expansion/http1-expect-continue-workload})

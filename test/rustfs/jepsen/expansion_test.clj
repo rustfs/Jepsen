@@ -3,6 +3,7 @@
             [jepsen.checker :as checker]
             [jepsen.generator :as gen]
             [jepsen.generator.context :as ctx]
+            [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.core :as core]
@@ -1017,3 +1018,433 @@
         (let [res (checker/check exp-chk exp-test h-bad {})]
           (is (false? (:valid? res)))
           (is (some #(= :movement-gate-starvation-detected (:type %)) (:errors res))))))))
+
+(deftest delete-recovery-status-and-log-invariants-bug-22
+  (testing "parse-delete-recovery-status normalizes top-level, nested metrics, camelCase, list/map pending_keys, and HTTP responses"
+    (let [nested-clean (expansion/parse-delete-recovery-status
+                        {:status 200
+                         :body "{\"enabled\":true,\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0,\"missing_quorum_waiters\":0,\"dropped_bucket_not_found\":3}}"})
+          metrics-dirty (expansion/parse-delete-recovery-status
+                         {:status 200
+                          :body "{\"metrics\":{\"delete_recovery_status\":{\"pending_keys\":[\"storm-bkt/k-0\",\"storm-bkt/k-1\"],\"failed\":4,\"missing_quorum_waiters\":1,\"outdated_xl_meta\":2,\"blocked_delete_generation_conflict\":1}}}"})
+          camel-clean (expansion/parse-delete-recovery-status
+                       {"deleteRecoveryStatus" {"pendingKeys" [] "failed" 0 "droppedBucketNotFound" 2}})
+          direct-map (expansion/parse-delete-recovery-status
+                      {:pending-keys [{:bucket "retired-bkt" :key "k-1"}] :failed 1})
+          no-block (expansion/parse-delete-recovery-status {:status 200 :body "{\"enabled\":true,\"metrics\":{}}"})
+          http-503 (expansion/parse-delete-recovery-status {:status 503 :body "ServiceUnavailable"})]
+      (is (= 0 (:pending-keys nested-clean)))
+      (is (= 0 (:failed nested-clean)))
+      (is (= 0 (:missing-quorum-waiters nested-clean)))
+      (is (= 3 (:dropped-bucket-not-found nested-clean)))
+      (is (= 2 (:pending-keys metrics-dirty)))
+      (is (= 4 (:failed metrics-dirty)))
+      (is (= 1 (:missing-quorum-waiters metrics-dirty)))
+      (is (= 2 (:outdated-xl-meta metrics-dirty)))
+      (is (= 1 (:generation-conflicts metrics-dirty)))
+      (is (= #{"storm-bkt"} (:pending-buckets metrics-dirty)))
+      (is (= 0 (:pending-keys camel-clean)))
+      (is (= 0 (:failed camel-clean)))
+      (is (= 1 (:pending-keys direct-map)))
+      (is (= #{"retired-bkt"} (:pending-buckets direct-map)))
+      (is (nil? no-block))
+      (is (nil? http-503))))
+
+  (testing "parse-delete-recovery-status-log-line extracts tracing key=value and JSON counters without false positives"
+    (is (= {:pending-keys 0 :failed 0 :missing-quorum-waiters 0}
+           (expansion/parse-delete-recovery-status-log-line
+            "INFO rustfs::delete_recovery: delete_recovery_status pending_keys=0 failed=0 missing_quorum_waiters=0")))
+    (is (= {:pending-keys 3 :failed 5 :bucket "jepsen-bug22-delete-storm"}
+           (expansion/parse-delete-recovery-status-log-line
+            "WARN delete_recovery_runtime: delete_recovery_status bucket=\"jepsen-bug22-delete-storm\" pending_keys=3 failed=5")))
+    (is (= {:pending-keys 2 :failed 1 :bucket "storm-bkt"}
+           (expansion/parse-delete-recovery-status-log-line
+            "{\"msg\":\"delete_recovery_status\",\"bucket\":\"storm-bkt\",\"pending_keys\":2,\"failed\":1}")))
+    (is (nil? (expansion/parse-delete-recovery-status-log-line
+               "INFO delete_recovery_runtime: dropping stale hint for deleted bucket storm-bkt on BucketNotFound")))
+    (is (nil? (expansion/parse-delete-recovery-status-log-line "INFO server ready"))))
+
+  (testing "analyze-delete-recovery-runtime-logs passes benign post-fix logs and detects Bug #22A/B/C/D regressions"
+    (let [benign-logs
+          {"n1" (str "INFO server ready\n"
+                     "DEBUG delete_recovery_runtime: peer n3 partitioned (MissingQuorum), awaiting peer return\n"
+                     "INFO delete_recovery_status pending_keys=2 failed=0\n"
+                     "INFO delete_recovery_runtime: peer n3:9000 returned, waking MissingQuorum waiters immediately\n"
+                     "DEBUG delete_recovery_runtime: AdoptCommit selected per-copy matching receipt authority cleanly\n"
+                     "INFO delete_recovery_runtime: classified witness-only null generation conflict cleanly\n"
+                     "INFO DeleteBucket bucket=jepsen-bug22-delete-storm settled orphan_directory and stale xl.meta non-destructively (status=204 duration=19ms)\n"
+                     "INFO delete_recovery_runtime: dropping stale hint for deleted bucket jepsen-bug22-delete-storm on BucketNotFound\n"
+                     "DEBUG delete_recovery_runtime: BucketNotFound for retired bucket pool0-bkt; hint discarded cleanly\n"
+                     "INFO delete_recovery_status pending_keys=0 failed=0 missing_quorum_waiters=0\n")
+           "n2" "INFO delete_recovery_status pending_keys=0 failed=0\n"}
+          clean (expansion/analyze-delete-recovery-runtime-logs
+                 benign-logs {:deleted-buckets ["jepsen-bug22-delete-storm"]})
+          ;; Bug #22A: stale hint spin on BucketNotFound + zombie failed > 0 + leaked pending_keys
+          bug22a (expansion/analyze-delete-recovery-runtime-logs
+                  {"n1" (str "WARN delete_recovery_runtime: BucketNotFound on deleted bucket jepsen-bug22-delete-storm, retrying hint\n"
+                             "ERROR delete_recovery_status bucket=jepsen-bug22-delete-storm pending_keys=4 failed=12\n")}
+                  {:deleted-buckets ["jepsen-bug22-delete-storm"]})
+          ;; Bug #22B: MissingQuorum 30s backoff stall and post-heal persistence
+          bug22b-backoff (expansion/analyze-delete-recovery-runtime-logs
+                          {"n1" "WARN delete_recovery_runtime: MissingQuorum waiter sleeping for 30s backoff\n"})
+          bug22b-post-heal (expansion/analyze-delete-recovery-runtime-logs
+                            {"n2" "WARN delete_recovery_runtime: MissingQuorum still blocking recovery on peer n3\n"}
+                            {:post-heal? true})
+          ;; Bug #22C: 409 BucketNotEmpty + unsettled orphan_directory / stale xl.meta
+          bug22c (expansion/analyze-delete-recovery-runtime-logs
+                  {"n1" (str "ERROR DeleteBucket bucket=jepsen-bug22-delete-storm failed with 409 BucketNotEmpty: orphan_directory remained\n"
+                             "WARN delete_bucket blocked by stale xl.meta in bucket jepsen-bug22-delete-storm\n")})
+          ;; Bug #22D: AdoptCommit OutdatedXLMeta loop + unclassified witness-only null generation conflict
+          bug22d (expansion/analyze-delete-recovery-runtime-logs
+                  {"n1" (str "ERROR delete_recovery_runtime: AdoptCommit looping on OutdatedXLMeta for key bug22-k-1\n"
+                             "ERROR delete_recovery_runtime: unclassified witness-only null generation conflict failed AdoptCommit\n")})]
+      (is (true? (:clean? clean)))
+      (is (zero? (:anomaly-count clean)))
+      (is (= 1 (:transient-partition-missing-quorum-count clean)))
+
+      (is (false? (:clean? bug22a)))
+      (is (= 1 (count (get-in bug22a [:by-kind :stale-bucket-hint-spin]))))
+      (is (= 1 (count (get-in bug22a [:by-kind :delete-recovery-status-zombie-failed]))))
+      (is (= 1 (count (get-in bug22a [:by-kind :delete-recovery-status-leaked-pending-keys]))))
+
+      (is (false? (:clean? bug22b-backoff)))
+      (is (= 1 (count (get-in bug22b-backoff [:by-kind :missing-quorum-backoff-stall]))))
+
+      (is (false? (:clean? bug22b-post-heal)))
+      (is (= 1 (count (get-in bug22b-post-heal [:by-kind :post-heal-missing-quorum]))))
+
+      (is (false? (:clean? bug22c)))
+      (is (= 1 (count (get-in bug22c [:by-kind :bucket-not-empty]))))
+      (is (= 2 (count (get-in bug22c [:by-kind :unsettled-orphan-directory-or-stale-xlmeta]))))
+
+      (is (false? (:clean? bug22d)))
+      (is (= 2 (count (get-in bug22d [:by-kind :adopt-commit-outdated-xlmeta-loop]))))
+      (is (= 1 (count (get-in bug22d [:by-kind :witness-null-generation-conflict]))))))
+
+  (testing "evaluate-delete-recovery-convergence and delete-recovery-convergence-checker enforce Bug #22A/B/C/D invariants"
+    (let [chk (expansion/delete-recovery-convergence-checker)
+          clean-evidence
+          {:bucket "jepsen-bug22-delete-storm"
+           :deleted-buckets ["jepsen-bug22-delete-storm"]
+           :cleanliness {:bucket "jepsen-bug22-delete-storm"
+                         :purged-objects 0
+                         :remaining-objects 0
+                         :remaining-versions 0
+                         :delete-bucket-ok? true
+                         :bucket-not-empty? false
+                         :service-unavailable? false
+                         :delete-bucket-duration-ms 42
+                         :absent-after-delete? true}
+           :post-heal-convergence-ms 55
+           :cross-node-absent? true
+           :control-object-intact? true
+           :delete-recovery-statuses
+           {"n1" [{:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":1,\"failed\":0}}"}
+                  {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0,\"dropped_bucket_not_found\":2}}"}]
+            "n2" {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0}}"}
+            "n3" {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0}}"}}
+           :node-logs {"n1" "INFO delete_recovery_runtime: dropping stale hint for deleted bucket jepsen-bug22-delete-storm on BucketNotFound\n"
+                       "n2" "INFO delete_recovery_runtime: peer n3 reconnected, waking MissingQuorum waiters\n"
+                       "n3" "INFO delete_recovery_status pending_keys=0 failed=0\n"}
+           :post-heal-node-logs {"n1" "INFO delete_recovery_status pending_keys=0 failed=0\n"
+                                 "n2" "INFO DeleteBucket settled orphan_directory non-destructively (status=204)\n"
+                                 "n3" "INFO delete_recovery_status pending_keys=0 failed=0\n"}}
+          ;; Bug #22A: zombie failed > 0 and leaked pending_keys in delete_recovery_status
+          bug22a-status (assoc-in clean-evidence [:delete-recovery-statuses "n2"]
+                                  {:status 200
+                                   :body "{\"delete_recovery_status\":{\"pending_keys\":[\"jepsen-bug22-delete-storm/bug22-k-0\"],\"failed\":3}}"})
+          ;; Bug #22B: 30s MissingQuorum wakeup stall (slow post-heal DeleteBucket >= 15s + waiter stuck)
+          bug22b-stall (-> clean-evidence
+                           (assoc-in [:cleanliness :delete-bucket-duration-ms] 30400)
+                           (assoc :post-heal-convergence-ms 30450)
+                           (assoc-in [:delete-recovery-statuses "n1"]
+                                     {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0,\"missing_quorum_waiters\":1}}"}))
+          ;; Bug #22C: ordinary DeleteBucket returned 409 BucketNotEmpty despite 0 live objects
+          bug22c-bne (assoc clean-evidence
+                            :cleanliness {:bucket "jepsen-bug22-delete-storm"
+                                          :purged-objects 0
+                                          :remaining-objects 0
+                                          :remaining-versions 0
+                                          :delete-bucket-ok? false
+                                          :bucket-not-empty? true
+                                          :service-unavailable? false
+                                          :delete-bucket-duration-ms 35
+                                          :delete-error {:status 409 :code "BucketNotEmpty" :message "The bucket you tried to delete is not empty"}
+                                          :absent-after-delete? false})
+          ;; Bug #22C non-destructive settlement violated (control object lost/corrupted)
+          bug22c-destructive (assoc clean-evidence :control-object-intact? false)
+          ;; Bug #22D: AdoptCommit OutdatedXLMeta loop + generation conflict in status & logs
+          bug22d-adopt (-> clean-evidence
+                           (assoc-in [:delete-recovery-statuses "n3"]
+                                     {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0,\"outdated_xl_meta\":2,\"blocked_delete_generation_conflict\":1}}"})
+                           (assoc-in [:post-heal-node-logs "n3"]
+                                     "ERROR delete_recovery_runtime: AdoptCommit failed with OutdatedXLMeta on bug22-k-2\n"))
+          ;; Bug #21 HTTP 503 stall should NOT be misclassified as a Bug #22B MissingQuorum wakeup stall
+          bug21-503 (assoc clean-evidence
+                           :cleanliness {:bucket "jepsen-bug22-delete-storm"
+                                         :remaining-objects 0
+                                         :remaining-versions 0
+                                         :delete-bucket-ok? false
+                                         :bucket-not-empty? false
+                                         :service-unavailable? true
+                                         :delete-bucket-duration-ms 54100
+                                         :delete-error {:status 503 :code "ServiceUnavailable"}
+                                         :absent-after-delete? false})
+          ;; History-level correlation: :stop-partition followed immediately by slow / 409 :delete-bucket
+          history-409-and-stall
+          [{:process :nemesis :type :info :f :stop-partition :time 1000000000}
+           {:process 0 :type :invoke :f :delete-bucket :time 1100000000 :value {:node "n1" :bucket "b"}}
+           {:process 0 :type :fail :f :delete-bucket :time 31500000000
+            :value {:node "n1" :bucket "b"}
+            :error [:definite-fail 409 "BucketNotEmpty" "The bucket you tried to delete is not empty"]}]]
+      ;; Anti-vacuous
+      (is (= :unknown (:valid? (checker/check chk nil [] {}))))
+      ;; Clean pass
+      (let [res (checker/check chk nil [{:f :verify-delete-recovery-convergence :type :ok :value clean-evidence}] {})]
+        (is (true? (:valid? res)))
+        (is (zero? (:zombie-failed-count res)))
+        (is (zero? (:leaked-pending-keys-count res)))
+        (is (= 42 (:max-post-heal-delete-ms res))))
+      ;; Bug #22A fails closed on zombie failed > 0 and leaked pending_keys
+      (let [res (expansion/evaluate-delete-recovery-convergence bug22a-status)
+            types (set (map :type (:errors res)))]
+        (is (false? (:valid? res)))
+        (is (contains? types :delete-recovery-status-zombie-failed))
+        (is (contains? types :delete-recovery-leaked-pending-keys))
+        (is (= 3 (:zombie-failed-count res)))
+        (is (= 1 (:leaked-pending-keys-count res))))
+      ;; Bug #22B fails closed on 30s wakeup latency & remaining missing_quorum_waiters
+      (let [res (expansion/evaluate-delete-recovery-convergence bug22b-stall)
+            err (first (filter #(= :delete-recovery-missing-quorum-wakeup-stall (:type %)) (:errors res)))]
+        (is (false? (:valid? res)))
+        (is (some? err))
+        (is (= 30400 (:delete-bucket-duration-ms err)))
+        (is (= 1 (:missing-quorum-waiter-count res))))
+      ;; Bug #22C fails closed on 409 BucketNotEmpty and flags unsettled receipts when remaining-objects == 0
+      (let [res (expansion/evaluate-delete-recovery-convergence bug22c-bne)
+            err (first (filter #(= :delete-bucket-not-empty (:type %)) (:errors res)))]
+        (is (false? (:valid? res)))
+        (is (some? err))
+        (is (true? (:unsettled-receipts-suspected? err))))
+      ;; Bug #22C non-destructive settlement breach fails closed
+      (let [res (expansion/evaluate-delete-recovery-convergence bug22c-destructive)]
+        (is (false? (:valid? res)))
+        (is (some #(= :destructive-delete-recovery-settlement (:type %)) (:errors res))))
+      ;; Bug #22D fails closed on AdoptCommit OutdatedXLMeta loop & witness generation conflict
+      (let [res (expansion/evaluate-delete-recovery-convergence bug22d-adopt)
+            types (set (map :type (:errors res)))]
+        (is (false? (:valid? res)))
+        (is (contains? types :adopt-commit-outdated-xlmeta-loop))
+        (is (contains? types :witness-null-generation-conflict)))
+      ;; Bug #21 HTTP 503 stall fails with :delete-bucket-failed, NOT misattributed as Bug #22B MissingQuorum stall
+      (let [res (expansion/evaluate-delete-recovery-convergence bug21-503)
+            types (set (map :type (:errors res)))]
+        (is (false? (:valid? res)))
+        (is (contains? types :delete-bucket-failed))
+        (is (not (contains? types :delete-recovery-missing-quorum-wakeup-stall))))
+      ;; History-level :delete-bucket detection
+      (let [res (checker/check chk nil history-409-and-stall {})
+            types (set (map :type (:errors res)))]
+        (is (false? (:valid? res)))
+        (is (contains? types :delete-bucket-not-empty))
+        (is (contains? types :delete-recovery-missing-quorum-wakeup-stall))))))
+
+(deftest partition-heal-delete-bucket-workload-and-checkers-bug-22
+  (testing "partition-heal-delete-bucket workload is registered and executes seed -> storm -> minority-partition burst -> immediate heal -> DeleteBucket without sleep"
+    (is (contains? workloads/explicitly-configured-workloads :partition-heal-delete-bucket))
+    (let [opts {:workload :partition-heal-delete-bucket
+                :topology :3x2
+                :host-template "n%d"
+                :pools 1
+                :nodes ["n1" "n2" "n3"]
+                :faults #{:partition}
+                :time-limit 2
+                :rate 10
+                :nemesis-interval 1
+                :key-count 4
+                :bucket "jepsen"}
+          built (core/rustfs-test opts)
+          complete (fn [_ op]
+                     (if (= :nemesis (:process op))
+                       (-> op (assoc :completed? true) (update :time + 10000000))
+                       (-> op (assoc :type :ok :completed? true) (update :time + 100000000))))
+          events (gtest/simulate built gtest/default-context (:generator built) complete)
+          invokes (vec (remove :completed? events))
+          fs (mapv :f invokes)
+          idx-seed (.indexOf fs :storm-seed)
+          idx-burst (.indexOf fs :storm-burst-overwrite-delete)
+          idx-verify (.indexOf fs :immediate-post-heal-delete-verify)
+          pre-burst-starts (filterv #(and (= :start-partition (:f %))
+                                          (= :one (:value %)))
+                                    (subvec invokes 0 idx-burst))
+          between-burst-and-verify (subvec invokes (inc idx-burst) idx-verify)
+          between-fs (mapv :f between-burst-and-verify)
+          burst-done (first (filter #(and (= :storm-burst-overwrite-delete (:f %)) (= :ok (:type %))) events))
+          verify-inv (first (filter #(and (= :immediate-post-heal-delete-verify (:f %)) (= :invoke (:type %))) events))]
+      (is (some? (:checker built)))
+      (is (not (neg? idx-seed)))
+      (is (< idx-seed idx-burst idx-verify))
+      (is (some #{:storm-overwrite} (subvec fs (inc idx-seed) idx-burst)))
+      (is (some #{:storm-delete} (subvec fs (inc idx-seed) idx-burst)))
+      ;; Guaranteed minority (:one) partition before burst overwrite+delete wave
+      (is (seq pre-burst-starts))
+      ;; Immediate heal (:stop-partition + :wait-cluster-ready) right between burst and DeleteBucket
+      (is (= [:stop-partition :wait-cluster-ready] between-fs))
+      ;; Zero artificial 5s/30s sleep between burst heal and immediate DeleteBucket verification
+      (is (< (- (:time verify-inv) (:time burst-done)) 1000000000))))
+
+  (testing "partition-heal-delete-bucket-checker passes clean immediate post-heal convergence and fails closed on Bug #22A/B/C/D & Bug #21"
+    (let [chk (expansion/partition-heal-delete-bucket-checker)
+          storm-test {:topology :3x2 :nodes ["n1" "n2" "n3"]}
+          base-ops [{:index 0 :time 1 :process 0 :type :invoke :f :storm-seed}
+                    {:index 1 :time 2 :process 0 :type :ok :f :storm-seed :value {:seeded-keys 4}}
+                    {:index 2 :time 3 :process 0 :type :invoke :f :storm-overwrite :value {:key "bug22-k-0"}}
+                    {:index 3 :time 4 :process 0 :type :ok :f :storm-overwrite :value {:key "bug22-k-0"}}
+                    {:index 4 :time 5 :process 1 :type :invoke :f :storm-delete :value {:key "bug22-k-0"}}
+                    {:index 5 :time 6 :process 1 :type :ok :f :storm-delete :value {:key "bug22-k-0"}}
+                    {:index 6 :time 7 :process 0 :type :invoke :f :storm-burst-overwrite-delete}
+                    {:index 7 :time 8 :process 0 :type :ok :f :storm-burst-overwrite-delete
+                     :value {:node "n1" :hot-keys 4 :ok-overwrites 8 :ok-deletes 4 :error-count 0}}]
+          clean-verify {:index 8 :time 9 :process 0 :type :ok :f :immediate-post-heal-delete-verify
+                        :value {:bucket "jepsen-bug22-delete-storm"
+                                :deleted-buckets ["jepsen-bug22-delete-storm"]
+                                :cleanliness {:bucket "jepsen-bug22-delete-storm"
+                                              :purged-objects 0
+                                              :remaining-objects 0
+                                              :remaining-versions 0
+                                              :delete-bucket-ok? true
+                                              :bucket-not-empty? false
+                                              :service-unavailable? false
+                                              :delete-bucket-duration-ms 38
+                                              :absent-after-delete? true}
+                                :delete-bucket-node "n1"
+                                :pool-leaders ["n1"]
+                                :post-heal-convergence-ms 45
+                                :cross-node-absent? true
+                                :control-object-intact? true
+                                :delete-recovery-statuses
+                                {"n1" {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0}}"}
+                                 "n2" {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0}}"}
+                                 "n3" {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0}}"}}
+                                :node-logs {"n1" "INFO delete_recovery_runtime: dropping stale hint for deleted bucket jepsen-bug22-delete-storm on BucketNotFound\n"
+                                            "n2" "INFO delete_recovery_runtime: peer n3 reconnected, waking MissingQuorum waiters\n"
+                                            "n3" "INFO delete_recovery_status pending_keys=0 failed=0\n"}
+                                :post-heal-node-logs {"n1" "INFO delete_recovery_status pending_keys=0 failed=0\n"
+                                                      "n2" "INFO delete_recovery_status pending_keys=0 failed=0\n"
+                                                      "n3" "INFO delete_recovery_status pending_keys=0 failed=0\n"}}}]
+      ;; Anti-vacuous
+      (is (= :unknown (:valid? (checker/check chk storm-test (h/history base-ops) {}))))
+      (is (= :unknown (:valid? (checker/check chk storm-test (h/history [clean-verify]) {}))))
+      ;; Clean pass
+      (let [res (checker/check chk storm-test (h/history (conj base-ops clean-verify)) {})]
+        (is (true? (:valid? res)))
+        (is (= 9 (:ok-overwrites res)))
+        (is (= 5 (:ok-deletes res)))
+        (is (= 1 (:burst-waves res))))
+      ;; Bug #22A zombie failed > 0 fails closed
+      (let [bad (assoc-in clean-verify [:value :delete-recovery-statuses "n3"]
+                          {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":2,\"failed\":5}}"})
+            res (checker/check chk storm-test (h/history (conj base-ops bad)) {})
+            types (set (map :type (:errors res)))]
+        (is (false? (:valid? res)))
+        (is (contains? types :delete-recovery-status-zombie-failed))
+        (is (contains? types :delete-recovery-leaked-pending-keys)))
+      ;; Bug #22B 30s MissingQuorum wakeup stall fails closed
+      (let [bad (-> clean-verify
+                    (assoc-in [:value :cleanliness :delete-bucket-duration-ms] 30200)
+                    (assoc-in [:value :post-heal-convergence-ms] 30250))
+            res (checker/check chk storm-test (h/history (conj base-ops bad)) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :delete-recovery-missing-quorum-wakeup-stall (:type %)) (:errors res))))
+      ;; Bug #22C 409 BucketNotEmpty fails closed
+      (let [bad (assoc-in clean-verify [:value :cleanliness]
+                          {:bucket "jepsen-bug22-delete-storm"
+                           :remaining-objects 0
+                           :remaining-versions 0
+                           :delete-bucket-ok? false
+                           :bucket-not-empty? true
+                           :delete-error {:status 409 :code "BucketNotEmpty"}
+                           :absent-after-delete? false})
+            res (checker/check chk storm-test (h/history (conj base-ops bad)) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :delete-bucket-not-empty (:type %)) (:errors res))))
+      ;; Bug #22D AdoptCommit OutdatedXLMeta loop fails closed
+      (let [bad (assoc-in clean-verify [:value :post-heal-node-logs "n2"]
+                          "ERROR delete_recovery_runtime: AdoptCommit looping on OutdatedXLMeta\n")
+            res (checker/check chk storm-test (h/history (conj base-ops bad)) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :adopt-commit-outdated-xlmeta-loop (:type %)) (:errors res))))
+      ;; Bug #21 usage_persist_task_timed_out also fails closed
+      (let [bad (assoc-in clean-verify [:value :node-logs "n1"]
+                          "ERROR usage_persist_task_timed_out on pool leader n1\n")
+            res (checker/check chk storm-test (h/history (conj base-ops bad)) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :usage-persist-task-timed-out (:type %)) (:errors res))))))
+
+  (testing "Bug #22 checks are wired into partition-delete-storm-checker and expansion-checker"
+    (let [storm-chk (expansion/partition-delete-storm-checker)
+          storm-test {:topology :3x2 :nodes ["n1" "n2" "n3"]}
+          storm-ops [{:index 0 :time 1 :process 0 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 1 :time 2 :process 0 :type :ok :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 2 :time 3 :process 0 :type :invoke :f :storm-delete :value {:key "storm-k-1"}}
+                     {:index 3 :time 4 :process 0 :type :ok :f :storm-delete :value {:key "storm-k-1"}}]
+          clean-verify {:index 4 :time 5 :process 0 :type :ok :f :storm-delete-bucket-verify
+                        :value {:cleanliness {:bucket "jepsen-delete-storm"
+                                              :remaining-objects 0
+                                              :remaining-versions 0
+                                              :delete-bucket-ok? true
+                                              :bucket-not-empty? false
+                                              :service-unavailable? false
+                                              :delete-bucket-duration-ms 25
+                                              :absent-after-delete? true}
+                                :deleted-buckets ["jepsen-delete-storm"]
+                                :delete-bucket-node "n1"
+                                :cross-node-absent? true
+                                :delete-recovery-statuses
+                                {"n1" {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0}}"}}
+                                :node-logs {"n1" "INFO clean\n"}}}
+          zombie-verify (assoc-in clean-verify [:value :delete-recovery-statuses "n1"]
+                                  {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":3,\"failed\":7}}"})
+          outdated-verify (assoc-in clean-verify [:value :node-logs "n1"]
+                                    "ERROR delete_recovery_runtime: AdoptCommit looping on OutdatedXLMeta\n")]
+      (is (true? (:valid? (checker/check storm-chk storm-test (h/history (conj storm-ops clean-verify)) {}))))
+      (let [res (checker/check storm-chk storm-test (h/history (conj storm-ops zombie-verify)) {})
+            types (set (map :type (:errors res)))]
+        (is (false? (:valid? res)))
+        (is (contains? types :delete-recovery-status-zombie-failed))
+        (is (contains? types :delete-recovery-leaked-pending-keys)))
+      (let [res (checker/check storm-chk storm-test (h/history (conj storm-ops outdated-verify)) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :adopt-commit-outdated-xlmeta-loop (:type %)) (:errors res)))))
+
+    (let [exp-chk (expansion/expansion-checker)
+          exp-test {:expansion-mode :hot :expansion-scenario :append :topology :4x4
+                    :nodes (mapv #(str "n" %) (range 1 9))}
+          clean-dr (expansion/evaluate-delete-recovery-convergence
+                    {:node-logs {"n5" "INFO delete_recovery_runtime: dropping stale hint for retired bucket bkt on BucketNotFound\n"}
+                     :delete-recovery-statuses {"n5" {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0}}"}}})
+          bad-dr (expansion/evaluate-delete-recovery-convergence
+                  {:node-logs {"n5" "ERROR delete_recovery_runtime: BucketNotFound on retired bucket bkt, retrying\n"}
+                   :delete-recovery-statuses {"n5" {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":2,\"failed\":9}}"}}})
+          base-hist [{:f :verify-expansion-quorum :type :ok :time 5 :process 0
+                      :value {:quorum (expansion/node-loss-expectation (expansion/profiles :4x4))}}
+                     {:f :expand :type :invoke :time 10 :process 0}
+                     {:f :expand :type :ok :time 30 :process 0
+                      :value {:objects {:n1 {}} :cutover {:start 18 :end 22}
+                              :delete-recovery-convergence clean-dr}}
+                     {:f :expansion-canary :type :invoke :time 16 :process 1}
+                     {:f :expansion-canary :type :ok :time 24 :process 1 :value {:target-node "n2" :role :retained}}
+                     {:f :verify-expansion-restart :type :ok :time 40 :process 0 :value {:objects {:n1 {}}}}
+                     {:f :verify-rebalance :type :ok :time 45 :process 0 :value {:objects {:n1 {}}}}
+                     {:f :retire :type :ok :time 50 :process 0
+                      :value {:objects {:n2 {}} :delete-recovery-convergence clean-dr}}]
+          bad-retire-report (assoc-in base-hist [7 :value :delete-recovery-convergence] bad-dr)
+          bad-retire-raw (-> base-hist
+                             (update-in [7 :value] dissoc :delete-recovery-convergence)
+                             (assoc-in [7 :value :node-logs]
+                                       {"n5" "WARN delete_recovery_status bucket=retired-bkt pending_keys=2 failed=4\n"}))]
+      (is (true? (:valid? (checker/check exp-chk exp-test base-hist {}))))
+      (doseq [h-bad [bad-retire-report bad-retire-raw]]
+        (let [res (checker/check exp-chk exp-test h-bad {})]
+          (is (false? (:valid? res)))
+          (is (some #(= :delete-recovery-convergence-failed (:type %)) (:errors res))))))))

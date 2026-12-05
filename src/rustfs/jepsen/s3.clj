@@ -734,13 +734,15 @@
 (defn bucket-not-empty-error?
   "True when a classified S3 error map or Throwable represents S3 `BucketNotEmpty`."
   [err]
-  (let [{:keys [status code message]} (if (instance? Throwable err)
-                                        (classify-exception err)
-                                        err)]
-    (boolean
-     (or (= "BucketNotEmpty" code)
-         (and (= 409 status) (string? message) (str/includes? message "BucketNotEmpty"))
-         (and (string? message) (re-find #"(?i)BucketNotEmpty|bucket\s+(is\s+)?not\s+empty" message))))))
+  (if-not err
+    false
+    (let [{:keys [code message]} (if (instance? Throwable err)
+                                   (classify-exception err)
+                                   err)]
+      (boolean
+       (or (and (string? code) (= "bucketnotempty" (str/lower-case code)))
+           (and (string? message)
+                (re-find #"(?i)BucketNotEmpty|bucket.{0,40}not\s+empty" message)))))))
 
 (defn service-unavailable-error?
   "True when a classified S3 error map or Throwable represents HTTP 503

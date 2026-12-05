@@ -24,6 +24,7 @@
             [jepsen.client :as client]
             [jepsen.control :as c]
             [jepsen.generator :as gen]
+            [jepsen.nemesis :as nemesis]
             [jepsen.util :as util]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.db :as db]
@@ -1026,6 +1027,7 @@
                history-stalls (delete-bucket-history-stalls history stall-threshold-ms)
                evidence-ops (filterv #(and (#{:verify-movement-gate-starvation
                                               :storm-delete-bucket-verify
+                                              :immediate-post-heal-delete-verify
                                               :expand
                                               :verify-rebalance
                                               :retire} (:f %))
@@ -1128,6 +1130,760 @@
                 :evaluations reports
                 :errors errors}))))))))
 
+;; ---------------------------------------------------------------------------
+;; Bug #22: Delete-Recovery Runtime Stale-Bucket Hints, Immediate Post-Heal
+;; `MissingQuorum` Wakeup, Non-Destructive `DeleteBucket` Receipt Settlement &
+;; `AdoptCommit` Receipt Authority (`rustfs/rustfs#9942` commit `04a97e686`)
+;; ---------------------------------------------------------------------------
+
+(def default-delete-recovery-wake-threshold-ms
+  "Maximum allowed post-heal `DeleteBucket` / delete-recovery convergence
+  latency (ms) before flagging a Bug #22B `MissingQuorum` wakeup stall.
+  Bug #22B fixed returning partitioned peers waking `MissingQuorum` waiters
+  immediately without waiting on a 30s backoff timer."
+  15000)
+
+(defn bucket-not-empty-error?
+  "True when an S3 error (classified map, `[class status code msg]` vector,
+  string, or Throwable) represents HTTP 409 `BucketNotEmpty`."
+  [err]
+  (boolean (s3/bucket-not-empty-error? (normalize-error-map err))))
+
+(defn- dr-opt-long
+  [v]
+  (cond
+    (number? v) (long v)
+    (string? v) (try (Long/parseLong (str/trim v)) (catch Throwable _ nil))
+    (or (sequential? v) (set? v) (map? v)) (long (count v))
+    :else nil))
+
+(defn- dr-first-field
+  [m ks]
+  (some (fn [k]
+          (when (contains? m k)
+            [k (get m k)]))
+        ks))
+
+(defn- extract-bucket-from-hint
+  [entry]
+  (cond
+    (map? entry)
+    (let [b (or (get entry "bucket") (get entry :bucket)
+                (get entry "bucket_name") (get entry :bucket-name))]
+      (when (and (string? b) (not (str/blank? b)))
+        (str/trim b)))
+
+    (string? entry)
+    (let [s (str/trim entry)
+          idx (str/index-of s "/")]
+      (when (and idx (pos? idx))
+        (subs s 0 idx)))
+
+    :else nil))
+
+(defn- find-delete-recovery-map
+  [doc]
+  (when (map? doc)
+    (let [metrics (or (get doc "metrics") (:metrics doc))
+          nested-keys ["delete_recovery_status" "deleteRecoveryStatus"
+                       "delete_recovery" "deleteRecovery"
+                       :delete-recovery-status :delete_recovery_status
+                       :delete-recovery :delete_recovery]
+          nested (some (fn [k]
+                         (let [v (get doc k)]
+                           (when (map? v) v)))
+                       nested-keys)
+          in-metrics (when (map? metrics)
+                       (some (fn [k]
+                               (let [v (get metrics k)]
+                                 (when (map? v) v)))
+                             nested-keys))
+          direct-keys #{"pending_keys" "pendingKeys" :pending-keys :pending_keys
+                        "pending_count" "pendingCount" :pending-count
+                        "failed" :failed "failed_count" "failedCount" :failed-count
+                        "failed_keys" "failedKeys" :failed-keys
+                        "missing_quorum_waiters" "missingQuorumWaiters" :missing-quorum-waiters
+                        "missing_quorum" "missingQuorum" :missing-quorum
+                        "waiting_quorum" "waitingQuorum" :waiting-quorum
+                        "outdated_xl_meta" "outdatedXlMeta" :outdated-xl-meta
+                        "outdated_xl_meta_errors" "outdatedXlMetaErrors"
+                        "adopt_commit_failed" "adoptCommitFailed" :adopt-commit-failed
+                        "blocked_delete_generation_conflict" "generation_conflicts"
+                        "generationConflicts" :generation-conflicts
+                        "dropped_bucket_not_found" "droppedBucketNotFound"
+                        "bucket_not_found_dropped" :dropped-bucket-not-found}]
+      (or nested
+          in-metrics
+          (when (some #(contains? doc %) direct-keys)
+            doc)))))
+
+(defn parse-delete-recovery-status
+  "Decode a `delete_recovery_status` snapshot from an admin HTTP response map
+  (`{:status 200 :body ...}` from `/rustfs/admin/v3/scanner/status`), a decoded
+  JSON document containing `delete_recovery_status` / `delete_recovery`
+  (top-level or under `metrics`), or a direct status map.
+
+  Returns `nil` when HTTP status is non-200 or no recognized delete-recovery
+  status fields are present."
+  [resp-or-doc]
+  (let [http-resp? (and (map? resp-or-doc) (contains? resp-or-doc :status))
+        doc (cond
+              http-resp?
+              (when (== 200 (long (:status resp-or-doc -1)))
+                (admin/response-json resp-or-doc))
+              (map? resp-or-doc) resp-or-doc
+              :else nil)
+        dr (find-delete-recovery-map doc)]
+    (when (map? dr)
+      (let [[_ pending-raw] (dr-first-field dr ["pending_keys" "pendingKeys" :pending-keys :pending_keys
+                                                "pending_count" "pendingCount" :pending-count
+                                                "pending" :pending])
+            [_ failed-raw] (dr-first-field dr ["failed" :failed
+                                               "failed_count" "failedCount" :failed-count
+                                               "failed_keys" "failedKeys" :failed-keys])
+            [_ mq-raw] (dr-first-field dr ["missing_quorum_waiters" "missingQuorumWaiters" :missing-quorum-waiters
+                                           "missing_quorum" "missingQuorum" :missing-quorum
+                                           "waiting_quorum" "waitingQuorum" :waiting-quorum])
+            [_ oxl-raw] (dr-first-field dr ["outdated_xl_meta" "outdatedXlMeta" :outdated-xl-meta
+                                            "outdated_xl_meta_errors" "outdatedXlMetaErrors"
+                                            "adopt_commit_failed" "adoptCommitFailed" :adopt-commit-failed])
+            [_ gen-raw] (dr-first-field dr ["blocked_delete_generation_conflict"
+                                            "generation_conflicts" "generationConflicts" :generation-conflicts])
+            [_ dropped-raw] (dr-first-field dr ["dropped_bucket_not_found" "droppedBucketNotFound"
+                                                "bucket_not_found_dropped" :dropped-bucket-not-found])
+            pending-entries (cond
+                              (or (sequential? pending-raw) (set? pending-raw)) (vec pending-raw)
+                              (map? pending-raw) (vec (keys pending-raw))
+                              :else
+                              (let [[_ hints] (dr-first-field dr ["hints" :hints "entries" :entries "keys" :keys])]
+                                (if (or (sequential? hints) (set? hints)) (vec hints) [])))
+            explicit-buckets (let [[_ bs] (dr-first-field dr ["pending_buckets" "pendingBuckets" :pending-buckets
+                                                              "buckets" :buckets])]
+                               (cond
+                                 (or (sequential? bs) (set? bs)) (keep #(when (string? %) (str/trim %)) bs)
+                                 (map? bs) (keep (fn [[k v]]
+                                                   (when (or (not (number? v)) (pos? (long v)))
+                                                     (name k)))
+                                                 bs)
+                                 :else nil))
+            pending-buckets (set (concat explicit-buckets
+                                         (keep extract-bucket-from-hint pending-entries)))
+            pending-count (long (or (dr-opt-long pending-raw)
+                                    (when (seq pending-entries) (count pending-entries))
+                                    0))
+            failed-count (long (or (dr-opt-long failed-raw) 0))
+            mq-count (long (or (dr-opt-long mq-raw) 0))
+            oxl-count (long (or (dr-opt-long oxl-raw) 0))
+            gen-count (long (or (dr-opt-long gen-raw) 0))
+            dropped-count (when (some? dropped-raw) (dr-opt-long dropped-raw))]
+        (cond-> {:pending-keys pending-count
+                 :failed failed-count
+                 :missing-quorum-waiters mq-count
+                 :outdated-xl-meta oxl-count
+                 :generation-conflicts gen-count
+                 :pending-key-entries pending-entries
+                 :pending-buckets pending-buckets
+                 :raw dr}
+          (some? dropped-count) (assoc :dropped-bucket-not-found dropped-count))))))
+
+(defn parse-delete-recovery-status-log-line
+  "Extract structured `delete_recovery_status` counters (`:pending-keys`,
+  `:failed`, `:missing-quorum-waiters`, `:outdated-xl-meta`, `:bucket`) from a
+  server log line (supporting tracing `key=val`, `key: val`, and JSON
+  `\"key\": val` formats). Returns `nil` when the line does not carry
+  delete-recovery status fields."
+  [line]
+  (when (and (string? line)
+             (re-find #"(?i)delete[_-]recovery(?:[_-]status|[_-]runtime)?" line))
+    (let [extract-int (fn [pat]
+                        (when-let [[_ n] (re-find pat line)]
+                          (parse-long n)))
+          pending (extract-int #"(?i)\"?(?:pending_keys|pendingKeys)\"?\s*[:=]\s*(\d+)")
+          failed (extract-int #"(?i)\"?(?:failed|failed_count|failedCount|failed_keys|failedKeys)\"?\s*[:=]\s*(\d+)")
+          mq (extract-int #"(?i)\"?(?:missing_quorum_waiters|missingQuorumWaiters|missing_quorum|missingQuorum)\"?\s*[:=]\s*(\d+)")
+          oxl (extract-int #"(?i)\"?(?:outdated_xl_meta|outdatedXlMeta|adopt_commit_failed|adoptCommitFailed)\"?\s*[:=]\s*(\d+)")
+          bucket (when-let [[_ b] (re-find #"(?i)\"?bucket(?:_name)?\"?\s*[:=]\s*\"?([A-Za-z0-9._-]+)\"?" line)]
+                   b)]
+      (when (or (some? pending) (some? failed) (some? mq) (some? oxl))
+        (cond-> {}
+          (some? pending) (assoc :pending-keys pending)
+          (some? failed) (assoc :failed failed)
+          (some? mq) (assoc :missing-quorum-waiters mq)
+          (some? oxl) (assoc :outdated-xl-meta oxl)
+          bucket (assoc :bucket bucket))))))
+
+(defn- classify-delete-recovery-log-line
+  [node line {:keys [deleted-set post-heal?]}]
+  (let [trimmed (str/trim line)
+        status-fields (parse-delete-recovery-status-log-line trimmed)
+        has-dr? (boolean (re-find #"(?i)delete[_-]recovery" trimmed))
+        has-bnf? (boolean (re-find #"(?i)\b(?:BucketNotFound|NoSuchBucket)\b" trimmed))
+        clean-drop? (boolean (re-find #"(?i)\b(?:drop(?:ping|ped)?|discard(?:ing|ed)?|evict(?:ing|ed)?|prun(?:e|ing|ed)|clear(?:ing|ed)?|ignor(?:e|ing|ed)|cleanly)\b" trimmed))
+        spin-marker? (boolean (re-find #"(?i)\b(?:retry(?:ing)?|re-?queue(?:d|ing)?|spin(?:ning)?|backoff|leaked?|stuck|loop(?:ing)?)\b|\"?(?:pending_keys|pendingKeys|failed|failed_count|failedCount)\"?\s*[:=]\s*[1-9]\d*" trimmed))
+        has-mq? (boolean (re-find #"(?i)missing[_ -]?quorum" trimmed))
+        clean-mq-wakeup? (and has-mq?
+                              (boolean (re-find #"(?i)\b(?:wak(?:e|ing|ened)|woke|notify(?:ing)?|notified|signal(?:ing|ed)?|bypass(?:ing|ed)?|skip(?:ping|ped)?|clear(?:ed|ing)?|resolved)\b" trimmed))
+                              (not (re-find #"(?i)\b(?:not\s+woken|failed\s+to\s+wake|timed?\s*out|stuck|stall(?:ed)?|backoff\s+exhausted)\b" trimmed)))
+        zero-mq-waiters? (boolean (re-find #"(?i)\"?(?:missing_quorum_waiters|missingQuorumWaiters|missing_quorum|missingQuorum)\"?\s*[:=]\s*0\b" trimmed))
+        mq-backoff-stall? (and has-mq?
+                               (not clean-mq-wakeup?)
+                               (not zero-mq-waiters?)
+                               (boolean (re-find #"(?i)(?:missing[_ -]?quorum.{0,160}(?:30\s*s\b|30000\s*ms|backoff|sleep(?:ing)?|timed?\s*out|timeout|stuck|stall(?:ed)?|not\s+woken|retry\s+after\s+(?:[2-9]\d|\d{3,})\s*s)|(?:30\s*s\b|30000\s*ms|backoff|sleep(?:ing)?|timed?\s*out|stuck|stall(?:ed)?).{0,120}missing[_ -]?quorum)" trimmed)))
+        post-heal-mq? (and has-mq? post-heal? (not clean-mq-wakeup?) (not zero-mq-waiters?) (not mq-backoff-stall?))
+        transient-mq? (and has-mq? (not post-heal?) (not clean-mq-wakeup?) (not zero-mq-waiters?) (not mq-backoff-stall?))
+        has-bne? (boolean (re-find #"(?i)\bBucketNotEmpty\b" trimmed))
+        has-orphan-or-stale? (boolean (re-find #"(?i)(?:orphan[_ -]?directory|stale[_ -]?xl\.?meta)" trimmed))
+        orphan-failure? (and has-orphan-or-stale?
+                             (boolean (re-find #"(?i)\b(?:bucket[_ -]?not[_ -]?empty|409|fail(?:ed|ing|ure)?|error|block(?:ed|ing)?|unable|cannot|refus(?:ed|ing)|unsettled|leftover|remained?|stuck|not\s+empty)\b" trimmed)))
+        outdated-xlmeta-bad? (or (and (boolean (re-find #"(?i)\boutdated[_ -]?xl[_ -]?meta\b" trimmed))
+                                      (not (re-find #"(?i)\b(?:avoid(?:ed|ing)?|prevent(?:ed|ing)?|zero\s+outdated|no\s+outdated|0\s+outdated)\b|\"?(?:outdated_xl_meta|outdatedXlMeta)\"?\s*[:=]\s*0\b" trimmed)))
+                                 (and (boolean (re-find #"(?i)\badopt[_ -]?commit\b" trimmed))
+                                      (boolean (re-find #"(?i)\b(?:fail(?:ed|ing|ure)?|error|loop(?:ing)?|retry(?:ing)?|outdated[_ -]?xl[_ -]?meta|authority\s+mismatch|receipt[_ -]?authority.{0,40}(?:mismatch|missing|invalid|conflict|wrong)|stuck|abort(?:ed)?|blocked)\b" trimmed)))
+                                 (pos? (:outdated-xl-meta status-fields 0)))
+        witness-conflict-bad? (or (boolean (re-find #"(?i)blocked_delete_generation_conflict|DeleteRecoveryLegacyAmbiguous" trimmed))
+                                  (and (boolean (re-find #"(?i)(?:witness.{0,60}null.{0,40}generation|null[_ -]?generation.{0,60}conflict|receipt[_ -]?authority.{0,60}(?:mismatch|conflict))" trimmed))
+                                       (boolean (re-find #"(?i)\b(?:fail(?:ed|ing|ure)?|error|warn|blocked|loop(?:ing)?|unclassified|ambiguous|outdated[_ -]?xl[_ -]?meta|stuck|retry(?:ing)?)\b" trimmed))
+                                       (not (re-find #"(?i)\b(?:classified|handled|resolved|settled)\b.{0,80}\bcleanly\b" trimmed))))
+        explicit-pending-leak? (boolean (re-find #"(?i)(?:delete[_-]recovery.{0,120}leaked.{0,60}pending[_-]?keys|leaked.{0,40}pending[_-]?keys)" trimmed))
+        status-leaked-pending? (and (pos? (:pending-keys status-fields 0))
+                                    (or post-heal?
+                                        (and (seq deleted-set)
+                                             (contains? deleted-set (:bucket status-fields)))))
+        anomalies (cond-> []
+                    (pos? (:failed status-fields 0))
+                    (conj (cond-> {:node node
+                                   :kind :delete-recovery-status-zombie-failed
+                                   :failed (:failed status-fields)
+                                   :line trimmed}
+                            (some? (:pending-keys status-fields)) (assoc :pending-keys (:pending-keys status-fields))
+                            (:bucket status-fields) (assoc :bucket (:bucket status-fields))))
+
+                    (or status-leaked-pending? explicit-pending-leak?)
+                    (conj (cond-> {:node node
+                                   :kind :delete-recovery-status-leaked-pending-keys
+                                   :line trimmed}
+                            (some? (:pending-keys status-fields)) (assoc :pending-keys (:pending-keys status-fields))
+                            (:bucket status-fields) (assoc :bucket (:bucket status-fields))))
+
+                    (and has-dr? has-bnf? (or spin-marker? (not clean-drop?)))
+                    (conj {:node node :kind :stale-bucket-hint-spin :line trimmed})
+
+                    mq-backoff-stall?
+                    (conj {:node node :kind :missing-quorum-backoff-stall :line trimmed})
+
+                    (or post-heal-mq? (and post-heal? (pos? (:missing-quorum-waiters status-fields 0))))
+                    (conj {:node node :kind :post-heal-missing-quorum :line trimmed})
+
+                    has-bne?
+                    (conj {:node node :kind :bucket-not-empty :line trimmed})
+
+                    orphan-failure?
+                    (conj {:node node :kind :unsettled-orphan-directory-or-stale-xlmeta :line trimmed})
+
+                    outdated-xlmeta-bad?
+                    (conj {:node node :kind :adopt-commit-outdated-xlmeta-loop :line trimmed})
+
+                    witness-conflict-bad?
+                    (conj {:node node :kind :witness-null-generation-conflict :line trimmed}))]
+    {:anomalies anomalies
+     :status-sample (when status-fields (assoc status-fields :node node :line trimmed))
+     :transient-missing-quorum (when transient-mq? {:node node :line trimmed})}))
+
+(defn analyze-delete-recovery-runtime-logs
+  "Scan per-node server log map `{node log-text}` for Bug #22A/B/C/D
+  delete-recovery regressions (`rustfs/rustfs#9942` commit `04a97e686`):
+    - Bug #22A: stale `delete_recovery_runtime` hints spinning on
+      `BucketNotFound`, zombie `delete_recovery_status` `failed > 0`, or leaked
+      `pending_keys` (benign hint-drop / `pending_keys=0 failed=0` lines pass).
+    - Bug #22B: `MissingQuorum` 30s backoff stalls or post-heal `MissingQuorum`
+      persistence (benign peer-reconnect wakeup lines and transient partition-era
+      `MissingQuorum` waits pass in default mode).
+    - Bug #22C: `409 BucketNotEmpty` or unsettled `orphan_directory` / stale
+      `xl.meta` blocking `DeleteBucket` (benign non-destructive settlement logs
+      pass).
+    - Bug #22D: `AdoptCommit` receipt-authority failures / `OutdatedXLMeta`
+      loops and unclassified witness-only null generation conflicts (benign
+      per-copy authority selection and clean conflict classification pass).
+
+  Optional `opts`:
+    - `:deleted-buckets`: seq/set of deleted or retired bucket names
+    - `:post-heal?`: when `true`, fail closed on any `MissingQuorum` wait or
+      `pending_keys > 0` observed after partition heal / bucket deletion."
+  ([node->logs]
+   (analyze-delete-recovery-runtime-logs node->logs nil))
+  ([node->logs {:keys [deleted-buckets post-heal?] :or {post-heal? false}}]
+   (let [deleted-set (set (keep #(when (and (string? %) (not (str/blank? %))) (str/trim %))
+                                (or deleted-buckets [])))
+         per-node
+         (for [[node log-text] (sort-by (comp topo/node-name key) (or node->logs {}))
+               :when (string? log-text)
+               :let [n (topo/node-name node)
+                     classified (mapv #(classify-delete-recovery-log-line
+                                        n % {:deleted-set deleted-set :post-heal? post-heal?})
+                                      (str/split-lines log-text))
+                     line-anomalies (vec (mapcat :anomalies classified))
+                     samples (vec (keep :status-sample classified))
+                     transient-mqs (vec (keep :transient-missing-quorum classified))
+                     final-sample (last samples)
+                     already-flagged-final?
+                     (and final-sample
+                          (some #(and (= :delete-recovery-status-leaked-pending-keys (:kind %))
+                                      (= (:line final-sample) (:line %)))
+                                line-anomalies))
+                     extra-final (when (and (not post-heal?)
+                                            final-sample
+                                            (pos? (:pending-keys final-sample 0))
+                                            (not already-flagged-final?))
+                                   [(cond-> {:node n
+                                             :kind :delete-recovery-status-leaked-pending-keys
+                                             :pending-keys (:pending-keys final-sample)
+                                             :final-status? true
+                                             :line (:line final-sample)}
+                                      (:bucket final-sample) (assoc :bucket (:bucket final-sample)))])]]
+           {:node n
+            :anomalies (into line-anomalies extra-final)
+            :samples samples
+            :final-sample final-sample
+            :transient-mqs transient-mqs})
+         anomalies (vec (mapcat :anomalies per-node))
+         transient-mqs (vec (mapcat :transient-mqs per-node))
+         by-kind (merge {:delete-recovery-status-zombie-failed []
+                         :delete-recovery-status-leaked-pending-keys []
+                         :stale-bucket-hint-spin []
+                         :missing-quorum-backoff-stall []
+                         :post-heal-missing-quorum []
+                         :bucket-not-empty []
+                         :unsettled-orphan-directory-or-stale-xlmeta []
+                         :adopt-commit-outdated-xlmeta-loop []
+                         :witness-null-generation-conflict []}
+                        (update-vals (group-by :kind anomalies) vec))
+         status-samples-by-node (into {} (for [{:keys [node samples]} per-node :when (seq samples)]
+                                           [node samples]))
+         final-status-by-node (into {} (for [{:keys [node final-sample]} per-node :when final-sample]
+                                         [node final-sample]))]
+     {:clean? (empty? anomalies)
+      :anomaly-count (count anomalies)
+      :by-kind by-kind
+      :status-samples-by-node status-samples-by-node
+      :final-status-by-node final-status-by-node
+      :transient-partition-missing-quorum-count (count transient-mqs)
+      :transient-partition-missing-quorum transient-mqs
+      :affected-nodes (vec (sort (distinct (map :node anomalies))))
+      :anomalies anomalies})))
+
+(defn- normalize-status-entries
+  [raw]
+  (cond
+    (nil? raw) []
+    (and (sequential? raw) (not (map? raw))) (vec raw)
+    :else [raw]))
+
+(defn evaluate-delete-recovery-convergence
+  "Pure fail-closed evaluator for Bug #22A/B/C/D (`rustfs/rustfs#9942` commit
+  `04a97e686`):
+    - Bug #22A: stale `delete_recovery_runtime` hints dropped cleanly on
+      `BucketNotFound`; zero zombie `delete_recovery_status` `failed > 0` and
+      zero leaked `pending_keys` across all nodes.
+    - Bug #22B: returning partitioned peers immediately wake `MissingQuorum`
+      waiters without waiting on 30s backoff (enforced via latency bound
+      `:wake-latency-threshold-ms`, post-heal `MissingQuorum` checks, and
+      `missing_quorum_waiters == 0`).
+    - Bug #22C: ordinary `DeleteBucket` immediately after partition heal settles
+      pending delete-recovery receipts (`orphan_directory` / stale `xl.meta`)
+      non-destructively without `409 BucketNotEmpty` and without harming sibling
+      live objects (`:control-object-intact?`).
+    - Bug #22D: `AdoptCommit` selects per-copy matching receipt authority and
+      classifies witness-only null generation conflicts cleanly instead of
+      looping on `OutdatedXLMeta`."
+  [{:keys [cleanliness cross-node-absent? control-object-intact?
+           deleted-buckets delete-recovery-statuses scanner-statuses
+           node-logs post-heal-node-logs post-delete-node-logs
+           post-heal-convergence-ms wake-latency-threshold-ms
+           require-cleanliness? require-status? strict-missing-quorum?]
+    :or {wake-latency-threshold-ms default-delete-recovery-wake-threshold-ms
+         require-cleanliness? false
+         require-status? false
+         strict-missing-quorum? false}}]
+  (let [deleted-set (set (keep #(when (and (string? %) (not (str/blank? %))) (str/trim %))
+                               (concat deleted-buckets
+                                       (when (and (map? cleanliness) (string? (:bucket cleanliness)))
+                                         [(:bucket cleanliness)]))))
+        raw-statuses (or delete-recovery-statuses scanner-statuses)
+        status-audit
+        (for [[node raw-val] (sort-by (comp topo/node-name key) (or raw-statuses {}))
+              :let [n (topo/node-name node)
+                    entries (normalize-status-entries raw-val)
+                    http-failures (vec (keep (fn [entry]
+                                               (when (and (map? entry)
+                                                          (contains? entry :status)
+                                                          (not= 200 (long (:status entry -1))))
+                                                 {:node n :status (:status entry) :error (:error entry)}))
+                                             entries))
+                    parsed-entries (vec (keep parse-delete-recovery-status entries))
+                    final-parsed (last parsed-entries)
+                    max-failed (reduce max 0 (map :failed parsed-entries))
+                    max-oxl (reduce max 0 (map :outdated-xl-meta parsed-entries))
+                    max-gen (reduce max 0 (map :generation-conflicts parsed-entries))
+                    final-pending (long (or (:pending-keys final-parsed) 0))
+                    final-mq (long (or (:missing-quorum-waiters final-parsed) 0))
+                    leaked-buckets (vec (sort (set/intersection deleted-set (or (:pending-buckets final-parsed) #{}))))]]
+          {:node n
+           :http-failures http-failures
+           :parsed final-parsed
+           :poll-count (count parsed-entries)
+           :max-failed max-failed
+           :final-pending final-pending
+           :final-mq final-mq
+           :max-oxl max-oxl
+           :max-gen max-gen
+           :leaked-buckets leaked-buckets})
+        unavailable-status-nodes (vec (mapcat :http-failures status-audit))
+        zombie-failed-status (vec (keep (fn [{:keys [node max-failed parsed]}]
+                                          (when (pos? max-failed)
+                                            {:node node :failed max-failed :pending-keys (:pending-keys parsed 0)}))
+                                        status-audit))
+        leaked-pending-status (vec (keep (fn [{:keys [node final-pending leaked-buckets parsed]}]
+                                           (when (or (pos? final-pending) (seq leaked-buckets))
+                                             {:node node
+                                              :pending-keys final-pending
+                                              :leaked-buckets leaked-buckets
+                                              :pending-key-entries (vec (take 10 (:pending-key-entries parsed)))}))
+                                         status-audit))
+        stalled-mq-status (vec (keep (fn [{:keys [node final-mq]}]
+                                       (when (pos? final-mq)
+                                         {:node node :missing-quorum-waiters final-mq}))
+                                     status-audit))
+        oxl-status (vec (keep (fn [{:keys [node max-oxl]}]
+                                (when (pos? max-oxl)
+                                  {:node node :outdated-xl-meta max-oxl}))
+                              status-audit))
+        gen-status (vec (keep (fn [{:keys [node max-gen]}]
+                                (when (pos? max-gen)
+                                  {:node node :generation-conflicts max-gen}))
+                              status-audit))
+        status-by-node (into {} (for [{:keys [node parsed]} status-audit :when parsed] [node parsed]))
+        full-log-analysis (when (map? node-logs)
+                            (analyze-delete-recovery-runtime-logs
+                             node-logs
+                             {:deleted-buckets deleted-set :post-heal? strict-missing-quorum?}))
+        merged-post-heal-logs (cond
+                                (and (map? post-heal-node-logs) (map? post-delete-node-logs))
+                                (merge-with #(str %1 "\n" %2) post-heal-node-logs post-delete-node-logs)
+                                (map? post-heal-node-logs) post-heal-node-logs
+                                (map? post-delete-node-logs) post-delete-node-logs
+                                :else nil)
+        post-heal-log-analysis (when (map? merged-post-heal-logs)
+                                 (analyze-delete-recovery-runtime-logs
+                                  merged-post-heal-logs
+                                  {:deleted-buckets deleted-set :post-heal? true}))
+        combine-kind (fn [k]
+                       (vec (concat (get-in full-log-analysis [:by-kind k])
+                                    (get-in post-heal-log-analysis [:by-kind k]))))
+        log-zombie-failed (combine-kind :delete-recovery-status-zombie-failed)
+        log-leaked-pending (combine-kind :delete-recovery-status-leaked-pending-keys)
+        log-stale-spin (combine-kind :stale-bucket-hint-spin)
+        log-mq-backoff (combine-kind :missing-quorum-backoff-stall)
+        log-post-heal-mq (combine-kind :post-heal-missing-quorum)
+        log-bne (combine-kind :bucket-not-empty)
+        log-orphan (combine-kind :unsettled-orphan-directory-or-stale-xlmeta)
+        log-oxl (combine-kind :adopt-commit-outdated-xlmeta-loop)
+        log-witness (combine-kind :witness-null-generation-conflict)
+        bne-cleanliness? (and (map? cleanliness)
+                              (or (true? (:bucket-not-empty? cleanliness))
+                                  (bucket-not-empty-error? (:delete-error cleanliness))))
+        su-cleanliness? (and (map? cleanliness)
+                             (or (true? (:service-unavailable? cleanliness))
+                                 (service-unavailable-error? (:delete-error cleanliness))))
+        delete-dur-ms (when (and (map? cleanliness) (number? (:delete-bucket-duration-ms cleanliness)))
+                        (long (:delete-bucket-duration-ms cleanliness)))
+        conv-ms (when (number? post-heal-convergence-ms) (long post-heal-convergence-ms))
+        slow-delete-wake-stall? (and (not su-cleanliness?)
+                                     (number? delete-dur-ms)
+                                     (>= delete-dur-ms wake-latency-threshold-ms))
+        slow-conv-wake-stall? (and (not su-cleanliness?)
+                                   (number? conv-ms)
+                                   (>= conv-ms wake-latency-threshold-ms))
+        errors
+        (cond-> []
+          ;; Bug #22C: Immediate post-heal DeleteBucket cleanliness & non-destructive settlement
+          (and require-cleanliness? (not (map? cleanliness)))
+          (conj {:type :missing-delete-bucket-cleanliness})
+
+          bne-cleanliness?
+          (conj {:type :delete-bucket-not-empty
+                 :bucket (:bucket cleanliness)
+                 :remaining-objects (:remaining-objects cleanliness 0)
+                 :remaining-versions (:remaining-versions cleanliness 0)
+                 :unsettled-receipts-suspected?
+                 (and (zero? (long (:remaining-objects cleanliness 0)))
+                      (zero? (long (:remaining-versions cleanliness 0))))
+                 :error (:delete-error cleanliness)})
+
+          (and (map? cleanliness)
+               (not bne-cleanliness?)
+               (not (true? (:delete-bucket-ok? cleanliness))))
+          (conj {:type :delete-bucket-failed
+                 :bucket (:bucket cleanliness)
+                 :error (:delete-error cleanliness)})
+
+          (and (map? cleanliness)
+               (or (pos? (long (:remaining-objects cleanliness 0)))
+                   (pos? (long (:remaining-versions cleanliness 0)))))
+          (conj {:type :phantom-objects-after-purge
+                 :bucket (:bucket cleanliness)
+                 :remaining-objects (:remaining-objects cleanliness 0)
+                 :remaining-versions (:remaining-versions cleanliness 0)})
+
+          (and (map? cleanliness)
+               (true? (:delete-bucket-ok? cleanliness))
+               (false? (:absent-after-delete? cleanliness)))
+          (conj {:type :bucket-present-after-delete :bucket (:bucket cleanliness)})
+
+          (false? cross-node-absent?)
+          (conj {:type :bucket-resurrected-on-peer-node :bucket (:bucket cleanliness)})
+
+          (false? control-object-intact?)
+          (conj {:type :destructive-delete-recovery-settlement
+                 :bucket (:bucket cleanliness)})
+
+          (seq log-bne)
+          (conj {:type :bucket-not-empty-log-anomaly
+                 :count (count log-bne)
+                 :anomalies (vec (take 10 log-bne))})
+
+          (seq log-orphan)
+          (conj {:type :unsettled-orphan-directory-or-stale-xlmeta
+                 :count (count log-orphan)
+                 :anomalies (vec (take 10 log-orphan))})
+
+          ;; Bug #22A: Stale hints dropped on BucketNotFound; zero zombie failed > 0 or leaked pending_keys
+          (and require-status? (empty? raw-statuses))
+          (conj {:type :missing-delete-recovery-status})
+
+          (seq unavailable-status-nodes)
+          (conj {:type :delete-recovery-status-unavailable
+                 :nodes unavailable-status-nodes})
+
+          (or (seq zombie-failed-status) (seq log-zombie-failed))
+          (conj {:type :delete-recovery-status-zombie-failed
+                 :status-nodes zombie-failed-status
+                 :log-anomalies (vec (take 10 log-zombie-failed))})
+
+          (or (seq leaked-pending-status) (seq log-leaked-pending))
+          (conj {:type :delete-recovery-leaked-pending-keys
+                 :deleted-buckets (vec (sort deleted-set))
+                 :status-nodes leaked-pending-status
+                 :log-anomalies (vec (take 10 log-leaked-pending))})
+
+          (seq log-stale-spin)
+          (conj {:type :stale-bucket-hint-spin
+                 :count (count log-stale-spin)
+                 :anomalies (vec (take 10 log-stale-spin))})
+
+          ;; Bug #22B: Returning peers wake MissingQuorum waiters immediately without 30s backoff
+          (or slow-delete-wake-stall? slow-conv-wake-stall? (seq stalled-mq-status))
+          (conj (cond-> {:type :delete-recovery-missing-quorum-wakeup-stall
+                         :threshold-ms wake-latency-threshold-ms}
+                  (number? delete-dur-ms) (assoc :delete-bucket-duration-ms delete-dur-ms)
+                  (number? conv-ms) (assoc :post-heal-convergence-ms conv-ms)
+                  (seq stalled-mq-status) (assoc :status-nodes stalled-mq-status)))
+
+          (seq log-mq-backoff)
+          (conj {:type :missing-quorum-backoff-stall
+                 :count (count log-mq-backoff)
+                 :anomalies (vec (take 10 log-mq-backoff))})
+
+          (seq log-post-heal-mq)
+          (conj {:type :post-heal-missing-quorum
+                 :count (count log-post-heal-mq)
+                 :anomalies (vec (take 10 log-post-heal-mq))})
+
+          ;; Bug #22D: AdoptCommit receipt authority & witness-only null generation conflicts
+          (or (seq oxl-status) (seq log-oxl))
+          (conj {:type :adopt-commit-outdated-xlmeta-loop
+                 :status-nodes oxl-status
+                 :log-anomalies (vec (take 10 log-oxl))})
+
+          (or (seq gen-status) (seq log-witness))
+          (conj {:type :witness-null-generation-conflict
+                 :status-nodes gen-status
+                 :log-anomalies (vec (take 10 log-witness))}))]
+    {:valid? (empty? errors)
+     :deleted-buckets (vec (sort deleted-set))
+     :wake-latency-threshold-ms wake-latency-threshold-ms
+     :delete-bucket-duration-ms delete-dur-ms
+     :post-heal-convergence-ms conv-ms
+     :status-by-node status-by-node
+     :zombie-failed-count (+ (reduce + 0 (map :failed zombie-failed-status))
+                             (count log-zombie-failed))
+     :leaked-pending-keys-count (+ (reduce + 0 (map :pending-keys leaked-pending-status))
+                                   (count log-leaked-pending))
+     :missing-quorum-waiter-count (reduce + 0 (map :missing-quorum-waiters stalled-mq-status))
+     :outdated-xl-meta-count (+ (reduce + 0 (map :outdated-xl-meta oxl-status))
+                                (count log-oxl))
+     :transient-partition-missing-quorum-count (long (or (:transient-partition-missing-quorum-count full-log-analysis) 0))
+     :log-analysis full-log-analysis
+     :post-heal-log-analysis post-heal-log-analysis
+     :errors errors}))
+
+(defn- delete-bucket-history-bug22-errors
+  [history wake-latency-threshold-ms]
+  (let [heal-seen? (atom false)]
+    (loop [open {}
+           errs []
+           [op & more] history]
+      (if-not op
+        errs
+        (do
+          (when (and (= :nemesis (:process op))
+                     (#{:stop-partition :rejoin-stale-node :restore-drive :wait-cluster-ready} (:f op)))
+            (reset! heal-seen? true))
+          (if (not= :delete-bucket (:f op))
+            (recur open errs more)
+            (case (:type op)
+              :invoke
+              (recur (assoc open (:process op) op) errs more)
+
+              (let [inv (get open (:process op))
+                    v (:value op)
+                    err (or (:error op) (when (map? v) (:delete-error v)))
+                    bne? (or (and (map? v) (true? (:bucket-not-empty? v)))
+                             (bucket-not-empty-error? err))
+                    su? (or (and (map? v) (true? (:service-unavailable? v)))
+                            (service-unavailable-error? err))
+                    dur-ms (or (when (and (map? v) (number? (:duration-ms v))) (long (:duration-ms v)))
+                               (when (and (map? v) (number? (:delete-bucket-duration-ms v))) (long (:delete-bucket-duration-ms v)))
+                               (when (and (number? (:time inv)) (number? (:time op)) (>= (:time op) (:time inv)))
+                                 (quot (- (long (:time op)) (long (:time inv))) 1000000)))
+                    post-heal? (or @heal-seen?
+                                   (and (map? v) (true? (:post-heal? v)))
+                                   (and (map? (:value inv)) (true? (:post-heal? (:value inv)))))
+                    bucket (or (when (map? v) (:bucket v))
+                               (when (map? (:value inv)) (:bucket (:value inv))))
+                    node (some-> (or (when (map? v) (:node v))
+                                     (when (map? (:value inv)) (:node (:value inv))))
+                                 topo/node-name)
+                    new-errs (cond-> errs
+                               bne?
+                               (conj (cond-> {:type :delete-bucket-not-empty
+                                              :source :history
+                                              :error err}
+                                       bucket (assoc :bucket bucket)
+                                       node (assoc :node node)))
+
+                               (and post-heal? (not su?) (number? dur-ms) (>= dur-ms wake-latency-threshold-ms))
+                               (conj (cond-> {:type :delete-recovery-missing-quorum-wakeup-stall
+                                              :source :history
+                                              :delete-bucket-duration-ms dur-ms
+                                              :threshold-ms wake-latency-threshold-ms}
+                                       bucket (assoc :bucket bucket)
+                                       node (assoc :node node))))]
+                (recur (dissoc open (:process op)) new-errs more)))))))))
+
+(defn delete-recovery-convergence-checker
+  "Standalone fail-closed Jepsen checker verifying Bug #22A/B/C/D invariants
+  (`rustfs/rustfs#9942` commit `04a97e686`):
+    - Bug #22A: stale `delete_recovery_runtime` hints dropped cleanly on
+      `BucketNotFound`; zero zombie `delete_recovery_status` `failed > 0` and
+      zero leaked `pending_keys`.
+    - Bug #22B: returning partitioned peers immediately wake `MissingQuorum`
+      waiters without waiting 30s backoff.
+    - Bug #22C: ordinary `DeleteBucket` immediately after minority partition
+      heal settles `orphan_directory` / stale `xl.meta` non-destructively
+      without `409 BucketNotEmpty`.
+    - Bug #22D: `AdoptCommit` selects per-copy matching receipt authority and
+      classifies witness-only null generation conflicts cleanly instead of
+      looping on `OutdatedXLMeta`.
+
+  Anti-vacuous: returns `:valid? :unknown` when no delete-recovery evidence
+  (and no failing/stalled `:delete-bucket` history op) is observed."
+  ([]
+   (delete-recovery-convergence-checker {}))
+  ([opts]
+   (let [wake-threshold-ms (long (:wake-latency-threshold-ms opts default-delete-recovery-wake-threshold-ms))
+         strict-mq? (boolean (:strict-missing-quorum? opts false))
+         require-cleanliness? (boolean (:require-cleanliness? opts false))
+         require-status? (boolean (:require-status? opts false))
+         default-deleted (:deleted-buckets opts)]
+     (reify checker/Checker
+       (check [_ _test history _opts]
+         (let [history-errs (delete-bucket-history-bug22-errors history wake-threshold-ms)
+               evidence-ops (filterv #(and (#{:verify-delete-recovery-convergence
+                                              :immediate-post-heal-delete-verify
+                                              :storm-delete-bucket-verify
+                                              :expand
+                                              :retire} (:f %))
+                                           (= :ok (:type %)))
+                                     history)
+               extracted
+               (vec
+                (mapcat
+                 (fn [op]
+                   (let [v (:value op)
+                         stage-evidences (when (and (= :expand (:f op))
+                                                    (sequential? (:stage-reloads v)))
+                                           (vec (keep :delete-recovery-convergence (:stage-reloads v))))
+                         top-ev (or (:delete-recovery-convergence v)
+                                    (when (map? v)
+                                      (get-in v [:retirement :delete-recovery-convergence])))]
+                     (cond
+                       (seq stage-evidences)
+                       (mapv (fn [ev] {:kind :report :value ev}) stage-evidences)
+
+                       (map? top-ev)
+                       [{:kind :report :value top-ev}]
+
+                       (and (= :verify-delete-recovery-convergence (:f op))
+                            (map? v)
+                            (contains? v :valid?)
+                            (contains? v :errors))
+                       [{:kind :report :value v}]
+
+                       (and (map? v)
+                            (or (map? (:cleanliness v))
+                                (map? (:node-logs v))
+                                (map? (:post-heal-node-logs v))
+                                (map? (:post-delete-node-logs v))
+                                (map? (:delete-recovery-statuses v))
+                                (map? (:scanner-statuses v))))
+                       [{:kind :raw :value v}]
+
+                       :else [])))
+                 evidence-ops))
+               reports
+               (mapv (fn [{:keys [kind value]}]
+                       (if (and (= :report kind)
+                                (contains? value :valid?)
+                                (contains? value :errors))
+                         value
+                         (evaluate-delete-recovery-convergence
+                          (merge {:wake-latency-threshold-ms wake-threshold-ms
+                                  :strict-missing-quorum? strict-mq?
+                                  :require-cleanliness? require-cleanliness?
+                                  :require-status? require-status?
+                                  :deleted-buckets default-deleted}
+                                 (select-keys value
+                                              [:cleanliness :cross-node-absent? :control-object-intact?
+                                               :deleted-buckets :delete-recovery-statuses :scanner-statuses
+                                               :node-logs :post-heal-node-logs :post-delete-node-logs
+                                               :post-heal-convergence-ms :wake-latency-threshold-ms
+                                               :require-cleanliness? :require-status? :strict-missing-quorum?])))))
+                     extracted)]
+           (if (and (empty? reports) (empty? history-errs))
+             {:valid? :unknown
+              :reason :missing-delete-recovery-convergence-evidence
+              :errors []}
+             (let [errors (into (vec (mapcat :errors reports)) history-errs)
+                   durs (keep :delete-bucket-duration-ms reports)]
+               {:valid? (empty? errors)
+                :zombie-failed-count (reduce + 0 (map :zombie-failed-count reports))
+                :leaked-pending-keys-count (reduce + 0 (map :leaked-pending-keys-count reports))
+                :missing-quorum-waiter-count (reduce + 0 (map :missing-quorum-waiter-count reports))
+                :outdated-xl-meta-count (reduce + 0 (map :outdated-xl-meta-count reports))
+                :max-post-heal-delete-ms (when (seq durs) (apply max durs))
+                :evaluations reports
+                :errors errors}))))))))
+
 (defn- node-log-offsets!
   [test nodes]
   (c/on-nodes test nodes
@@ -1145,6 +1901,20 @@
                  (let [off (long (or (get offsets node) 0))]
                    (c/exec :tail :-c (str "+" (inc off)) db/log-file
                            (c/lit "2>/dev/null || true")))))))
+
+(defn- collect-delete-recovery-statuses!
+  [test http nodes]
+  (into {}
+        (for [n nodes]
+          [(topo/node-name n)
+           (try
+             (admin/scanner-status! {:http http
+                                     :endpoint (node-endpoint test n)
+                                     :access-key (:access-key test)
+                                     :secret-key (:secret-key test)
+                                     :timeout-ms (:request-timeout-ms test 5000)})
+             (catch Throwable e
+               {:status 0 :error (.getMessage e)}))])))
 
 (defn- verify-post-reload-scanner-rebind!
   [trace test http before-nodes after-nodes reload-doc node-logs]
@@ -1666,15 +2436,21 @@
                     "Cluster allowed decommissioning the last remaining pool."
                     {:response last-pool-attempt}))))
     (let [survivor-logs (try (collect-node-logs! test remaining log-offsets) (catch Throwable _ {}))
+          dr-statuses (try (collect-delete-recovery-statuses! test http remaining) (catch Throwable _ {}))
           movement-starvation (when (seq survivor-logs)
                                 (evaluate-movement-gate-starvation
                                  {:node-logs survivor-logs
-                                  :pool-leaders (pool-leader-nodes-for-geometry remaining geometry)}))]
+                                  :pool-leaders (pool-leader-nodes-for-geometry remaining geometry)}))
+          delete-recovery-conv (when (or (seq survivor-logs) (seq dr-statuses))
+                                 (evaluate-delete-recovery-convergence
+                                  {:node-logs survivor-logs
+                                   :delete-recovery-statuses dr-statuses}))]
       (cond-> {:drain complete
                :conflict-probe conflict-probe
                :retired retired
                :surviving (evidence! trace test http remaining after geometry config)}
-        movement-starvation (assoc :movement-gate-starvation movement-starvation)))))
+        movement-starvation (assoc :movement-gate-starvation movement-starvation)
+        delete-recovery-conv (assoc :delete-recovery-convergence delete-recovery-conv)))))
 
 (defn target-config
   "Compute baseline, multi-stage transition plans, and final target topology
@@ -2019,7 +2795,9 @@
       (cond-> {:retirement retired :final final :before-restart-objects preserved
                :objects (versioned-evidence! test survivors objects (:marker @state))}
         (:movement-gate-starvation retired)
-        (assoc :movement-gate-starvation (:movement-gate-starvation retired))))))
+        (assoc :movement-gate-starvation (:movement-gate-starvation retired))
+        (:delete-recovery-convergence retired)
+        (assoc :delete-recovery-convergence (:delete-recovery-convergence retired))))))
 
 (defn- canary! [test state op]
   (let [index (:index (:value op))
@@ -2278,6 +3056,7 @@
             cutover-end (:end cutover)
             scanner-rebind (get-in (first expand) [:value :scanner-rebind])
             starvation-check (checker/check (movement-gate-starvation-checker) test history opts)
+            delete-recovery-check (checker/check (delete-recovery-convergence-checker) test history opts)
             spanning (filter #(spans-cutover? % cutover-start cutover-end) spans)
             canary-nodes-hit (set (keep #(get-in % [:value :target-node]) canary))
             errors (cond-> []
@@ -2297,6 +3076,10 @@
                      (false? (:valid? starvation-check))
                      (conj {:type :movement-gate-starvation-detected
                             :movement-gate-starvation starvation-check})
+
+                     (false? (:valid? delete-recovery-check))
+                     (conj {:type :delete-recovery-convergence-failed
+                            :delete-recovery-convergence delete-recovery-check})
 
                      (and append?
                           (not (and (= 1 (count restart)) (= :ok (:type (first restart)))
@@ -2340,6 +3123,8 @@
          :rolling-restart-steps (count (get-in (first restart) [:value :rolling :steps]))
          :movement-gate-starvation (when (not= :unknown (:valid? starvation-check))
                                      starvation-check)
+         :delete-recovery-convergence (when (not= :unknown (:valid? delete-recovery-check))
+                                        delete-recovery-check)
          :logical-topologies {:baseline (get-in (first expand) [:value :baseline :geometry])
                               :expanded (get-in (first expand) [:value :expanded :geometry])
                               :restored (get-in (first expand) [:value :restored :geometry])
@@ -2540,14 +3325,19 @@
 
 (defn partition-delete-storm-checker
   "Fail-closed Jepsen checker for the partitioned overwrite-then-delete storm
-  regression workload (Bugs #15, #18 & #21):
+  regression workload (Bugs #15, #18, #21 & #22):
     - Anti-vacuous: requires observed overwrites, deletes, post-heal
       `DeleteBucket` cleanliness evidence, and per-node server log scans.
     - Fails closed on `BucketNotEmpty`, remaining phantom objects, cross-node
       bucket resurrection, `blocked_delete_generation_conflict`,
-      `DeleteRecoveryLegacyAmbiguous`, and Bug #21 `data_movement_operation_gate`
+      `DeleteRecoveryLegacyAmbiguous`, Bug #21 `data_movement_operation_gate`
       starvation (`usage_persist_task_timed_out`, `ScannerActivity` RPC timeouts
-      correlated with pool-leader `DeleteBucket` `ServiceUnavailable` stalls)."
+      correlated with pool-leader `DeleteBucket` `ServiceUnavailable` stalls),
+      and Bug #22A/B/C/D delete-recovery convergence regressions (stale
+      `BucketNotFound` hint spin, zombie `delete_recovery_status` `failed > 0`,
+      leaked `pending_keys`, 30s `MissingQuorum` backoff stalls, unsettled
+      `orphan_directory` / stale `xl.meta`, and `AdoptCommit` `OutdatedXLMeta`
+      loops)."
   []
   (reify checker/Checker
     (check [_ test history opts]
@@ -2565,10 +3355,17 @@
                           (if final-verify
                             [{:type :delete-bucket-verify-failed :error (:error final-verify)}]
                             []))
+            base-types (set (map :type base-errors))
             starvation-check (checker/check (movement-gate-starvation-checker) test history opts)
+            dr-check (checker/check (delete-recovery-convergence-checker) test history opts)
+            dr-extra-errors (when (false? (:valid? dr-check))
+                              (vec (remove #(contains? base-types (:type %)) (:errors dr-check))))
             errors (cond-> base-errors
                      (false? (:valid? starvation-check))
-                     (into (:errors starvation-check)))
+                     (into (:errors starvation-check))
+
+                     (seq dr-extra-errors)
+                     (into dr-extra-errors))
             log-analysis (when has-logs? (analyze-delete-recovery-logs (:node-logs v)))]
         {:valid? (cond
                    (seq errors) false
@@ -2584,6 +3381,7 @@
          :cleanliness (:cleanliness v)
          :log-analysis log-analysis
          :movement-gate-starvation starvation-check
+         :delete-recovery-convergence dr-check
          :errors errors}))))
 
 (defrecord PartitionDeleteStormClient [conn node storm-bucket state]
@@ -2632,7 +3430,10 @@
       :storm-delete-bucket-verify
       (try
         (let [nodes (db/active-cluster-nodes test)
+              pre-delete-offsets (try (node-log-offsets! test nodes) (catch Throwable _ {}))
+              verify-t0 (System/nanoTime)
               cleanliness (s3/purge-and-delete-bucket! conn storm-bucket :versioned? false)
+              convergence-ms (quot (- (System/nanoTime) verify-t0) 1000000)
               peer-checks (into {}
                                 (for [n nodes]
                                   [n (let [pc (start-client test n)]
@@ -2640,14 +3441,26 @@
                                          (not (s3/head-bucket! pc storm-bucket))
                                          (catch Throwable _ false)
                                          (finally (s3/close-client! pc))))]))
-              node-logs (collect-node-logs! test nodes (:log-offsets @state))]
+              probe-ms (long (:post-delete-probe-ms test 1000))
+              _ (when (pos? probe-ms) (Thread/sleep probe-ms))
+              dr-statuses (let [http (admin/make-http-client 5000)]
+                            (try
+                              (collect-delete-recovery-statuses! test http nodes)
+                              (catch Throwable _ {})
+                              (finally (admin/close-http-client! http))))
+              node-logs (collect-node-logs! test nodes (:log-offsets @state))
+              post-heal-logs (try (collect-node-logs! test nodes pre-delete-offsets) (catch Throwable _ {}))]
           (assoc op :type :ok
                  :value {:cleanliness cleanliness
+                         :deleted-buckets [storm-bucket]
                          :delete-bucket-node (topo/node-name node)
                          :pool-leaders (pool-leader-nodes test)
+                         :post-heal-convergence-ms convergence-ms
                          :cross-node-absent? (every? true? (vals peer-checks))
                          :peer-checks peer-checks
-                         :node-logs node-logs}))
+                         :delete-recovery-statuses dr-statuses
+                         :node-logs node-logs
+                         :post-heal-node-logs post-heal-logs}))
         (catch Throwable e
           (assoc op :type :fail :error {:message (.getMessage e) :data (ex-data e)})))))
 
@@ -2655,14 +3468,16 @@
   (close! [_ _] (s3/close-client! conn)))
 
 (defn partition-delete-storm-workload
-  "Regression workload for Bugs #15, #18 & #21: drives an overwrite-then-delete
+  "Regression workload for Bugs #15, #18, #21 & #22: drives an overwrite-then-delete
   storm against a bounded hot key pool across a partitioned cluster, then runs a
-  mandatory post-heal purge + `DeleteBucket` cleanliness verification and
-  cluster-wide delete-recovery / movement-gate starvation log scan
-  (`BucketNotEmpty`, `blocked_delete_generation_conflict`,
-  `DeleteRecoveryLegacyAmbiguous`, `usage_persist_task_timed_out`, and
+  mandatory post-heal purge + `DeleteBucket` cleanliness verification, cross-node
+  `delete_recovery_status` audit, and cluster-wide delete-recovery / movement-gate
+  starvation log scan (`BucketNotEmpty`, `blocked_delete_generation_conflict`,
+  `DeleteRecoveryLegacyAmbiguous`, `usage_persist_task_timed_out`,
   `ScannerActivity` RPC timeouts correlated with pool-leader `DeleteBucket`
-  `ServiceUnavailable` stalls)."
+  `ServiceUnavailable` stalls, stale `BucketNotFound` hint spin, zombie
+  `failed > 0` / leaked `pending_keys`, 30s `MissingQuorum` backoff stalls, and
+  `AdoptCommit` `OutdatedXLMeta` loops)."
   [opts]
   (let [storm-bucket (str (:bucket opts "jepsen") "-delete-storm")
         key-pool (max 4 (long (:key-count opts 4)))
@@ -2680,6 +3495,311 @@
      :generator (gen/mix [overwrite-gen overwrite-gen delete-gen])
      :final-generator (gen/once {:type :invoke :f :storm-delete-bucket-verify})
      :checker (partition-delete-storm-checker)}))
+
+;; ---------------------------------------------------------------------------
+;; Bug #22: Immediate Post-Heal `DeleteBucket` After Minority-Partition
+;; Burst Overwrite+Delete Storm Workload & Checker (`rustfs/rustfs#9942`)
+;; ---------------------------------------------------------------------------
+
+(defn partition-heal-delete-bucket-checker
+  "Fail-closed Jepsen checker for the Bug #22 immediate post-heal `DeleteBucket`
+  after minority-partition burst overwrite+delete storm workload:
+    - Anti-vacuous: requires observed overwrites, deletes, immediate post-heal
+      `DeleteBucket` cleanliness evidence, and server log/status scans.
+    - Fails closed on Bug #22A (stale `BucketNotFound` hint spin, zombie
+      `delete_recovery_status` `failed > 0`, leaked `pending_keys`), Bug #22B
+      (30s `MissingQuorum` wakeup stall / post-heal `MissingQuorum`), Bug #22C
+      (`409 BucketNotEmpty`, unsettled `orphan_directory` / stale `xl.meta`,
+      destructive settlement harming sibling control object, peer bucket
+      resurrection), Bug #22D (`AdoptCommit` `OutdatedXLMeta` loops, unclassified
+      witness-only null generation conflicts), and Bug #21
+      `data_movement_operation_gate` starvation."
+  ([]
+   (partition-heal-delete-bucket-checker {}))
+  ([opts]
+   (let [wake-threshold-ms (long (:wake-latency-threshold-ms opts default-delete-recovery-wake-threshold-ms))]
+     (reify checker/Checker
+       (check [_ test history checker-opts]
+         (let [completed (remove #(= :invoke (:type %)) history)
+               overwrites (filter #(= :storm-overwrite (:f %)) completed)
+               deletes (filter #(= :storm-delete (:f %)) completed)
+               bursts (filterv #(and (= :storm-burst-overwrite-delete (:f %))
+                                     (= :ok (:type %)))
+                               completed)
+               burst-ok-overwrites (reduce + 0 (map #(long (get-in % [:value :ok-overwrites] 0)) bursts))
+               burst-ok-deletes (reduce + 0 (map #(long (get-in % [:value :ok-deletes] 0)) bursts))
+               ok-overwrites (+ (count (filter #(= :ok (:type %)) overwrites)) burst-ok-overwrites)
+               ok-deletes (+ (count (filter #(= :ok (:type %)) deletes)) burst-ok-deletes)
+               verifies (filterv #(= :immediate-post-heal-delete-verify (:f %)) completed)
+               final-verify (last verifies)
+               v (:value final-verify)
+               has-cleanliness? (and (= :ok (:type final-verify)) (map? (:cleanliness v)))
+               has-logs? (and (= :ok (:type final-verify))
+                              (or (map? (:node-logs v)) (map? (:post-heal-node-logs v))))
+               dr-eval (when (= :ok (:type final-verify))
+                         (evaluate-delete-recovery-convergence
+                          (merge {:require-cleanliness? true
+                                  :wake-latency-threshold-ms wake-threshold-ms}
+                                 (select-keys v
+                                              [:cleanliness :cross-node-absent? :control-object-intact?
+                                               :deleted-buckets :delete-recovery-statuses :scanner-statuses
+                                               :node-logs :post-heal-node-logs :post-delete-node-logs
+                                               :post-heal-convergence-ms :wake-latency-threshold-ms
+                                               :require-status? :strict-missing-quorum?]))))
+               history-errs (delete-bucket-history-bug22-errors history wake-threshold-ms)
+               starvation-check (checker/check (movement-gate-starvation-checker) test history checker-opts)
+               errors (cond-> []
+                        (and final-verify (not= :ok (:type final-verify)))
+                        (conj {:type :immediate-post-heal-delete-verify-failed
+                               :error (:error final-verify)})
+
+                        (and dr-eval (not (:valid? dr-eval)))
+                        (into (:errors dr-eval))
+
+                        (seq history-errs)
+                        (into history-errs)
+
+                        (false? (:valid? starvation-check))
+                        (into (:errors starvation-check)))]
+           {:valid? (cond
+                      (seq errors) false
+                      (or (zero? ok-overwrites)
+                          (zero? ok-deletes)
+                          (not has-cleanliness?)
+                          (not has-logs?)) :unknown
+                      :else true)
+            :ok-overwrites ok-overwrites
+            :ok-deletes ok-deletes
+            :burst-waves (count bursts)
+            :cleanliness (:cleanliness v)
+            :post-heal-convergence-ms (:post-heal-convergence-ms v)
+            :delete-recovery-convergence dr-eval
+            :movement-gate-starvation starvation-check
+            :errors errors}))))))
+
+(defn- pick-majority-burst-node
+  [test preferred-node storm-bucket]
+  (let [nodes (db/active-cluster-nodes test)
+        candidates (vec (distinct (cons preferred-node nodes)))]
+    (or (some (fn [n]
+                (let [c (start-client test n)]
+                  (try
+                    (when (s3/head-bucket! c storm-bucket) n)
+                    (catch Throwable _ nil)
+                    (finally (s3/close-client! c)))))
+              candidates)
+        preferred-node)))
+
+(defrecord PartitionHealDeleteBucketClient [conn http node storm-bucket control-bucket key-pool state]
+  client/Client
+  (open! [this test n]
+    (assoc this
+           :node n
+           :conn (start-client test n)
+           :http (admin/make-http-client 5000)))
+
+  (setup! [_ test]
+    (locking state
+      (when-not (:setup? @state)
+        (let [nodes (db/active-cluster-nodes test)
+              c (start-client test (first nodes))]
+          (try
+            (s3/ensure-bucket! c storm-bucket :versioned? false)
+            (s3/ensure-bucket! c control-bucket :versioned? false)
+            (let [{:keys [sha256]} (s3/put-object! c control-bucket "control-sentinel"
+                                                   "bug22-non-destructive-control-payload")
+                  offsets (try (node-log-offsets! test nodes)
+                               (catch Throwable _ {}))]
+              (swap! state assoc
+                     :setup? true
+                     :control-sha256 sha256
+                     :log-offsets offsets))
+            (finally (s3/close-client! c)))))))
+
+  (invoke! [_ test op]
+    (case (:f op)
+      :storm-seed
+      (try
+        (let [seeded (mapv (fn [idx]
+                             (let [k (str "bug22-k-" idx)
+                                   {:keys [sha256]} (s3/put-object! conn storm-bucket k
+                                                                    (str "seed-" idx "-" (apply str (repeat 64 "S"))))]
+                               {:key k :sha256 sha256}))
+                           (range key-pool))]
+          (assoc op :type :ok :value {:seeded-keys (count seeded)
+                                      :control-sha256 (:control-sha256 @state)}))
+        (catch Throwable e
+          (let [{:keys [class status code message]} (s3/classify-exception e)]
+            (assoc op :type :fail :error [class status code message]))))
+
+      :storm-overwrite
+      (let [{:keys [key body]} (:value op)]
+        (try
+          (let [{:keys [sha256 etag]} (s3/put-object! conn storm-bucket key body)]
+            (assoc op :type :ok :value {:key key :sha256 sha256 :etag etag}))
+          (catch Throwable e
+            (let [{:keys [class status code message]} (s3/classify-exception e)]
+              (if (#{:precondition :definite-fail} class)
+                (assoc op :type :fail :error [class status code message])
+                (assoc op :type :info :error [class status code message]))))))
+
+      :storm-delete
+      (let [{:keys [key]} (:value op)]
+        (try
+          (s3/delete-object! conn storm-bucket key)
+          (assoc op :type :ok :value {:key key})
+          (catch Throwable e
+            (let [{:keys [class status code message]} (s3/classify-exception e)]
+              (if (= :not-found class)
+                (assoc op :type :ok :value {:key key :already-absent? true})
+                (if (#{:precondition :definite-fail} class)
+                  (assoc op :type :fail :error [class status code message])
+                  (assoc op :type :info :error [class status code message])))))))
+
+      :storm-burst-overwrite-delete
+      (let [target-node (pick-majority-burst-node test node storm-bucket)
+            burst-conn (start-client test target-node)
+            ok-ow (atom 0)
+            ok-del (atom 0)
+            errs (atom [])]
+        (try
+          (doseq [round (range 2)
+                  idx (range key-pool)
+                  :let [k (str "bug22-k-" idx)
+                        body (str "burst-r" round "-k" idx "-" (apply str (repeat 64 "B")))]]
+            (try
+              (s3/put-object! burst-conn storm-bucket k body)
+              (swap! ok-ow inc)
+              (catch Throwable e
+                (swap! errs conj {:op :overwrite :key k :error (s3/classify-exception e)}))))
+          (doseq [idx (range key-pool)
+                  :let [k (str "bug22-k-" idx)]]
+            (try
+              (s3/delete-object! burst-conn storm-bucket k)
+              (swap! ok-del inc)
+              (catch Throwable e
+                (let [cls (s3/classify-exception e)]
+                  (if (= :not-found (:class cls))
+                    (swap! ok-del inc)
+                    (swap! errs conj {:op :delete :key k :error cls}))))))
+          (assoc op :type :ok
+                 :value {:node (topo/node-name target-node)
+                         :hot-keys key-pool
+                         :ok-overwrites @ok-ow
+                         :ok-deletes @ok-del
+                         :error-count (count @errs)})
+          (finally
+            (s3/close-client! burst-conn))))
+
+      :immediate-post-heal-delete-verify
+      (try
+        (let [nodes (db/active-cluster-nodes test)
+              pre-delete-offsets (try (node-log-offsets! test nodes) (catch Throwable _ {}))
+              verify-t0 (System/nanoTime)
+              cleanliness (s3/purge-and-delete-bucket! conn storm-bucket :versioned? false)
+              convergence-ms (quot (- (System/nanoTime) verify-t0) 1000000)
+              peer-checks (into {}
+                                (for [n nodes]
+                                  [n (let [pc (start-client test n)]
+                                       (try
+                                         (not (s3/head-bucket! pc storm-bucket))
+                                         (catch Throwable _ false)
+                                         (finally (s3/close-client! pc))))]))
+              control-intact? (try
+                                (= (:control-sha256 @state)
+                                   (:sha256 (s3/get-object! conn control-bucket "control-sentinel")))
+                                (catch Throwable _ false))
+              immediate-statuses (try (collect-delete-recovery-statuses! test http nodes) (catch Throwable _ {}))
+              probe-ms (long (:post-delete-probe-ms test 2000))
+              _ (when (pos? probe-ms) (Thread/sleep probe-ms))
+              settled-statuses (try (collect-delete-recovery-statuses! test http nodes) (catch Throwable _ {}))
+              node-logs (collect-node-logs! test nodes (:log-offsets @state))
+              post-heal-logs (try (collect-node-logs! test nodes pre-delete-offsets) (catch Throwable _ {}))]
+          (assoc op :type :ok
+                 :value {:bucket storm-bucket
+                         :deleted-buckets [storm-bucket]
+                         :cleanliness cleanliness
+                         :delete-bucket-node (topo/node-name node)
+                         :pool-leaders (pool-leader-nodes test)
+                         :post-heal-convergence-ms convergence-ms
+                         :cross-node-absent? (every? true? (vals peer-checks))
+                         :peer-checks peer-checks
+                         :control-object-intact? control-intact?
+                         :immediate-delete-recovery-statuses immediate-statuses
+                         :delete-recovery-statuses settled-statuses
+                         :node-logs node-logs
+                         :post-heal-node-logs post-heal-logs}))
+        (catch Throwable e
+          (assoc op :type :fail :error {:message (.getMessage e) :data (ex-data e)})))))
+
+  (teardown! [_ _])
+  (close! [_ _]
+    (s3/close-client! conn)
+    (admin/close-http-client! http)))
+
+(defn partition-heal-delete-bucket-workload
+  "Regression workload for Bug #22A/B/C/D (`rustfs/rustfs#9942` commit `04a97e686`):
+    1. Seeds a bounded hot key pool and a sibling non-destructive control
+       object across all healthy cluster nodes.
+    2. Drives concurrent overwrite+delete storms on the same hot keys under
+       nemesis partitions.
+    3. Isolates a minority node (`:one`), runs a final burst overwrite+delete
+       wave on the same hot keys from the majority side so the minority peer
+       lags with stale `xl.meta` / `orphan_directory` / witness-only null
+       generation conflicts and `MissingQuorum` delete-recovery waiters.
+    4. Heals the partition and IMMEDIATELY executes ordinary `DeleteBucket`
+       (no 30s backoff wait, no manual heal), verifying fast convergence without
+       `409 BucketNotEmpty`, zero zombie `delete_recovery_status` `failed > 0`,
+       zero leaked `pending_keys`, intact sibling control object, and clean
+       cluster-wide logs."
+  [opts]
+  (let [storm-bucket (str (:bucket opts "jepsen") "-bug22-delete-storm")
+        control-bucket (str (:bucket opts "jepsen") "-bug22-control")
+        key-pool (max 2 (long (:key-count opts 4)))
+        seq-n (atom 0)
+        state (atom {})
+        overwrite-gen (fn [_ _]
+                        (let [n (swap! seq-n inc)
+                              k (str "bug22-k-" (mod n key-pool))]
+                          {:type :invoke :f :storm-overwrite
+                           :value {:key k :body (str "overwrite-" n "-" (apply str (repeat 64 "X")))}}))
+        delete-gen (fn [_ _]
+                     (let [k (str "bug22-k-" (rand-int key-pool))]
+                       {:type :invoke :f :storm-delete :value {:key k}}))]
+    {:client (->PartitionHealDeleteBucketClient nil nil nil storm-bucket control-bucket key-pool state)
+     :checker (partition-heal-delete-bucket-checker)
+     :generator nil
+     :phased-generator-fn
+     (fn [test nemesis _recovery]
+       (let [storm-gen (->> (gen/mix [overwrite-gen overwrite-gen delete-gen])
+                            (gen/stagger (/ 1.0 (:rate test)))
+                            (gen/time-limit (:time-limit test)))
+             during (if-let [nem-gen (:generator nemesis)]
+                      (gen/nemesis (gen/time-limit (:time-limit test) nem-gen) storm-gen)
+                      (gen/clients storm-gen))
+             has-partition? (boolean
+                             (when-let [n (:nemesis nemesis)]
+                               (contains? (set (nemesis/fs n)) :start-partition)))
+             minority-burst (if has-partition?
+                              (gen/phases
+                               (gen/log "Isolating single minority node for Bug #22 burst overwrite+delete wave")
+                               (gen/nemesis (gen/once {:type :info :f :stop-partition :value nil}))
+                               (gen/nemesis (gen/once {:type :info :f :start-partition :value :one}))
+                               (gen/clients (gen/once {:type :invoke :f :storm-burst-overwrite-delete})))
+                              (gen/clients (gen/once {:type :invoke :f :storm-burst-overwrite-delete})))
+             immediate-heal (when-let [final-nem (:final-generator nemesis)]
+                              (gen/phases
+                               (gen/log "Healing partition immediately before ordinary DeleteBucket")
+                               (gen/nemesis final-nem)
+                               (gen/nemesis {:type :info :f :wait-cluster-ready})))]
+         (gen/phases
+          (gen/log "Seeding Bug #22 hot keys across healthy cluster")
+          (gen/clients (gen/once {:type :invoke :f :storm-seed}))
+          during
+          minority-burst
+          immediate-heal
+          (gen/log "Executing immediate post-heal ordinary DeleteBucket and Bug #22 audit")
+          (gen/clients (gen/once {:type :invoke :f :immediate-post-heal-delete-verify})))))}))
 
 ;; ---------------------------------------------------------------------------
 ;; Bug #20: HTTP/1.1 `Expect: 100-continue` 0-Byte + Non-Empty Keep-Alive

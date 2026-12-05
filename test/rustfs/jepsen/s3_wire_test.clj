@@ -2,6 +2,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [rustfs.jepsen.admin :as admin]
+            [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.s3 :as s3])
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
            [java.io BufferedInputStream ByteArrayOutputStream]
@@ -540,3 +541,85 @@
           (let [res (probe ep)]
             (is (false? (:ok? res)))
             (is (= :nonempty-payload-mismatch (:type (first (:anomalies res)))))))))))
+
+(deftest delete-recovery-status-and-immediate-delete-bucket-wire-bug-22
+  (testing "bucket-not-empty-error? handles 409 BucketNotEmpty variants cleanly without false positives"
+    (is (true? (s3/bucket-not-empty-error? {:status 409 :code "BucketNotEmpty" :message "The bucket you tried to delete is not empty"})))
+    (is (true? (s3/bucket-not-empty-error? {:status 409 :code "bucketnotempty" :message ""})))
+    (is (true? (s3/bucket-not-empty-error? {:status 409 :code nil :message "The bucket you tried to delete is not empty"})))
+    (is (false? (s3/bucket-not-empty-error? {:status 409 :code "BucketAlreadyOwnedByYou" :message "already owned"})))
+    (is (false? (s3/bucket-not-empty-error? nil))))
+
+  (testing "immediate post-heal DeleteBucket on 0-live-object bucket records clean convergence timing (Bug #22B/C)"
+    (let [bucket-exists? (atom true)]
+      (with-s3-server
+        (fn [exchange {:keys [method]} _]
+          (let [uri-path (.getRawPath (.getRequestURI ^HttpExchange exchange))]
+            (cond
+              (and (= "GET" method) (= "/bug22-bkt" uri-path))
+              (xml-response! exchange 200 "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+
+              (and (= "DELETE" method) (= "/bug22-bkt" uri-path))
+              (do (reset! bucket-exists? false)
+                  (.sendResponseHeaders ^HttpExchange exchange 204 -1))
+
+              (and (= "HEAD" method) (= "/bug22-bkt" uri-path))
+              (.sendResponseHeaders ^HttpExchange exchange (if @bucket-exists? 200 404) -1)
+
+              :else
+              (.sendResponseHeaders ^HttpExchange exchange 400 -1))))
+        (fn [client _]
+          (let [res (s3/purge-and-delete-bucket! client "bug22-bkt")]
+            (is (= 0 (:purged-objects res)))
+            (is (= 0 (:remaining-objects res)))
+            (is (true? (:delete-bucket-ok? res)))
+            (is (false? (:bucket-not-empty? res)))
+            (is (false? (:service-unavailable? res)))
+            (is (true? (:absent-after-delete? res)))
+            (is (number? (:delete-bucket-duration-ms res)))
+            (is (< (:delete-bucket-duration-ms res) expansion/default-delete-recovery-wake-threshold-ms)))))))
+
+  (testing "admin/scanner-status! HTTP wire payload decodes clean and Bug #22A zombie delete_recovery_status"
+    (let [payload-atom (atom "{\"enabled\":true,\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0,\"dropped_bucket_not_found\":2}}")
+          server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)]
+      (.createContext server "/"
+                      (reify HttpHandler
+                        (handle [_ exchange]
+                          (with-open [^HttpExchange exchange exchange]
+                            (let [body (.getBytes ^String @payload-atom StandardCharsets/UTF_8)]
+                              (.set (.getResponseHeaders exchange) "Content-Type" "application/json")
+                              (.sendResponseHeaders exchange 200 (alength body))
+                              (with-open [out (.getResponseBody exchange)]
+                                (.write out body)))))))
+      (.start server)
+      (let [http (admin/make-http-client 2000)
+            endpoint (str "http://127.0.0.1:" (.getPort (.getAddress server)))]
+        (try
+          (let [resp1 (admin/scanner-status! {:http http :endpoint endpoint
+                                              :access-key "test-access-key"
+                                              :secret-key "test-secret-key"
+                                              :timeout-ms 2000})
+                parsed1 (expansion/parse-delete-recovery-status resp1)]
+            (is (= 200 (:status resp1)))
+            (is (= 0 (:pending-keys parsed1)))
+            (is (= 0 (:failed parsed1)))
+            (is (= 2 (:dropped-bucket-not-found parsed1))))
+          (reset! payload-atom
+                  "{\"enabled\":true,\"delete_recovery_status\":{\"pending_keys\":[\"bug22-bkt/bug22-k-0\"],\"failed\":4}}")
+          (let [resp2 (admin/scanner-status! {:http http :endpoint endpoint
+                                              :access-key "test-access-key"
+                                              :secret-key "test-secret-key"
+                                              :timeout-ms 2000})
+                parsed2 (expansion/parse-delete-recovery-status resp2)
+                eval2 (expansion/evaluate-delete-recovery-convergence
+                       {:deleted-buckets ["bug22-bkt"]
+                        :delete-recovery-statuses {"n1" resp2}})]
+            (is (= 1 (:pending-keys parsed2)))
+            (is (= 4 (:failed parsed2)))
+            (is (= #{"bug22-bkt"} (:pending-buckets parsed2)))
+            (is (false? (:valid? eval2)))
+            (is (some #(= :delete-recovery-status-zombie-failed (:type %)) (:errors eval2)))
+            (is (some #(= :delete-recovery-leaked-pending-keys (:type %)) (:errors eval2))))
+          (finally
+            (admin/close-http-client! http)
+            (.stop server 0)))))))
