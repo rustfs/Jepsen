@@ -1,6 +1,7 @@
 (ns rustfs.jepsen.expansion-test
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.control :as c]
             [jepsen.generator :as gen]
             [jepsen.generator.context :as ctx]
             [jepsen.generator.test :as gtest]
@@ -12,8 +13,11 @@
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as workloads])
-  (:import [java.security MessageDigest]
-           [java.util HexFormat]))
+  (:import [java.net ConnectException SocketTimeoutException]
+           [java.security MessageDigest]
+           [java.util HexFormat]
+           [software.amazon.awssdk.awscore.exception AwsErrorDetails]
+           [software.amazon.awssdk.services.s3.model S3Exception]))
 
 (deftest explicit-expansion-policy-and-product-contract
   (testing "Positive append matrix includes 1x1 + 1x1, 4x2, 4x4, 4x8, direct-append, and variable-shape same-width pools"
@@ -580,13 +584,21 @@
 
   (testing "partition-delete-storm-checker passes clean post-heal DeleteBucket and fails closed on Bug #15/#18 regressions"
     (let [chk (expansion/partition-delete-storm-checker)
-          storm-ops [{:index 0 :time 1 :process 0 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
-                     {:index 1 :time 2 :process 0 :type :ok     :f :storm-overwrite :value {:key "storm-k-1" :sha256 "s1"}}
-                     {:index 2 :time 3 :process 1 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
-                     {:index 3 :time 4 :process 1 :type :info   :f :storm-overwrite :value {:key "storm-k-1"}}
-                     {:index 4 :time 5 :process 0 :type :invoke :f :storm-delete :value {:key "storm-k-1"}}
-                     {:index 5 :time 6 :process 0 :type :ok     :f :storm-delete :value {:key "storm-k-1"}}]
-          clean-verify {:index 6 :time 7 :process 0 :type :ok :f :storm-delete-bucket-verify
+          no-partition-ops [{:index 0 :time 1 :process 0 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
+                            {:index 1 :time 2 :process 0 :type :ok     :f :storm-overwrite :value {:key "storm-k-1" :sha256 "s1"}}
+                            {:index 2 :time 3 :process 1 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
+                            {:index 3 :time 4 :process 1 :type :info   :f :storm-overwrite :value {:key "storm-k-1"}}
+                            {:index 4 :time 5 :process 0 :type :invoke :f :storm-delete :value {:key "storm-k-1"}}
+                            {:index 5 :time 6 :process 0 :type :ok     :f :storm-delete :value {:key "storm-k-1"}}]
+          storm-ops [{:index 0 :time 1 :process :nemesis :type :info :f :start-partition :value :one}
+                     {:index 1 :time 2 :process 0 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 2 :time 3 :process 0 :type :ok     :f :storm-overwrite :value {:key "storm-k-1" :sha256 "s1"}}
+                     {:index 3 :time 4 :process 1 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 4 :time 5 :process 1 :type :info   :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 5 :time 6 :process 0 :type :invoke :f :storm-delete :value {:key "storm-k-1"}}
+                     {:index 6 :time 7 :process 0 :type :ok     :f :storm-delete :value {:key "storm-k-1"}}
+                     {:index 7 :time 8 :process :nemesis :type :info :f :stop-partition :value :healed}]
+          clean-verify {:index 8 :time 9 :process 0 :type :ok :f :storm-delete-bucket-verify
                         :value {:cleanliness {:bucket "jepsen-delete-storm"
                                               :purged-objects 0
                                               :remaining-objects 0
@@ -596,12 +608,15 @@
                                               :absent-after-delete? true}
                                 :cross-node-absent? true
                                 :node-logs {"n1" "INFO clean\n" "n2" "INFO clean\n"}}}]
-      ;; Clean pass
+      ;; Clean pass with partition/heal and overlapping storm mutations
       (is (true? (:valid? (checker/check chk nil (h/history (conj storm-ops clean-verify)) {}))))
-      ;; Anti-vacuous: missing storm ops, missing cleanliness, or missing logs -> :unknown
+      ;; Anti-vacuous: no partition events (--faults '') -> :unknown
+      (is (= :unknown (:valid? (checker/check chk nil (h/history (conj no-partition-ops (assoc clean-verify :index 6 :time 7))) {}))))
+      ;; Anti-vacuous: missing storm ops, missing cleanliness, missing logs, or empty :node-logs {} -> :unknown
       (is (= :unknown (:valid? (checker/check chk nil (h/history storm-ops) {}))))
       (is (= :unknown (:valid? (checker/check chk nil (h/history [clean-verify]) {}))))
       (is (= :unknown (:valid? (checker/check chk nil (h/history (conj storm-ops (update clean-verify :value dissoc :node-logs))) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (h/history (conj storm-ops (assoc-in clean-verify [:value :node-logs] {}))) {}))))
       ;; Bug #15 / #18 failure: DeleteBucket returned BucketNotEmpty
       (let [bne (assoc-in clean-verify [:value :cleanliness]
                           {:bucket "jepsen-delete-storm"
@@ -937,11 +952,13 @@
   (testing "Bug #21 is wired into partition-delete-storm-checker and expansion-checker"
     (let [storm-chk (expansion/partition-delete-storm-checker)
           storm-test {:topology :4x4 :pools 2 :nodes (mapv #(str "n" %) (range 1 9))}
-          storm-ops [{:index 0 :time 1 :process 0 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
-                     {:index 1 :time 2 :process 0 :type :ok     :f :storm-overwrite :value {:key "storm-k-1" :sha256 "s1"}}
-                     {:index 2 :time 3 :process 0 :type :invoke :f :storm-delete :value {:key "storm-k-1"}}
-                     {:index 3 :time 4 :process 0 :type :ok     :f :storm-delete :value {:key "storm-k-1"}}]
-          clean-verify {:index 4 :time 5 :process 0 :type :ok :f :storm-delete-bucket-verify
+          storm-ops [{:index 0 :time 1 :process :nemesis :type :info :f :start-partition :value :one}
+                     {:index 1 :time 2 :process 0 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 2 :time 3 :process 0 :type :ok     :f :storm-overwrite :value {:key "storm-k-1" :sha256 "s1"}}
+                     {:index 3 :time 4 :process 0 :type :invoke :f :storm-delete :value {:key "storm-k-1"}}
+                     {:index 4 :time 5 :process 0 :type :ok     :f :storm-delete :value {:key "storm-k-1"}}
+                     {:index 5 :time 6 :process :nemesis :type :info :f :stop-partition :value :healed}]
+          clean-verify {:index 6 :time 7 :process 0 :type :ok :f :storm-delete-bucket-verify
                         :value {:cleanliness {:bucket "jepsen-delete-storm"
                                               :remaining-objects 0
                                               :remaining-versions 0
@@ -1298,14 +1315,16 @@
           storm-test {:topology :3x2 :nodes ["n1" "n2" "n3"]}
           base-ops [{:index 0 :time 1 :process 0 :type :invoke :f :storm-seed}
                     {:index 1 :time 2 :process 0 :type :ok :f :storm-seed :value {:seeded-keys 4}}
-                    {:index 2 :time 3 :process 0 :type :invoke :f :storm-overwrite :value {:key "bug22-k-0"}}
-                    {:index 3 :time 4 :process 0 :type :ok :f :storm-overwrite :value {:key "bug22-k-0"}}
-                    {:index 4 :time 5 :process 1 :type :invoke :f :storm-delete :value {:key "bug22-k-0"}}
-                    {:index 5 :time 6 :process 1 :type :ok :f :storm-delete :value {:key "bug22-k-0"}}
-                    {:index 6 :time 7 :process 0 :type :invoke :f :storm-burst-overwrite-delete}
-                    {:index 7 :time 8 :process 0 :type :ok :f :storm-burst-overwrite-delete
-                     :value {:node "n1" :hot-keys 4 :ok-overwrites 8 :ok-deletes 4 :error-count 0}}]
-          clean-verify {:index 8 :time 9 :process 0 :type :ok :f :immediate-post-heal-delete-verify
+                    {:index 2 :time 3 :process :nemesis :type :info :f :start-partition :value :one}
+                    {:index 3 :time 4 :process 0 :type :invoke :f :storm-overwrite :value {:key "bug22-k-0"}}
+                    {:index 4 :time 5 :process 0 :type :ok :f :storm-overwrite :value {:key "bug22-k-0"}}
+                    {:index 5 :time 6 :process 1 :type :invoke :f :storm-delete :value {:key "bug22-k-0"}}
+                    {:index 6 :time 7 :process 1 :type :ok :f :storm-delete :value {:key "bug22-k-0"}}
+                    {:index 7 :time 8 :process 0 :type :invoke :f :storm-burst-overwrite-delete}
+                    {:index 8 :time 9 :process 0 :type :ok :f :storm-burst-overwrite-delete
+                     :value {:node "n1" :hot-keys 4 :ok-overwrites 8 :ok-deletes 4 :error-count 0}}
+                    {:index 9 :time 10 :process :nemesis :type :info :f :stop-partition :value :healed}]
+          clean-verify {:index 10 :time 11 :process 0 :type :ok :f :immediate-post-heal-delete-verify
                         :value {:bucket "jepsen-bug22-delete-storm"
                                 :deleted-buckets ["jepsen-bug22-delete-storm"]
                                 :cleanliness {:bucket "jepsen-bug22-delete-storm"
@@ -1384,11 +1403,13 @@
   (testing "Bug #22 checks are wired into partition-delete-storm-checker and expansion-checker"
     (let [storm-chk (expansion/partition-delete-storm-checker)
           storm-test {:topology :3x2 :nodes ["n1" "n2" "n3"]}
-          storm-ops [{:index 0 :time 1 :process 0 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
-                     {:index 1 :time 2 :process 0 :type :ok :f :storm-overwrite :value {:key "storm-k-1"}}
-                     {:index 2 :time 3 :process 0 :type :invoke :f :storm-delete :value {:key "storm-k-1"}}
-                     {:index 3 :time 4 :process 0 :type :ok :f :storm-delete :value {:key "storm-k-1"}}]
-          clean-verify {:index 4 :time 5 :process 0 :type :ok :f :storm-delete-bucket-verify
+          storm-ops [{:index 0 :time 1 :process :nemesis :type :info :f :start-partition :value :one}
+                     {:index 1 :time 2 :process 0 :type :invoke :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 2 :time 3 :process 0 :type :ok :f :storm-overwrite :value {:key "storm-k-1"}}
+                     {:index 3 :time 4 :process 0 :type :invoke :f :storm-delete :value {:key "storm-k-1"}}
+                     {:index 4 :time 5 :process 0 :type :ok :f :storm-delete :value {:key "storm-k-1"}}
+                     {:index 5 :time 6 :process :nemesis :type :info :f :stop-partition :value :healed}]
+          clean-verify {:index 6 :time 7 :process 0 :type :ok :f :storm-delete-bucket-verify
                         :value {:cleanliness {:bucket "jepsen-delete-storm"
                                               :remaining-objects 0
                                               :remaining-versions 0
@@ -1448,3 +1469,642 @@
         (let [res (checker/check exp-chk exp-test h-bad {})]
           (is (false? (:valid? res)))
           (is (some #(= :delete-recovery-convergence-failed (:type %)) (:errors res))))))))
+
+;; ---------------------------------------------------------------------------
+;; PR #29 Review Blocker Regression Tests (Blockers #1-#5 & Copilot Inline #1-#9)
+;; ---------------------------------------------------------------------------
+
+(defn- make-s3-exception
+  [status code msg]
+  (-> (S3Exception/builder)
+      (.statusCode (int status))
+      (.message msg)
+      (.awsErrorDetails (-> (AwsErrorDetails/builder)
+                            (.errorCode code)
+                            (.errorMessage msg)
+                            (.build)))
+      (.build)))
+
+(deftest non-2xx-diagnostic-json-decoding-and-hot-rejection-blocker-1
+  (testing "admin/parse-json-body decodes non-2xx JSON while admin/response-json stays 2xx-only"
+    (let [resp-503 {:status 503 :body "{\"maintenanceActive\":false,\"errors\":[\"standby starting\"]}"}]
+      (is (nil? (admin/response-json resp-503)))
+      (is (= {"maintenanceActive" false "errors" ["standby starting"]}
+             (admin/parse-json-body resp-503)))))
+
+  (testing "classify-preflight-response preserves maintenanceActive=false and structured error arrays on non-2xx"
+    ;; 503 with maintenanceActive=false MUST fail fast as :maintenance-inactive (Copilot #4808610360)
+    (let [cls (expansion/classify-preflight-response
+               {:status 503
+                :body "{\"maintenanceActive\":false,\"errors\":[\"standby starting\"]}"})]
+      (is (= :terminal-error (:state cls)))
+      (is (false? (:retryable? cls)))
+      (is (= :maintenance-inactive (:reason cls)))
+      (is (= ["standby starting"] (:errors cls))))
+
+    ;; Non-2xx JSON array with mixed retryable + unrecognized error MUST NOT collapse into 1 retryable string
+    (doseq [status [400 409 422 500 503]]
+      (let [cls (expansion/classify-preflight-response
+                 {:status status
+                  :body "{\"errors\":[\"standby starting\",\"disk permission denied\"]}"})]
+        (is (= :terminal-error (:state cls)) (str "Expected terminal for mixed errors on HTTP " status))
+        (is (false? (:retryable? cls)))
+        (is (= ["standby starting" "disk permission denied"] (:errors cls)))))
+
+    ;; 503 with mixed standby + policy conflict fails fast as :policy-or-format-conflict
+    (let [cls (expansion/classify-preflight-response
+               {:status 503
+                :body "{\"errors\":[\"standby starting\",\"erasure stripe width mismatch: W=16 vs W=8\"]}"})]
+      (is (= :terminal-error (:state cls)))
+      (is (= :policy-or-format-conflict (:reason cls))))
+
+    ;; 503 with readyForHotReload=true MUST NOT classify as :ready (retains HTTP status!)
+    (let [cls (expansion/classify-preflight-response
+               {:status 503
+                :body "{\"readyForHotReload\":true,\"maintenanceActive\":true}"})]
+      (is (not= :ready (:state cls)))))
+
+  (testing "evaluate-hot-rejection validates both HTTP 200 and HTTP 400/409/422 JSON rejection bodies"
+    ;; Non-drift (:mixed-width) with HTTP 400/409/422 JSON bodies
+    (let [v-409 (expansion/evaluate-hot-rejection
+                 :mixed-width
+                 {:status 400 :body "{\"valid\":false,\"errors\":[\"erasure stripe width mismatch: W=8 vs W=4\"]}"}
+                 {:status 409 :body "{\"ready\":false,\"readyForHotReload\":false,\"errors\":[\"erasure stripe width mismatch: W=8 vs W=4\"]}"}
+                 {:status 422 :body "{\"error\":\"erasure stripe width mismatch: W=8 vs W=4\"}"})
+          v-200 (expansion/evaluate-hot-rejection
+                 :mixed-width
+                 {:status 200 :body "{\"valid\":false,\"errors\":[\"erasure stripe width mismatch: W=8 vs W=4\"]}"}
+                 {:status 200 :body "{\"ready\":false,\"readyForHotReload\":false,\"errors\":[\"stripe width mismatch\"]}"}
+                 {:status 409 :body "stripe width mismatch"})
+          v-drift-409 (expansion/evaluate-hot-rejection
+                       :parity-drift
+                       {:status 200 :body "{\"valid\":true}"}
+                       {:status 409 :body "{\"ready\":false,\"readyForHotReload\":false,\"errors\":[\"inconsistent storage class parity EC:3 vs EC:2\"]}"}
+                       {:status 409 :body "{\"error\":\"storage class parity mismatch EC:3 vs EC:2\"}"})
+          v-bad-500 (expansion/evaluate-hot-rejection
+                     :mixed-width
+                     {:status 500 :body "{\"error\":\"erasure stripe width mismatch\"}"}
+                     {:status 200 :body "{\"ready\":false,\"readyForHotReload\":false}"}
+                     {:status 409 :body "stripe width mismatch"})
+          v-non-policy-400 (expansion/evaluate-hot-rejection
+                            :mixed-width
+                            {:status 400 :body "{\"error\":\"malformed json\"}"}
+                            {:status 400 :body "{\"error\":\"malformed json\"}"}
+                            {:status 400 :body "{\"error\":\"malformed json\"}"})]
+      (is (true? (:valid? v-409)))
+      (is (true? (:valid? v-200)))
+      (is (true? (:valid? v-drift-409)))
+      (is (false? (:valid? v-bad-500)))
+      (is (false? (:valid? v-non-policy-400))))))
+
+(deftest scanner-rebind-telemetry-and-anti-vacuous-blocker-2a
+  (testing "evaluate-scanner-leader-rebind reads real RustFS telemetry and rejects empty {} or zero-leader states"
+    ;; Real RustFS telemetry: metrics.leader_lock_held_by_this_process + cycle_recovery.leader_epoch
+    (let [ok-telemetry
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1"]
+            :after-nodes ["n1" "n2"]
+            :before-generation 0
+            :after-generation 1
+            :before-leader-epoch 1
+            :scanner-statuses
+            {"n1" {:status 200
+                   :body "{\"enabled\":true,\"metrics\":{\"leader_lock_held_by_this_process\":true,\"current_cycle\":2},\"cycle_recovery\":{\"leader_epoch\":2}}"}
+             "n2" {:status 200
+                   :body "{\"enabled\":true,\"metrics\":{\"leader_lock_held_by_this_process\":false,\"current_cycle\":2},\"cycle_recovery\":{\"leader_epoch\":2}}"}}
+            :node-logs {"n1" "INFO scanner rebound\n" "n2" "INFO follower ready\n"}
+            :require-leader-field? true})
+          ;; Empty {} documents with default require-leader-field?=false MUST be :unknown (NEVER true!)
+          empty-docs-default
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1"]
+            :after-nodes ["n1" "n2"]
+            :before-generation 0
+            :after-generation 1
+            :scanner-statuses {"n1" {:status 200 :body "{}"}
+                               "n2" {:status 200 :body "{}"}}
+            :node-logs {"n1" "INFO ok\n" "n2" "INFO ok\n"}})
+          ;; Empty {} documents with require-leader-field?=true MUST fail closed
+          empty-docs-strict
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1"]
+            :after-nodes ["n1" "n2"]
+            :before-generation 0
+            :after-generation 1
+            :scanner-statuses {"n1" {:status 200 :body "{}"}
+                               "n2" {:status 200 :body "{}"}}
+            :node-logs {"n1" "INFO ok\n" "n2" "INFO ok\n"}
+            :require-leader-field? true})
+          ;; Telemetry explicitly shows NO node holds the scanner leader lock -> fails closed
+          no-lock-held
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1"]
+            :after-nodes ["n1" "n2"]
+            :before-generation 0
+            :after-generation 1
+            :scanner-statuses
+            {"n1" {:status 200 :body "{\"metrics\":{\"leader_lock_held_by_this_process\":false}}"}
+             "n2" {:status 200 :body "{\"metrics\":{\"leader_lock_held_by_this_process\":false}}"}}
+            :node-logs {"n1" "INFO ok\n" "n2" "INFO ok\n"}})
+          ;; Split-brain: TWO nodes hold leader_lock_held_by_this_process=true -> fails closed
+          split-lock-held
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1"]
+            :after-nodes ["n1" "n2"]
+            :before-generation 0
+            :after-generation 1
+            :scanner-statuses
+            {"n1" {:status 200 :body "{\"metrics\":{\"leader_lock_held_by_this_process\":true}}"}
+             "n2" {:status 200 :body "{\"metrics\":{\"leader_lock_held_by_this_process\":true}}"}}
+            :node-logs {"n1" "INFO ok\n" "n2" "INFO ok\n"}})
+          ;; Empty :node-logs {} MUST NOT pass
+          empty-logs
+          (expansion/evaluate-scanner-leader-rebind
+           {:before-nodes ["n1"]
+            :after-nodes ["n1" "n2"]
+            :before-generation 0
+            :after-generation 1
+            :scanner-statuses {"n1" {:status 200 :body "{\"leader\":\"n1:9000\"}"}
+                               "n2" {:status 200 :body "{\"leader\":\"n1:9000\"}"}}
+            :node-logs {}})]
+      (is (true? (:valid? ok-telemetry)))
+      (is (= "n1" (:leader ok-telemetry)))
+      (is (= 2 (:leader-epoch ok-telemetry)))
+
+      (is (= :unknown (:valid? empty-docs-default)))
+      (is (= :missing-scanner-leader-evidence (:reason empty-docs-default)))
+
+      (is (false? (:valid? empty-docs-strict)))
+      (is (= :scanner-leader-not-reported (-> empty-docs-strict :errors first :type)))
+
+      (is (false? (:valid? no-lock-held)))
+      (is (= :scanner-leader-not-held (-> no-lock-held :errors first :type)))
+
+      (is (false? (:valid? split-lock-held)))
+      (is (= :scanner-leader-disagreement (-> split-lock-held :errors first :type)))
+
+      (is (= :unknown (:valid? empty-logs)))
+      (is (= :missing-node-logs (:reason empty-logs)))
+
+      ;; Standalone checker propagates :unknown for empty {} (never converts :unknown to true!)
+      (let [chk (expansion/scanner-leader-rebind-checker)
+            res (checker/check chk nil [{:f :verify-scanner-rebind :type :ok
+                                         :value {:before-nodes ["n1"] :after-nodes ["n1" "n2"]
+                                                 :scanner-statuses {"n1" {:status 200 :body "{}"}
+                                                                    "n2" {:status 200 :body "{}"}}
+                                                 :node-logs {"n1" "INFO ok\n" "n2" "INFO ok\n"}}}] {})]
+        (is (= :unknown (:valid? res)))))))
+
+(deftest rebalance-and-decommission-race-safety-blocker-2bc
+  (testing "classify-rebalance-status requires exact rebalance-id and positive movement counters (Copilot #4808610420)"
+    (let [moved-doc {"id" "reb-42"
+                     "pools" [{"id" 0 "status" "completed" "progress" {"objects" 12M "bytes" 4096M}}
+                              {"id" 1 "status" "none" "progress" {"objects" 0M "bytes" 0M}}]}
+          stale-id-doc (assoc moved-doc "id" "reb-old-99")
+          zero-moved-doc {"id" "reb-42"
+                          "pools" [{"id" 0 "status" "completed" "progress" {"objects" 0M "versions" 0M "bytes" 0M}}
+                                   {"id" 1 "status" "completed" "progress" {"objects" 0M "versions" 0M "bytes" 0M}}]}
+          active-doc {"id" "reb-42"
+                      "pools" [{"id" 0 "status" "running" "progress" {"objects" 3M}}
+                               {"id" 1 "status" "completed" "progress" {"objects" 5M}}]}
+          failed-doc {"id" "reb-42"
+                      "pools" [{"id" 0 "status" "failed"}]}]
+      (is (= :completed (expansion/classify-rebalance-status "reb-42" moved-doc)))
+      (is (= :unknown (expansion/classify-rebalance-status "reb-42" stale-id-doc)))
+      (is (= :unknown (expansion/classify-rebalance-status "reb-42" zero-moved-doc)))
+      (is (= :unknown (expansion/classify-rebalance-status "" moved-doc)))
+      (is (= :unknown (expansion/classify-rebalance-status nil moved-doc)))
+      (is (= :active (expansion/classify-rebalance-status "reb-42" active-doc)))
+      (is (= :failed (expansion/classify-rebalance-status "reb-42" failed-doc)))))
+
+  (testing "classify-decommission-rebalance-probe handles pre-completed, active conflict, completion race, and non-400/409 errors (Copilot #4808610435)"
+    (is (= :skip-already-completed (expansion/classify-decommission-rebalance-probe :completed)))
+    (is (= :decommission-failed (expansion/classify-decommission-rebalance-probe :failed)))
+    (is (= :probe (expansion/classify-decommission-rebalance-probe :active)))
+    (is (= :conflict-blocked (expansion/classify-decommission-rebalance-probe :active 409 :active)))
+    (is (= :conflict-blocked (expansion/classify-decommission-rebalance-probe :active 400 :completed)))
+    ;; Legitimate completion race where decommission finished before POST arrived -> must stop & settle
+    (is (= :stop-and-settle-race (expansion/classify-decommission-rebalance-probe :active 200 :completed)))
+    ;; 200 while decommission still active MUST fail
+    (is (= :fail-unexpected-status (expansion/classify-decommission-rebalance-probe :active 200 :active)))
+    ;; Non-400/409 error (e.g. 500/503) MUST NEVER be ignored even if decommission finished before status poll
+    (is (= :fail-unexpected-status (expansion/classify-decommission-rebalance-probe :active 500 :completed)))
+    (is (= :fail-unexpected-status (expansion/classify-decommission-rebalance-probe :active 503 :completed)))
+    (is (= :fail-unexpected-status (expansion/classify-decommission-rebalance-probe :active 200 :unknown)))))
+
+(deftest log-collection-propagation-and-anti-vacuous-node-logs-blocker-3
+  (testing "node-log-offsets! and collect-node-logs! propagate stat/tail failures and detect log rotation/truncation (Copilot #4808610396)"
+    (let [node-log-offsets! #'expansion/node-log-offsets!
+          collect-node-logs! #'expansion/collect-node-logs!]
+      ;; Missing log file propagates exception instead of returning 0 or ""
+      (with-redefs [c/on-nodes (fn [t ns f] (into {} (for [n ns] [n (f t n)])))
+                    c/exec (fn [& _] (throw (ex-info "stat: cannot stat '/var/log/rustfs/rustfs.log': No such file" {})))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No such file"
+                              (node-log-offsets! {} ["n1"])))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No such file"
+                              (collect-node-logs! {} ["n1"] {"n1" {:inode 10 :offset 5}}))))
+
+      ;; Rotated log file (inode changed) throws instead of returning empty tail
+      (with-redefs [c/on-nodes (fn [t ns f] (into {} (for [n ns] [n (f t n)])))
+                    c/exec (fn [cmd & _]
+                             (if (= :stat cmd) "999 500" ""))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"rotated or truncated"
+                              (collect-node-logs! {} ["n1"] {"n1" {:inode 100 :offset 200}}))))
+
+      ;; Truncated log file (size < saved offset) throws instead of returning empty tail
+      (with-redefs [c/on-nodes (fn [t ns f] (into {} (for [n ns] [n (f t n)])))
+                    c/exec (fn [cmd & _]
+                             (if (= :stat cmd) "100 50" ""))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"rotated or truncated"
+                              (collect-node-logs! {} ["n1"] {"n1" {:inode 100 :offset 200}}))))
+
+      ;; Unchanged inode and size >= offset returns tail cleanly
+      (with-redefs [c/on-nodes (fn [t ns f] (into {} (for [n ns] [n (f t n)])))
+                    c/exec (fn [cmd & _]
+                             (case cmd
+                               :stat "100 250"
+                               :tail "INFO ok\n"))]
+        (is (= {"n1" {:inode 100 :offset 250}} (node-log-offsets! {} ["n1"])))
+        (is (= {"n1" "INFO ok\n"} (collect-node-logs! {} ["n1"] {"n1" {:inode 100 :offset 200}}))))))
+
+  (testing "Empty :node-logs {} never passes vacuously across log analyzers, starvation checker, or expansion-checker"
+    (is (false? (:clean? (expansion/analyze-scanner-rebind-logs {}))))
+    (is (false? (:clean? (expansion/analyze-delete-recovery-logs {}))))
+    (is (false? (:clean? (expansion/analyze-movement-gate-starvation-logs {}))))
+    (is (false? (:clean? (expansion/analyze-delete-recovery-runtime-logs {}))))
+
+    ;; movement-gate-starvation-checker returns :unknown on {:node-logs {}} (NEVER true!)
+    (let [chk (expansion/movement-gate-starvation-checker)
+          res (checker/check chk {:nodes ["n1"]}
+                             [{:f :verify-movement-gate-starvation :type :ok :value {:node-logs {}}}] {})]
+      (is (= :unknown (:valid? res)))
+      (is (= :missing-movement-gate-logs (:reason res))))
+
+    ;; Unavailable log entries fail closed
+    (let [chk (expansion/movement-gate-starvation-checker)
+          res (checker/check chk {:nodes ["n1"]}
+                             [{:f :verify-movement-gate-starvation :type :ok
+                               :value {:node-logs {"n1" {:unavailable? true :error "SSH failed"}}}}] {})]
+      (is (false? (:valid? res)))
+      (is (= :movement-gate-logs-unavailable (-> res :errors first :type))))
+
+    ;; expansion-checker fails closed when :retire attaches vacuous :node-logs {}
+    (let [exp-chk (expansion/expansion-checker)
+          hist [{:f :expand :type :invoke :time 10 :process 0}
+                {:f :expand :type :ok :time 30 :process 0 :value {:objects {:n1 {}} :cutover {:start 18 :end 22}}}
+                {:f :expansion-canary :type :invoke :time 16 :process 1}
+                {:f :expansion-canary :type :ok :time 24 :process 1 :value {:target-node "n2" :role :retained}}
+                {:f :verify-expansion-restart :type :ok :time 40 :process 0 :value {:objects {:n1 {}}}}
+                {:f :verify-rebalance :type :ok :time 45 :process 0 :value {:objects {:n1 {}}}}
+                {:f :retire :type :ok :time 50 :process 0 :value {:objects {:n2 {}} :node-logs {}}}]
+          res (checker/check exp-chk {:expansion-mode :hot :expansion-scenario :append} hist {})
+          types (set (map :type (:errors res)))]
+      (is (false? (:valid? res)))
+      (is (contains? types :movement-gate-starvation-incomplete))
+      (is (contains? types :delete-recovery-convergence-incomplete)))))
+
+(deftest write-durability-fault-window-and-multistage-blocker-4
+  (testing "canary! and cross-node-canary-sweep! retain acknowledged PUTs on readback failure and scope joining 503 strictly to pre-commit PUTs (Copilot #4808610456)"
+    (let [canary! #'expansion/canary!
+          sweep! #'expansion/cross-node-canary-sweep!
+          test-map {:bucket "jepsen" :s3-port 9000 :access-key "k" :secret-key "s"}
+          s503 (make-s3-exception 503 "ServiceUnavailable" "standby pre-commit 503")]
+      ;; 1. Pre-commit joining PUT 503 -> exempted as :info, nothing added to :canaries
+      (let [st (atom {:retained ["n1"] :canary-nodes ["n2"] :pre-commit-joining #{"n2"} :canaries []})]
+        (with-redefs [s3/make-client (fn [opts] opts)
+                      s3/close-client! (fn [_] nil)
+                      s3/put-object! (fn [_ _ _ _] (throw s503))]
+          (let [res (canary! test-map st {:value {:index 0}})]
+            (is (false? (:ok? res)))
+            (is (true? (:pre-commit-503? res)))
+            (is (empty? (:canaries @st))))))
+
+      ;; 2. Post-commit joining PUT 503 (:pre-commit-joining #{}) -> MUST throw (never exempted!)
+      (let [st (atom {:retained ["n1"] :canary-nodes ["n2"] :pre-commit-joining #{} :canaries []})]
+        (with-redefs [s3/make-client (fn [opts] opts)
+                      s3/close-client! (fn [_] nil)
+                      s3/put-object! (fn [_ _ _ _] (throw s503))]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"canary PUT failed"
+                                (canary! test-map st {:value {:index 0}})))))
+
+      ;; 3. Joining PUT succeeds (200), then local GET returns 503 -> MUST retain write in :canaries AND throw!
+      (let [st (atom {:retained ["n1"] :canary-nodes ["n2"] :pre-commit-joining #{"n2"} :canaries []})
+            expected-sha (s3/sha256-hex "canary-payload:canary-0")]
+        (with-redefs [s3/make-client (fn [opts] opts)
+                      s3/close-client! (fn [_] nil)
+                      s3/put-object! (fn [_ _ _ _] {:version-id "v-ack-1" :sha256 expected-sha})
+                      s3/get-object! (fn [_ _ _ & _] (throw s503))]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"readback failed.*after acknowledged PUT"
+                                (canary! test-map st {:value {:index 0}})))
+          (is (= 1 (count (:canaries @st))))
+          (is (= "v-ack-1" (:version-id (first (:canaries @st)))))))
+
+      ;; 4. cross-node-canary-sweep! PUT succeeds, then coordinator GET fails -> MUST retain write in :canaries AND throw!
+      (let [st (atom {:retained ["n1"] :canaries []})]
+        (with-redefs [s3/make-client (fn [opts] opts)
+                      s3/close-client! (fn [_] nil)
+                      s3/put-object! (fn [_ _ _ body] {:version-id "v-sweep-1" :sha256 (s3/sha256-hex body)})
+                      s3/get-object! (fn [_ _ _ & _] (throw s503))]
+          (is (thrown? S3Exception
+                       (sweep! test-map ["n1" "n2"] "n1" st)))
+          (is (= 1 (count (:canaries @st))))
+          (is (= "v-sweep-1" (:version-id (first (:canaries @st)))))))))
+
+  (testing "expansion-checker excludes expected :fault-peer-commit-drop victim failures during fault window while rejecting unaffected or post-heal failures (Copilot #4808610407)"
+    (let [chk (expansion/expansion-checker)
+          test-map {:expansion-mode :hot :expansion-scenario :fault-peer-commit-drop}
+          base [{:f :expand :type :invoke :time 10 :process 0}
+                {:f :expand :type :ok :time 40 :process 0
+                 :value {:objects {:n1 {}}
+                         :cutover {:start 28 :end 34}
+                         :fault-evidence {:fault :peer-commit-drop :victim "n2" :start 14 :end 22}}}
+                {:f :verify-expansion-restart :type :ok :time 50 :process 0 :value {:objects {:n1 {}}}}
+                {:f :verify-rebalance :type :ok :time 55 :process 0 :value {:objects {:n1 {}}}}
+                {:f :retire :type :ok :time 60 :process 0 :value {:objects {:n2 {}}}}]
+          unaffected-span [{:f :expansion-canary :type :invoke :time 26 :process 1}
+                           {:f :expansion-canary :type :ok :time 35 :process 1
+                            :value {:target-node "n1" :role :coordinator}}]
+          expected-victim-timeout [{:f :expansion-canary :type :invoke :time 15 :process 2}
+                                   {:f :expansion-canary :type :fail :time 20 :process 2
+                                    :error {:message "timeout"
+                                            :data {:target-node "n2" :classified {:class :indeterminate}}}}]
+          expected-victim-info [{:f :expansion-canary :type :invoke :time 16 :process 3}
+                                {:f :expansion-canary :type :info :time 19 :process 3
+                                 :value {:target-node "n2" :role :retained :fault-window-victim? true}}]
+          unaffected-fail [{:f :expansion-canary :type :invoke :time 15 :process 4}
+                           {:f :expansion-canary :type :fail :time 20 :process 4
+                            :error {:message "timeout"
+                                    :data {:target-node "n1" :classified {:class :indeterminate}}}}]
+          post-heal-victim-fail [{:f :expansion-canary :type :invoke :time 29 :process 5}
+                                 {:f :expansion-canary :type :fail :time 33 :process 5
+                                  :error {:message "timeout"
+                                          :data {:target-node "n2" :classified {:class :indeterminate}}}}]
+          post-commit-joining-503 [{:f :expansion-canary :type :invoke :time 36 :process 6}
+                                   {:f :expansion-canary :type :info :time 37 :process 6
+                                    :value {:target-node "n3" :role :joining :pre-commit-503? true}}]]
+      ;; Healthy fault-recovery run passes when victim fails during [14,22] and unaffected nodes + cutover succeed
+      (let [res (checker/check chk test-map (concat base unaffected-span expected-victim-timeout expected-victim-info) {})]
+        (is (true? (:valid? res)))
+        (is (= 2 (:excluded-fault-window-victim-failures res))))
+      ;; Unaffected node failure during fault window MUST fail
+      (is (false? (:valid? (checker/check chk test-map (concat base unaffected-span unaffected-fail) {}))))
+      ;; Victim failure during final cutover (outside fault window) MUST fail
+      (is (false? (:valid? (checker/check chk test-map (concat base unaffected-span post-heal-victim-fail) {}))))
+      ;; Post-commit joining 503 after cutover end MUST fail
+      (is (false? (:valid? (checker/check chk test-map (concat base unaffected-span post-commit-joining-503) {}))))))
+
+  (testing "expansion-checker validates BOTH Stage 1 and Stage 2 :cutover and :scanner-rebind on multi-stage append!"
+    (let [chk (expansion/expansion-checker)
+          test-map {:expansion-mode :hot :expansion-scenario :heterogeneous-3pool-4x4-8x8-12x4}
+          ok-rebind {:valid? true :transition-class :multi-pool-expansion :leader "n1" :log-analysis {:clean? true} :errors []}
+          bad-rebind {:valid? false :transition-class :multi-pool-expansion :leader nil :log-analysis {:clean? false}
+                      :errors [{:type :scanner-no-lock-clients-available}]}
+          make-hist (fn [s1-rebind s1-cutover canaries]
+                      (concat
+                       [{:f :expand :type :invoke :time 10 :process 0}
+                        {:f :expand :type :ok :time 50 :process 0
+                         :value {:objects {:n1 {}}
+                                 :stage-reloads [{:cutover s1-cutover :scanner-rebind s1-rebind}
+                                                 {:cutover {:start 36 :end 42} :scanner-rebind ok-rebind}]
+                                 :cutover {:start 36 :end 42}
+                                 :scanner-rebind ok-rebind}}
+                        {:f :verify-expansion-restart :type :ok :time 60 :process 0 :value {:objects {:n1 {}}}}
+                        {:f :verify-rebalance :type :ok :time 65 :process 0 :value {:objects {:n1 {}}}}
+                        {:f :retire :type :ok :time 70 :process 0 :value {:objects {:n5 {}}}}]
+                       canaries))
+          span-s1 [{:f :expansion-canary :type :invoke :time 16 :process 1}
+                   {:f :expansion-canary :type :ok :time 24 :process 1 :value {:target-node "n1" :role :coordinator}}]
+          span-s2 [{:f :expansion-canary :type :invoke :time 35 :process 1}
+                   {:f :expansion-canary :type :ok :time 44 :process 1 :value {:target-node "n5" :role :retained}}]]
+      ;; Both stages spanned + both scanner-rebinds valid -> passes
+      (is (true? (:valid? (checker/check chk test-map (make-hist ok-rebind {:start 18 :end 22} (concat span-s1 span-s2)) {}))))
+      ;; Stage 1 cutover NOT spanned (only Stage 2 spanned) -> MUST fail
+      (is (false? (:valid? (checker/check chk test-map (make-hist ok-rebind {:start 18 :end 22} span-s2) {}))))
+      ;; Stage 1 scanner-rebind failed (Stage 2 valid) -> MUST fail in BOTH expansion-checker and standalone checker
+      (let [h-s1-bad (make-hist bad-rebind {:start 18 :end 22} (concat span-s1 span-s2))
+            res-exp (checker/check chk test-map h-s1-bad {})
+            res-sc (checker/check (expansion/scanner-leader-rebind-checker) test-map h-s1-bad {})]
+        (is (false? (:valid? res-exp)))
+        (is (some #(= :scanner-leader-rebind-failed (:type %)) (:errors res-exp)))
+        (is (false? (:valid? res-sc)))))))
+
+(deftest partition-storm-anti-vacuous-and-expect-100-fault-tolerance-blocker-4de
+  (testing "partition-delete-storm-checker requires partition+heal, overlapping storm ops, and real overwrite+delete (Copilot #4808610462)"
+    (let [chk (expansion/partition-delete-storm-checker)
+          clean-verify {:index 9 :time 10 :process 0 :type :ok :f :storm-delete-bucket-verify
+                        :value {:cleanliness {:bucket "jepsen-delete-storm"
+                                              :remaining-objects 0 :remaining-versions 0
+                                              :delete-bucket-ok? true :bucket-not-empty? false
+                                              :absent-after-delete? true}
+                                :cross-node-absent? true
+                                :node-logs {"n1" "INFO ok\n" "n2" "INFO ok\n"}}}
+          ;; Partition healed BEFORE any storm op (zero overlapping mutations) -> :unknown
+          non-overlapping [{:index 0 :time 1 :process :nemesis :type :info :f :start-partition :value :one}
+                           {:index 1 :time 2 :process :nemesis :type :info :f :stop-partition :value :healed}
+                           {:index 2 :time 3 :process 0 :type :invoke :f :storm-overwrite :value {:key "k"}}
+                           {:index 3 :time 4 :process 0 :type :ok :f :storm-overwrite :value {:key "k"}}
+                           {:index 4 :time 5 :process 0 :type :invoke :f :storm-delete :value {:key "k"}}
+                           {:index 5 :time 6 :process 0 :type :ok :f :storm-delete :value {:key "k"}}
+                           clean-verify]
+          ;; Zero successful :storm-overwrite with :storm-delete returning :already-absent? true -> :unknown
+          no-ok-overwrite [{:index 0 :time 1 :process :nemesis :type :info :f :start-partition :value :one}
+                           {:index 1 :time 2 :process 0 :type :invoke :f :storm-overwrite :value {:key "k"}}
+                           {:index 2 :time 3 :process 0 :type :info :f :storm-overwrite :value {:key "k"}}
+                           {:index 3 :time 4 :process 0 :type :invoke :f :storm-delete :value {:key "k"}}
+                           {:index 4 :time 5 :process 0 :type :ok :f :storm-delete :value {:key "k" :already-absent? true}}
+                           {:index 5 :time 6 :process :nemesis :type :info :f :stop-partition :value :healed}
+                           clean-verify]]
+      (let [res (checker/check chk nil (h/history non-overlapping) {})]
+        (is (= :unknown (:valid? res)))
+        (is (= :missing-partition-overlapping-storm-ops (:reason res))))
+      (let [res (checker/check chk nil (h/history no-ok-overwrite) {})]
+        (is (= :unknown (:valid? res)))
+        (is (= :missing-successful-storm-overwrite (:reason res))))))
+
+  (testing "expect-100-continue-checker tolerates expected fault-window transport/503 failures while failing closed on protocol violations and post-heal failures (Copilot #4808610475)"
+    (let [chk (expansion/expect-100-continue-checker)
+          sha (s3/sha256-hex "hello-100-continue")
+          clean-probe {:endpoint "http://n1:9000"
+                       :node "n1"
+                       :reused-connection? true
+                       :steps [{:step :zero-byte-put :status 200 :interim-statuses [100] :server-closed? false}
+                               {:step :nonempty-put :status 200 :interim-statuses [100] :post-body-interim-statuses [] :server-closed? false}
+                               {:step :get-nonempty :status 200 :interim-statuses [] :expected-length 18 :actual-length 18
+                                :expected-sha256 sha :actual-sha256 sha :server-closed? false}
+                               {:step :get-zero-byte :status 200 :interim-statuses [] :actual-length 0 :server-closed? true}]}
+          conn-refused-op {:type :fail :f :expect-100-continue-probe :process 0
+                           :value {:node "n2" :endpoint "http://n2:9000" :transport-failure? true :client-anomaly? false}
+                           :error {:message "ConnectException: Connection refused"
+                                   :classified {:class :indeterminate :message "Connection refused"}}}
+          probe-503-op {:type :ok :f :expect-100-continue-probe :process 1
+                        :value {:endpoint "http://n2:9000" :node "n2" :reused-connection? false
+                                :steps [{:step :zero-byte-put :status 503 :interim-statuses [] :server-closed? false}]}}
+          proto-417-op {:type :fail :f :expect-100-continue-probe :process 0
+                        :value {:node "n1" :endpoint "http://n1:9000" :client-anomaly? true}
+                        :error {:message "HTTP 417 ExpectationFailed"
+                                :classified {:class :definite-fail :status 417 :code "ExpectationFailed"}}}
+          stray-100-op {:type :ok :f :expect-100-continue-probe :process 0
+                        :value (assoc-in clean-probe [:steps 2 :interim-statuses] [100])}
+          post-heal-ok {:type :ok :f :expect-100-continue-probe :process 0
+                        :value (assoc clean-probe :phase :post-heal)}]
+      ;; 1. Expected ConnectException + HTTP 503 during :kill/:start fault window + clean post-heal probe -> PASSES
+      (let [hist [{:process :nemesis :type :info :f :kill :time 1}
+                  {:process 0 :type :invoke :f :expect-100-continue-probe :time 2}
+                  (assoc conn-refused-op :time 3)
+                  {:process 1 :type :invoke :f :expect-100-continue-probe :time 4}
+                  (assoc probe-503-op :time 5)
+                  {:process :nemesis :type :info :f :start :time 6}
+                  {:process :nemesis :type :info :f :wait-cluster-ready :time 7}
+                  {:process 0 :type :invoke :f :expect-100-continue-probe :time 8 :value {:phase :post-heal}}
+                  (assoc post-heal-ok :time 9)]
+            res (checker/check chk nil hist {})]
+        (is (true? (:valid? res)))
+        (is (= 2 (:fault-window-transient-failures res)))
+        (is (= 1 (:clean-probes res))))
+
+      ;; 2. Real Bug #20 protocol violations (417 or stray 100-continue) DURING active fault window -> FAIL CLOSED!
+      (doseq [bad-op [proto-417-op stray-100-op]]
+        (let [hist [{:process :nemesis :type :info :f :kill :time 1}
+                    {:process 0 :type :invoke :f :expect-100-continue-probe :time 2}
+                    (assoc bad-op :time 3)
+                    {:process :nemesis :type :info :f :start :time 4}
+                    {:process 0 :type :invoke :f :expect-100-continue-probe :time 5 :value {:phase :post-heal}}
+                    (assoc post-heal-ok :time 6)]
+              res (checker/check chk nil hist {})]
+          (is (false? (:valid? res)))))
+
+      ;; 3. Transport failure AFTER heal (no active fault) -> FAILS CLOSED!
+      (let [hist [{:process :nemesis :type :info :f :kill :time 1}
+                  {:process :nemesis :type :info :f :start :time 2}
+                  {:process :nemesis :type :info :f :wait-cluster-ready :time 3}
+                  {:process 0 :type :invoke :f :expect-100-continue-probe :time 4 :value {:phase :post-heal}}
+                  (assoc conn-refused-op :time 5)]
+            res (checker/check chk nil hist {})]
+        (is (false? (:valid? res))))
+
+      ;; 4. Fault-window failures ONLY with zero post-heal clean probes -> :unknown (anti-vacuous!)
+      (let [hist [{:process :nemesis :type :info :f :kill :time 1}
+                  {:process 0 :type :invoke :f :expect-100-continue-probe :time 2}
+                  (assoc conn-refused-op :time 3)
+                  {:process :nemesis :type :info :f :start :time 4}]
+            res (checker/check chk nil hist {})]
+        (is (= :unknown (:valid? res)))))))
+
+(deftest bug22-review-blockers-vacuous-status-burst-errors-repeat-partitions-and-benign-bne
+  (testing "evaluate-delete-recovery-convergence never passes silently on {} inputs, empty logs, or /scanner/status lacking delete_recovery_status"
+    (is (= :unknown (:valid? (expansion/evaluate-delete-recovery-convergence {}))))
+    (is (= :unknown (:valid? (expansion/evaluate-delete-recovery-convergence {:node-logs {} :delete-recovery-statuses {}}))))
+    ;; /scanner/status returns 200 OK without delete_recovery_status block
+    (let [missing-block-default
+          (expansion/evaluate-delete-recovery-convergence
+           {:node-logs {"n1" "INFO ok\n"}
+            :delete-recovery-statuses {"n1" {:status 200 :body "{\"enabled\":true,\"metrics\":{}}"}}})
+          missing-block-strict
+          (expansion/evaluate-delete-recovery-convergence
+           {:require-status? true
+            :node-logs {"n1" "INFO ok\n"}
+            :delete-recovery-statuses {"n1" {:status 200 :body "{\"enabled\":true,\"metrics\":{}}"}}})]
+      (is (= :unknown (:valid? missing-block-default)))
+      (is (= :missing-delete-recovery-status (:reason missing-block-default)))
+      (is (= ["n1"] (:missing-status-nodes missing-block-default)))
+      (is (false? (:valid? missing-block-strict)))
+      (is (= :missing-delete-recovery-status (-> missing-block-strict :errors first :type))))
+
+    ;; Standalone checker preserves :unknown instead of converting empty :errors to true
+    (let [chk (expansion/delete-recovery-convergence-checker)
+          res (checker/check chk nil [{:f :verify-delete-recovery-convergence :type :ok
+                                       :value {:node-logs {} :delete-recovery-statuses {}}}] {})]
+      (is (= :unknown (:valid? res)))))
+
+  (testing "partition-heal-delete-bucket-checker fails closed on :storm-burst-overwrite-delete :error-count > 0 or missing delete_recovery_status"
+    (let [chk (expansion/partition-heal-delete-bucket-checker)
+          storm-test {:topology :3x2 :nodes ["n1" "n2" "n3"]}
+          base-ops [{:index 0 :time 1 :process 0 :type :invoke :f :storm-seed}
+                    {:index 1 :time 2 :process 0 :type :ok :f :storm-seed :value {:seeded-keys 4}}
+                    {:index 2 :time 3 :process :nemesis :type :info :f :start-partition :value :one}
+                    {:index 3 :time 4 :process 0 :type :invoke :f :storm-burst-overwrite-delete}
+                    {:index 4 :time 5 :process 0 :type :ok :f :storm-burst-overwrite-delete
+                     :value {:node "n1" :hot-keys 4 :ok-overwrites 6 :ok-deletes 3 :error-count 2
+                             :errors [{:op :overwrite :key "bug22-k-0" :error {:status 503}}]}}
+                    {:index 5 :time 6 :process :nemesis :type :info :f :stop-partition :value :healed}]
+          clean-verify {:index 6 :time 7 :process 0 :type :ok :f :immediate-post-heal-delete-verify
+                        :value {:bucket "jepsen-bug22-delete-storm"
+                                :deleted-buckets ["jepsen-bug22-delete-storm"]
+                                :cleanliness {:bucket "jepsen-bug22-delete-storm"
+                                              :remaining-objects 0 :remaining-versions 0
+                                              :delete-bucket-ok? true :bucket-not-empty? false
+                                              :service-unavailable? false :delete-bucket-duration-ms 30
+                                              :absent-after-delete? true}
+                                :delete-bucket-node "n1"
+                                :pool-leaders ["n1"]
+                                :post-heal-convergence-ms 40
+                                :cross-node-absent? true
+                                :control-object-intact? true
+                                :delete-recovery-statuses
+                                {"n1" {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0}}"}}
+                                :node-logs {"n1" "INFO ok\n"}
+                                :post-heal-node-logs {"n1" "INFO ok\n"}}}]
+      ;; Non-zero :error-count on :storm-burst-overwrite-delete MUST fail closed
+      (let [res (checker/check chk storm-test (h/history (conj base-ops clean-verify)) {})]
+        (is (false? (:valid? res)))
+        (is (= 2 (:burst-error-count res)))
+        (is (some #(= :storm-burst-overwrite-delete-errors (:type %)) (:errors res))))
+
+      ;; /scanner/status lacking delete_recovery_status MUST fail closed
+      (let [ok-burst-ops (assoc-in base-ops [4 :value :error-count] 0)
+            missing-dr-verify (assoc-in clean-verify [:value :delete-recovery-statuses "n1"]
+                                        {:status 200 :body "{\"enabled\":true,\"metrics\":{}}"})
+            res (checker/check chk storm-test (h/history (conj ok-burst-ops missing-dr-verify)) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :missing-delete-recovery-status (:type %)) (:errors res))))))
+
+  (testing "delete-bucket-history-bug22-errors resets post-heal state across subsequent partitions instead of latching monotonically"
+    (let [chk (expansion/delete-recovery-convergence-checker)
+          clean-ev {:f :verify-delete-recovery-convergence :type :ok
+                    :value {:node-logs {"n1" "INFO ok\n"}
+                            :delete-recovery-statuses {"n1" {:status 200 :body "{\"delete_recovery_status\":{\"pending_keys\":0,\"failed\":0}}"}}}}
+          ;; Partition 1 heals -> Partition 2 starts -> slow :delete-bucket DURING Partition 2 -> NOT a post-heal wakeup stall!
+          slow-during-second-partition
+          [{:process :nemesis :type :info :f :start-partition :time 1000000000}
+           {:process :nemesis :type :info :f :stop-partition :time 2000000000}
+           {:process :nemesis :type :info :f :start-partition :time 3000000000}
+           {:process 0 :type :invoke :f :delete-bucket :time 4000000000 :value {:node "n1" :bucket "b"}}
+           {:process 0 :type :ok :f :delete-bucket :time 35000000000 :value {:node "n1" :bucket "b"}}
+           {:process :nemesis :type :info :f :stop-partition :time 36000000000}
+           clean-ev]
+          ;; Partition 2 heals -> slow :delete-bucket AFTER Partition 2 heals -> CAUGHT as post-heal wakeup stall!
+          slow-after-second-heal
+          [{:process :nemesis :type :info :f :start-partition :time 1000000000}
+           {:process :nemesis :type :info :f :stop-partition :time 2000000000}
+           {:process :nemesis :type :info :f :start-partition :time 3000000000}
+           {:process :nemesis :type :info :f :stop-partition :time 4000000000}
+           {:process 0 :type :invoke :f :delete-bucket :time 5000000000 :value {:node "n1" :bucket "b"}}
+           {:process 0 :type :ok :f :delete-bucket :time 36000000000 :value {:node "n1" :bucket "b"}}
+           clean-ev]]
+      (is (true? (:valid? (checker/check chk nil slow-during-second-partition {}))))
+      (let [res (checker/check chk nil slow-after-second-heal {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :delete-recovery-missing-quorum-wakeup-stall (:type %)) (:errors res))))))
+
+  (testing "classify-delete-recovery-log-line ignores benign BucketNotEmpty mentions while still catching real failures"
+    (let [benign-logs
+          {"n1" (str "INFO delete_recovery: settled orphan_directory cleanly, avoided BucketNotEmpty\n"
+                     "INFO delete_bucket: completed without BucketNotEmpty\n"
+                     "DEBUG delete_bucket: BucketNotEmpty count=0\n"
+                     "INFO s3: registered error code BucketNotEmpty\n"
+                     "DEBUG s3: expected BucketNotEmpty because non-empty bucket still has live objects\n"
+                     "WARN DeleteBucket bucket=jepsen-bug22-control failed with 409 BucketNotEmpty\n")}
+          real-failure-logs
+          {"n1" "ERROR DeleteBucket bucket=jepsen-bug22-delete-storm failed with 409 BucketNotEmpty: orphan_directory remained\n"}
+          res-rt-benign (expansion/analyze-delete-recovery-runtime-logs
+                         benign-logs {:deleted-buckets ["jepsen-bug22-delete-storm"]})
+          res-legacy-benign (expansion/analyze-delete-recovery-logs
+                             benign-logs {:deleted-buckets ["jepsen-bug22-delete-storm"]})
+          res-rt-fail (expansion/analyze-delete-recovery-runtime-logs
+                       real-failure-logs {:deleted-buckets ["jepsen-bug22-delete-storm"]})]
+      (is (true? (:clean? res-rt-benign)))
+      (is (zero? (:anomaly-count res-rt-benign)))
+      (is (true? (:clean? res-legacy-benign)))
+      (is (zero? (:anomaly-count res-legacy-benign)))
+      (is (false? (:clean? res-rt-fail)))
+      (is (= 1 (count (get-in res-rt-fail [:by-kind :bucket-not-empty])))))))

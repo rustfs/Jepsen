@@ -29,13 +29,21 @@
     (.isBoolean node) (.asBoolean node)
     (.isNumber node) (bigdec (.asNumber node))))
 
+(defn parse-json-body
+  "Decode a JSON body string (or `{:body ...}` HTTP response map) regardless of
+  HTTP status code. Returns `nil` when body is blank or not valid JSON."
+  [resp-or-body]
+  (let [body (if (map? resp-or-body) (:body resp-or-body) resp-or-body)]
+    (when (and (string? body) (not (str/blank? body)))
+      (try
+        (json-value (.parse json-parser ^String body))
+        (catch RuntimeException _ nil)))))
+
 (defn response-json
   "Decode JSON evidence from a successful Admin HTTP response."
-  [{:keys [status body]}]
+  [{:keys [status body] :as response}]
   (when (and (number? status) (<= 200 status 299) (string? body))
-    (try
-      (json-value (.parse json-parser ^String body))
-      (catch RuntimeException _ nil))))
+    (parse-json-body response)))
 
 (defn- hmac-sha256
   ^bytes [^bytes key ^String data]
