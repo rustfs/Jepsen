@@ -128,3 +128,9 @@ Each supported append runs through both RustFS hot reload and cold restart. The 
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+### Retention admission regression
+
+With an isolated four-node candidate cluster and `RUSTFS_OBJECT_RETENTION_MAX_IN_FLIGHT=1` on each node, provide the four S3 URLs in `JEPSEN_RETENTION_ENDPOINTS` (comma-separated) and test credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Run `lein test rustfs.jepsen.retention-admission-test` from a host or control container that can reach those endpoints.
+
+The first node receives all retention updates and the ordinary PUT. The other three read every affected version before retrying a rejected update. The test creates buckets and retained objects, so use a disposable cluster.
