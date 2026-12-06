@@ -2,7 +2,8 @@
   "RustFS Admin v3 (`/rustfs/admin/v3/...`), STS/OIDC, and S3 Tables REST
   helper client with full AWS Signature Version 4 (`AWS4-HMAC-SHA256`) request
   signing."
-  (:require [clojure.string :as str])
+  (:require [clojure.set :as set]
+            [clojure.string :as str])
   (:import [java.net URI URLEncoder]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio.charset StandardCharsets]
@@ -395,6 +396,126 @@
                    :access-key access-key
                    :secret-key secret-key
                    :timeout-ms timeout-ms}))
+
+(defn transient-fresh-lock?
+  "True when a `/rustfs/admin/v3/top/locks` entry explicitly reports an age
+  (`elapsed_secs` / `elapsedSecs`) strictly below 2 seconds, which occurs for
+  transient peer GET READ locks or post-restart background `delete-recovery`
+  locks rather than genuinely leaked locks."
+  [entry]
+  (let [elapsed (or (get entry "elapsed_secs")
+                    (get entry "elapsedSecs")
+                    (get entry :elapsed_secs)
+                    (get entry :elapsedSecs))]
+    (and (number? elapsed) (< (double elapsed) 2.0))))
+
+(defn lock-identity
+  "Return the identity tuple `[resource type version owner since]` for a
+  `/rustfs/admin/v3/top/locks` entry so consecutive polls can distinguish a
+  genuinely persisted lock from newly acquired transient scanner/heal locks."
+  [entry]
+  [(get entry "resource" (get entry "path"))
+   (str/upper-case (str (get entry "type" (get entry "lockType" "WRITE"))))
+   (get entry "version")
+   (get entry "owner")
+   (get entry "since")])
+
+(defn poll-leaked-locks!
+  "Inspect `/rustfs/admin/v3/top/locks` for active locks matching `bucket-prefixes`.
+  Retries up to `max-attempts` (sleeping `poll-ms` between attempts) on transient
+  transport/keep-alive exceptions after cluster restart OR while checking whether
+  active locks persist across consecutive polls.
+
+  A lock is classified as leaked only if:
+  (a) its exact `(resource, type, version, owner, since)` identity persists across
+      two consecutive polls (held continuously without being released), OR
+  (b) on the final poll it already has `elapsed_secs >= 2` (or missing age).
+
+  If matching locks are all fresh (`elapsed_secs < 2`) and completely disjoint
+  from the previous poll across 2 consecutive transitions (indicating rotating
+  transient background scanner/heal locks), returns `:leaked []`."
+  [{:keys [http endpoint access-key secret-key bucket-prefixes timeout-ms
+           max-attempts poll-ms filter-lock-types?]
+    :or {timeout-ms 5000 max-attempts 6 poll-ms 1000 filter-lock-types? false}}]
+  (let [prefixes (vec (remove str/blank? (map str bucket-prefixes)))
+        attempts (max 1 (long max-attempts))
+        sleep-ms (max 0 (long poll-ms))]
+    (loop [attempt 1
+           prev-ids nil
+           clean-rotations 0]
+      (let [res (try
+                  (let [resp (get-top-locks! {:http http
+                                              :endpoint endpoint
+                                              :access-key access-key
+                                              :secret-key secret-key
+                                              :timeout-ms timeout-ms})
+                        ok? (and (number? (:status resp)) (<= 200 (:status resp) 299))
+                        doc (when ok? (response-json resp))
+                        locks (cond
+                                (vector? doc) doc
+                                (vector? (get doc "locks")) (get doc "locks")
+                                :else [])
+                        matching (vec
+                                  (filter (fn [entry]
+                                            (let [res-path (str (get entry "resource" (get entry "path" "")))
+                                                  ltype (str/upper-case (str (get entry "type" (get entry "lockType" "WRITE"))))]
+                                              (and (or (not filter-lock-types?)
+                                                       (empty? ltype)
+                                                       (contains? #{"WRITE" "READ" "R" "W"} ltype))
+                                                   (some (fn [b]
+                                                           (or (= res-path b)
+                                                               (str/starts-with? res-path (str b "/"))))
+                                                         prefixes))))
+                                          locks))]
+                    {:checked? ok? :status (:status resp) :matching matching :transient-err? false})
+                  (catch Throwable e
+                    {:checked? false :status 0 :matching [] :error (.getMessage e) :transient-err? true}))]
+        (cond
+          (and (:transient-err? res) (< attempt attempts))
+          (do (when (pos? sleep-ms) (Thread/sleep sleep-ms))
+              (recur (inc attempt) prev-ids clean-rotations))
+
+          (not (:checked? res))
+          (-> res (dissoc :transient-err? :matching) (assoc :leaked []))
+
+          (empty? (:matching res))
+          {:checked? true :status (:status res) :leaked []}
+
+          :else
+          (let [matching (:matching res)
+                curr-ids (set (map lock-identity matching))
+                persisted (if (some? prev-ids)
+                            (vec (filter #(contains? prev-ids (lock-identity %)) matching))
+                            [])
+                aged (vec (remove transient-fresh-lock? matching))
+                all-fresh? (empty? aged)
+                disjoint-from-prev? (and (seq prev-ids)
+                                         (empty? (set/intersection prev-ids curr-ids)))
+                next-clean-rotations (if (and all-fresh? disjoint-from-prev?)
+                                       (inc clean-rotations)
+                                       0)]
+            (cond
+              ;; Any exact lock identity held across two consecutive polls is leaked.
+              (seq persisted)
+              {:checked? true
+               :status (:status res)
+               :leaked (vec (filter (fn [entry]
+                                      (or (contains? prev-ids (lock-identity entry))
+                                          (not (transient-fresh-lock? entry))))
+                                    matching))}
+
+              ;; Rotating transient scanner/heal locks: 2 consecutive clean rotations
+              ;; with all elapsed_secs < 2 and zero persisting identities -> not leaked.
+              (and all-fresh? disjoint-from-prev? (>= next-clean-rotations 2))
+              {:checked? true :status (:status res) :leaked []}
+
+              (< attempt attempts)
+              (do (when (pos? sleep-ms) (Thread/sleep sleep-ms))
+                  (recur (inc attempt) curr-ids next-clean-rotations))
+
+              ;; Final poll: only aged locks (elapsed_secs >= 2 or missing age) count as leaked.
+              :else
+              {:checked? true :status (:status res) :leaked aged})))))))
 
 (defn get-object-data-cache-stats!
   "Inspect object data cache telemetry via `GET /rustfs/admin/v3/object-data-cache/stats`."
