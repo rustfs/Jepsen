@@ -498,7 +498,7 @@
 ;; 6. Slow Lock RPC & HTTP/2 Streaming Chaos Checker (#7962, #9811, #8843)
 ;; ---------------------------------------------------------------------------
 
-(defn- cold-restart-progress?
+(defn- cold-restart-observations
   [history nodes puts listings]
   (let [nodes (set nodes)
         transitions (filter #(and (= :nemesis (:process %))
@@ -514,18 +514,18 @@
                             (map? result)
                             (= nodes (set (keys result)))
                             (every? #{status} (vals result)))))]
-    (boolean
-     (some (fn [[killed restarted next-transition]]
-             (when (and (= :crash-all (:f killed)) (all-nodes? killed :killed)
-                        (= :restart-all (:f restarted)) (all-nodes? restarted :started))
-               (let [in-window? (fn [op]
-                                  (when-let [invoke (h/invocation history op)]
-                                    (< (:index restarted)
-                                       (:index invoke)
-                                       (:index op)
-                                       (:index next-transition Long/MAX_VALUE))))]
-                 (and (some in-window? puts) (some in-window? listings)))))
-           (partition 3 1 (concat transitions [nil]))))))
+    (for [[killed restarted next-transition] (partition 3 1 (concat transitions [nil]))
+          :when (and (= :crash-all (:f killed)) (all-nodes? killed :killed)
+                     (= :restart-all (:f restarted)) (all-nodes? restarted :started))
+          :let [in-window? (fn [op]
+                             (when-let [invoke (h/invocation history op)]
+                               (< (:index restarted)
+                                  (:index invoke)
+                                  (:index op)
+                                  (:index next-transition Long/MAX_VALUE))))]]
+      {:index (:index restarted)
+       :node-readiness (:node-readiness restarted)
+       :progress? (and (some in-window? puts) (some in-window? listings))})))
 
 (defn slow-lock-rpc-h2-chaos-checker
   "Verifies cluster resilience under `:slow-lock-peer` (exceeding 3s lock RPC
@@ -535,7 +535,8 @@
     3. No `namespace_lock_timeout` avalanche (bounded <= 5 timeouts).
     4. Zero corrupted 16 MiB streaming GET payloads.
     5. Quorum forward progress maintained for both small PUTs and streaming GETs.
-    6. With crash-all, small PUTs and exact seeded listings after a full restart."
+    6. With crash-all, small PUTs and exact seeded listings during recovery.
+       With crash-all alone, one signed LIST after readiness on every node."
   []
   (reify checker/Checker
     (check [_ test history opts]
@@ -543,9 +544,23 @@
             small-puts (ok-ops history :h2-small-put)
             stream-gets (ok-ops history :h2-stream-get)
             listings (ok-ops history :h2-list)
-            cold-restart? (boolean (some #{:crash-all} (:faults test)))
-            restart-progress? (when cold-restart?
-                                (cold-restart-progress? history (:nodes test) small-puts listings))
+            faults (set (:faults test))
+            cold-restart? (contains? faults :crash-all)
+            readiness-required? (= #{:crash-all} faults)
+            restarts (when cold-restart?
+                       (cold-restart-observations history (:nodes test) small-puts listings))
+            restart-progress? (when cold-restart? (boolean (some :progress? restarts)))
+            node-readiness? (when readiness-required?
+                              (and (seq restarts)
+                                   (every? (fn [{:keys [node-readiness]}]
+                                             (and (= (set (:nodes test)) (set (keys node-readiness)))
+                                                  (every? #(= :ok (:list %)) (vals node-readiness))))
+                                           restarts)))
+            readiness-errors (for [{:keys [index node-readiness]} restarts
+                                   [node sample] node-readiness
+                                   :when (or (:timed-out? sample) (= :failed (:list sample)))]
+                               (assoc sample :type :cold-restart-node-readiness-failed
+                                      :node node :index index))
             verifies (ok-ops history :h2-log-metrics-verify)
             logs-inspected? (boolean (some #(true? (get-in % [:value :logs-inspected?])) verifies))
             stream-errors
@@ -582,19 +597,22 @@
                         (false? quorum-progress-ok?)
                         (conj {:type :quorum-progress-stalled-under-slow-lock-peer}))]
               err)
-            errors (vec (concat stream-errors list-errors verify-errors))]
+            errors (vec (concat stream-errors list-errors readiness-errors verify-errors))]
         {:valid? (cond
                    (seq errors) false
                    (or (empty? small-puts)
                        (empty? stream-gets)
                        (empty? verifies)
                        (and cold-restart? (not restart-progress?))
+                       (and readiness-required? (not node-readiness?))
                        (not logs-inspected?)) :unknown
                    :else true)
          :ok-small-puts (count small-puts)
          :ok-stream-gets (count stream-gets)
          :ok-listings (count listings)
          :cold-restart-progress? restart-progress?
+         :cold-restart-node-readiness? (when readiness-required? (boolean node-readiness?))
+         :cold-restarts (vec restarts)
          :logs-inspected? logs-inspected?
          :errors errors}))))
 
