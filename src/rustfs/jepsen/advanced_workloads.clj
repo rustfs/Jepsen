@@ -958,8 +958,8 @@
   "Combines `:slow-lock-peer` with concurrent 4 KiB PUTs and 16 MiB streaming
   GETs, inspecting server logs/metrics for `ENHANCE_YOUR_CALM`, `internode body
   stalled`, and `namespace_lock_timeout` storms while verifying quorum progress.
-  With `:crash-all`, also verifies that PUT and LIST recover after a cold restart
-  of the hostname-backed cluster."
+  With `:crash-all`, checks that PUT and exact seeded LIST recover after the
+  cold restart. With `:crash-all` alone, tests a signed LIST as each node reports ready."
   [opts]
   (let [stream-size (* 16 1024 1024)
         key-count (:key-count opts 6)

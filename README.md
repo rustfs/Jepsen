@@ -138,4 +138,6 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 
 With an isolated four-node candidate cluster and `RUSTFS_OBJECT_RETENTION_MAX_IN_FLIGHT=1` on each node, provide the four S3 URLs in `JEPSEN_RETENTION_ENDPOINTS` (comma-separated) and test credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Run `lein test rustfs.jepsen.retention-admission-test` from a host or control container that can reach those endpoints.
 
+For the configuration-only DELETE regression, supply at least two distinct S3 node URLs from the same isolated candidate cluster in `JEPSEN_BUCKET_CONFIG_ENDPOINTS` and use test credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Run `lein test rustfs.jepsen.bucket-configuration-delete-test`. It issues the two configuration clears concurrently on different nodes and verifies the resulting configuration and object bytes on every supplied node.
+
 The first node receives all retention updates and the ordinary PUT. The other three read every affected version before retrying a rejected update. The test creates buckets and retained objects, so use a disposable cluster.

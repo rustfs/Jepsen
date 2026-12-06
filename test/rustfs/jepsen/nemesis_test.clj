@@ -6,10 +6,46 @@
             [jepsen.generator :as gen]
             [jepsen.generator.test :as gtest]
             [jepsen.nemesis :as nemesis]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.nemesis :as rnem]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.workloads :as workloads]))
+
+(deftest restart-all-probes-each-ready-node-once
+  (let [events (atom [])
+        nodes ["n1" "n2"]
+        test {:nodes nodes :topology :3x2 :workload :slow-lock-rpc-h2-chaos
+              :faults #{:crash-all} :bucket "test-bucket"
+              :db (reify db/Kill
+                    (kill! [_ _ _] :killed)
+                    (start! [_ _ node] (swap! events conj [:start node]) :started))}]
+    (with-redefs [c/on-nodes (fn [t ns f] (into {} (map (fn [n] [n (f t n)]) ns)))
+                  admin/make-http-client (constantly nil)
+                  admin/admin-request! (fn [{:keys [endpoint path]}]
+                                         (swap! events conj [path endpoint])
+                                         {:status 200})
+                  s3/make-client :endpoint
+                  s3/close-client! (constantly nil)
+                  s3/list-objects! (fn [endpoint bucket & _]
+                                     (swap! events conj [:list endpoint bucket])
+                                     (when (= "http://n2:9000" endpoint)
+                                       (throw (ex-info "unavailable" {}))))
+                  s3/classify-exception (constantly {:status 503 :code "ServiceUnavailable"})]
+      (let [res (nemesis/invoke! (rnem/crash-all-nemesis) test {:f :restart-all})]
+        (is (= {"n1" :started "n2" :started} (:value res)))
+        (is (= :ok (get-in res [:node-readiness "n1" :list])))
+        (is (= {:status 503 :code "ServiceUnavailable"} (get-in res [:node-readiness "n2" :error])))
+        (is (= [[:start "n1"] [:start "n2"]
+                ["/health/ready" "http://n1:9000"] [:list "http://n1:9000" "test-bucket"]
+                ["/health/ready" "http://n2:9000"] [:list "http://n2:9000" "test-bucket"]]
+               @events)))
+      (reset! events [])
+      (let [mixed (update test :faults conj :slow-lock-peer)
+            res (nemesis/invoke! (rnem/crash-all-nemesis) mixed {:f :restart-all})]
+        (is (nil? (:node-readiness res)))
+        (is (= [[:start "n1"] [:start "n2"]] @events))))))
 
 (deftest only-requested-faults-are-installed
   (let [opts {:db (rdb/db) :nodes ["n1" "n2" "n3"]}]

@@ -372,16 +372,16 @@
 (defn put-object!
   "Put UTF-8 string or byte-array `body` at `bucket`/`key` with optional
   `if-match` or `if-none-match` conditional headers."
-  [^S3Client client bucket key body & {:keys [if-match if-none-match kms-key-id]}]
+  [^S3Client client bucket key body & {:keys [if-match if-none-match encryption kms-key-id]}]
   (let [bytes (if (bytes? body)
                 body
                 (.getBytes (str body) StandardCharsets/UTF_8))
         b (-> (PutObjectRequest/builder)
               (.bucket bucket)
               (.key key))
-        _ (when kms-key-id
-            (.serverSideEncryption b "aws:kms")
-            (.ssekmsKeyId b ^String kms-key-id))
+        algorithm (or encryption (when kms-key-id "aws:kms"))
+        _ (when algorithm (.serverSideEncryption b ^String algorithm))
+        _ (when kms-key-id (.ssekmsKeyId b ^String kms-key-id))
         _ (when if-match (.ifMatch b if-match))
         _ (when if-none-match (.ifNoneMatch b if-none-match))
         resp (.putObject client (.build b) (RequestBody/fromBytes bytes))]
