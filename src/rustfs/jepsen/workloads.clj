@@ -592,7 +592,7 @@
 (defrecord ListClient [conn bucket]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node)))
+    (assoc this :conn (make-node-client test node) :node (topo/node-name node)))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -600,7 +600,7 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
+  (invoke! [{:keys [node]} _test op]
     (case (:f op)
       :put
       (let [{:keys [key body]} (:value op)]
@@ -626,11 +626,12 @@
           (handle-read-err op e)))
 
       :final-list
-      (try
-        (let [items (s3/list-objects! conn bucket :prefix "list-")]
-          (assoc op :type :ok :value items))
-        (catch Throwable e
-          (handle-read-err op e)))))
+      (let [op (assoc op :node node)]
+        (try
+          (let [items (s3/list-objects! conn bucket :prefix "list-")]
+            (assoc op :type :ok :value items))
+          (catch Throwable e
+            (handle-read-err op e))))))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
