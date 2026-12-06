@@ -711,7 +711,8 @@
             (vec
              (for [op checks
                    :when (not (get-in op [:value :unconfigured?]))
-                   :let [{:keys [bucket mode used-bytes limit-bytes leaked-bytes worm-evicted?]} (:value op)
+                   :let [{:keys [bucket mode used-bytes limit-bytes leaked-bytes worm-evicted?
+                                 extract-error-code extract-partial-stored?]} (:value op)
                          err (cond
                                (and (number? used-bytes) (number? limit-bytes) (> used-bytes limit-bytes))
                                {:type :quota-limit-exceeded :bucket bucket :mode mode :used used-bytes :limit limit-bytes}
@@ -720,7 +721,13 @@
                                {:type :quota-byte-leak :bucket bucket :leaked leaked-bytes}
 
                                (true? worm-evicted?)
-                               {:type :fifo-evicted-worm-object :bucket bucket})]
+                               {:type :fifo-evicted-worm-object :bucket bucket}
+
+                               (= "IncompleteBody" extract-error-code)
+                               {:type :quota-extract-misclassified-incomplete-body :bucket bucket :code extract-error-code}
+
+                               (true? extract-partial-stored?)
+                               {:type :quota-extract-partial-entry-stored :bucket bucket})]
                    :when err]
                err))]
         {:valid? (cond
