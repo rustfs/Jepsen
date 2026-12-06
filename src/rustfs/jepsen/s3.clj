@@ -301,6 +301,50 @@
       (.apiCallTimeout (Duration/ofSeconds 30))
       (.build)))
 
+(defn- header-tag-count
+  "Parse optional `x-amz-tagging-count` HTTP response header as a Long, or nil if absent."
+  [^software.amazon.awssdk.http.SdkHttpHeaders http-resp]
+  (when http-resp
+    (let [^java.util.Optional opt (.firstMatchingHeader http-resp "x-amz-tagging-count")]
+      (when (.isPresent opt)
+        (let [raw (str/trim (str (.get opt)))]
+          (when-not (str/blank? raw)
+            (try
+              (Long/parseLong raw)
+              (catch NumberFormatException _ nil))))))))
+
+(defn- parse-instant
+  ^Instant [v]
+  (cond
+    (instance? Instant v) v
+    (number? v) (Instant/ofEpochMilli (long v))
+    (string? v) (Instant/parse (str/trim v))
+    :else (throw (ex-info "Expected java.time.Instant, epoch millis, or ISO-8601 instant string."
+                          {:value v}))))
+
+(defn set-bucket-versioning!
+  "Configure S3 bucket versioning status (`:enabled` or `:suspended`)."
+  [^S3Client client bucket status]
+  (let [normalized (if (keyword? status)
+                     status
+                     (keyword (str/lower-case (str status))))
+        sdk-status (case normalized
+                     :enabled BucketVersioningStatus/ENABLED
+                     :suspended BucketVersioningStatus/SUSPENDED
+                     (throw (ex-info "Unsupported bucket versioning status; expected :enabled or :suspended."
+                                     {:bucket bucket :status status})))]
+    (.putBucketVersioning
+     client
+     (-> (PutBucketVersioningRequest/builder)
+         (.bucket bucket)
+         (.overrideConfiguration bucket-setup-request)
+         (.versioningConfiguration
+          (-> (VersioningConfiguration/builder)
+              (.status sdk-status)
+              (.build)))
+         (.build)))
+    :ok))
+
 (defn ensure-bucket!
   "Idempotently create `bucket` and optionally enable S3 versioning or Object Lock."
   [^S3Client client bucket & {:keys [versioned? object-lock?]
@@ -322,16 +366,7 @@
             (when-not (contains? #{"BucketAlreadyOwnedByYou" "BucketAlreadyExists"} code)
               (throw e)))))))
   (when (and versioned? (not object-lock?))
-    (.putBucketVersioning
-     client
-     (-> (PutBucketVersioningRequest/builder)
-         (.bucket bucket)
-         (.overrideConfiguration bucket-setup-request)
-         (.versioningConfiguration
-          (-> (VersioningConfiguration/builder)
-              (.status BucketVersioningStatus/ENABLED)
-              (.build)))
-         (.build))))
+    (set-bucket-versioning! client bucket :enabled))
   :ok)
 
 (defn put-object!
@@ -376,6 +411,7 @@
      :length (alength raw)
      :status (.statusCode (.sdkHttpResponse resp))
      :storage-class (.storageClassAsString resp)
+     :tag-count (some-> (or (.tagCount resp) (header-tag-count (.sdkHttpResponse resp))) long)
      :sha256 (sha256-hex raw)}))
 
 (defn delete-object!
@@ -528,6 +564,7 @@
      :storage-class (.storageClassAsString resp)
      :replication-status (.replicationStatusAsString resp)
      :restore (.restore resp)
+     :tag-count (header-tag-count (.sdkHttpResponse resp))
      :last-modified (some-> (.lastModified resp) (.toEpochMilli))}))
 
 (defn copy-object!
@@ -680,12 +717,22 @@
      :on? (= "ON" status)}))
 
 (defn delete-objects!
-  "Execute S3 batch `DeleteObjects` on `objects` (seq of `{:key k :version-id v}` maps).
-  Returns `{:deleted [...] :errors [...]}`."
-  [^S3Client client bucket objects & {:keys [bypass-governance?]}]
-  (let [ids (mapv (fn [{:keys [key version-id]}]
-                    (let [ib (-> (ObjectIdentifier/builder) (.key key))]
-                      (when version-id (.versionId ib version-id))
+  "Execute S3 batch `DeleteObjects` on `objects` (seq of maps supporting `:key`,
+  optional `:version-id`, `:if-match`, `:if-match-last-modified-time`, and
+  `:if-match-size`). Supports optional `:bypass-governance?` and per-call
+  `:timeout-ms` override. Returns `{:deleted [...] :errors [...]}`."
+  [^S3Client client bucket objects & {:keys [bypass-governance? timeout-ms]}]
+  (let [ids (mapv (fn [{:keys [key version-id if-match etag
+                               if-match-last-modified-time last-modified-time
+                               if-match-size size]}]
+                    (let [ib (-> (ObjectIdentifier/builder) (.key key))
+                          match-etag (or if-match etag)
+                          match-mtime (or if-match-last-modified-time last-modified-time)
+                          match-size (if (some? if-match-size) if-match-size size)]
+                      (when version-id (.versionId ib ^String version-id))
+                      (when match-etag (.eTag ib ^String match-etag))
+                      (when (some? match-mtime) (.lastModifiedTime ib (parse-instant match-mtime)))
+                      (when (some? match-size) (.size ib (Long/valueOf (long match-size))))
                       (.build ib)))
                   objects)
         b (-> (DeleteObjectsRequest/builder)
@@ -695,6 +742,14 @@
                            (.quiet false)
                            (.build))))
         _ (when bypass-governance? (.bypassGovernanceRetention b true))
+        _ (when (and (number? timeout-ms) (pos? timeout-ms))
+            (let [d (Duration/ofMillis (long timeout-ms))]
+              (.overrideConfiguration
+               b
+               (-> (AwsRequestOverrideConfiguration/builder)
+                   (.apiCallTimeout d)
+                   (.apiCallAttemptTimeout d)
+                   (.build)))))
         resp (.deleteObjects client (.build b))]
     {:deleted (mapv (fn [^DeletedObject d]
                       {:key (.key d)
@@ -905,14 +960,6 @@
       (-> (LifecycleRuleFilter/builder)
           (.prefix (or prefix ""))
           (.build)))))
-
-(defn- parse-instant
-  ^Instant [v]
-  (cond
-    (instance? Instant v) v
-    (string? v) (Instant/parse (str/trim v))
-    :else (throw (ex-info "Expected java.time.Instant or ISO-8601 instant string for :expire-date."
-                          {:value v}))))
 
 (defn put-bucket-lifecycle-rules!
   "Configure S3 bucket lifecycle rules via `PutBucketLifecycleConfiguration`.

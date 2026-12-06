@@ -28,14 +28,15 @@
                     (reify HttpHandler
                       (handle [_ exchange]
                         (with-open [^HttpExchange exchange exchange]
-                          (let [request {:method (.getRequestMethod exchange)
+                          (let [req-body (with-open [body (.getRequestBody exchange)]
+                                           (String. (.readAllBytes body) StandardCharsets/UTF_8))
+                                request {:method (.getRequestMethod exchange)
                                          :query (.getQuery (.getRequestURI exchange))
+                                         :body req-body
                                          :headers (into {} (map (fn [[k v]] [(str/lower-case k) (vec v)])
-                                                                (.getRequestHeaders exchange)))}]
-                            (with-open [body (.getRequestBody exchange)]
-                              (.readAllBytes body))
-                            (let [attempt (count (swap! requests conj request))]
-                              (respond! exchange request attempt)))))))
+                                                                (.getRequestHeaders exchange)))}
+                                attempt (count (swap! requests conj request))]
+                            (respond! exchange request attempt))))))
     (.start server)
     (try
       (with-open [client (s3/make-client {:endpoint (str "http://127.0.0.1:" (.getPort (.getAddress server)))
@@ -635,3 +636,90 @@
           (finally
             (admin/close-http-client! http)
             (.stop server 0)))))))
+
+(deftest get-and-head-object-extract-tag-count-header
+  (testing "get-object! and head-object! parse x-amz-tagging-count when present and return nil when absent"
+    (with-s3-server
+      (fn [exchange {:keys [method]} attempt]
+        (let [^HttpExchange exchange exchange
+              headers (.getResponseHeaders exchange)
+              body (.getBytes "tagged-body" StandardCharsets/UTF_8)]
+          (.set headers "ETag" "\"etag-1\"")
+          (.set headers "x-amz-version-id" "v-tag-1")
+          (when (<= attempt 2)
+            (.set headers "x-amz-tagging-count" "3"))
+          (if (= "HEAD" method)
+            (do (.set headers "Content-Length" (str (alength body)))
+                (.sendResponseHeaders exchange 200 -1))
+            (do (.sendResponseHeaders exchange 200 (alength body))
+                (with-open [out (.getResponseBody exchange)]
+                  (.write out body))))))
+      (fn [client _]
+        (let [g1 (s3/get-object! client "bucket" "tagged-k" :version-id "v-tag-1")
+              h1 (s3/head-object! client "bucket" "tagged-k" :version-id "v-tag-1")
+              g2 (s3/get-object! client "bucket" "untagged-k")
+              h2 (s3/head-object! client "bucket" "untagged-k")]
+          (is (= 3 (:tag-count g1)))
+          (is (= 3 (:tag-count h1)))
+          (is (nil? (:tag-count g2)))
+          (is (nil? (:tag-count h2))))))))
+
+(deftest set-bucket-versioning-supports-enabled-and-suspended
+  (testing "set-bucket-versioning! sends Enabled and Suspended XML payloads and rejects invalid statuses"
+    (with-s3-server
+      (fn [exchange _ _]
+        (xml-response! exchange 200 ""))
+      (fn [client requests]
+        (is (= :ok (s3/set-bucket-versioning! client "ver-bkt" :enabled)))
+        (is (= :ok (s3/set-bucket-versioning! client "ver-bkt" :suspended)))
+        (let [[r1 r2] @requests]
+          (is (= "PUT" (:method r1)))
+          (is (= "versioning" (:query r1)))
+          (is (str/includes? (:body r1) "<Status>Enabled</Status>"))
+          (is (= "PUT" (:method r2)))
+          (is (= "versioning" (:query r2)))
+          (is (str/includes? (:body r2) "<Status>Suspended</Status>")))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unsupported bucket versioning status"
+                              (s3/set-bucket-versioning! client "ver-bkt" :invalid)))))))
+
+(deftest delete-objects-wire-preconditions-and-timeout-override
+  (testing "delete-objects! serializes per-row If-Match ETag, LastModifiedTime, Size and parses per-row Deleted/Error"
+    (with-s3-server
+      (fn [exchange _ _]
+        (xml-response!
+         exchange 200
+         (str "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+              "<Deleted><Key>k-cond</Key><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>dm-1</DeleteMarkerVersionId></Deleted>"
+              "<Error><Key>k-cond</Key><Code>PreconditionFailed</Code><Message>ETag mismatch</Message></Error>"
+              "</DeleteResult>")))
+      (fn [client requests]
+        (let [mtime (Instant/parse "2026-12-01T10:15:30Z")
+              res (s3/delete-objects!
+                   client "cond-bkt"
+                   [{:key "k-cond"
+                     :if-match "\"valid-etag\""
+                     :if-match-last-modified-time mtime
+                     :if-match-size 4096}
+                    {:key "k-cond"
+                     :if-match "\"stale-etag\""}]
+                   :timeout-ms 10000)
+              req (first @requests)]
+          (is (= "POST" (:method req)))
+          (is (= "delete" (:query req)))
+          (is (str/includes? (:body req) "<ETag>&quot;valid-etag&quot;</ETag>"))
+          (is (str/includes? (:body req) "<ETag>&quot;stale-etag&quot;</ETag>"))
+          (is (str/includes? (:body req) "<LastModifiedTime>"))
+          (is (str/includes? (:body req) "<Size>4096</Size>"))
+          (is (= [{:key "k-cond" :version-id nil :delete-marker? true :delete-marker-version-id "dm-1"}]
+                 (:deleted res)))
+          (is (= [{:key "k-cond" :version-id nil :code "PreconditionFailed" :message "ETag mismatch"}]
+                 (:errors res)))))))
+
+  (testing "delete-objects! honors per-call :timeout-ms override"
+    (with-s3-server
+      (fn [exchange _ _]
+        (Thread/sleep 700)
+        (xml-response! exchange 200 "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"))
+      (fn [client _]
+        (is (thrown? SdkClientException
+                     (s3/delete-objects! client "slow-bkt" [{:key "slow-k"}] :timeout-ms 150)))))))
