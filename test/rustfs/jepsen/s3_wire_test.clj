@@ -285,6 +285,18 @@
         (is (= [(s3/sha256-hex "abcd") (s3/sha256-hex "bc") 206 "bytes 1-2/4"]
                [(:sha256 g) (:sha256 r) (:status r) (:content-range r)]))))))
 
+(deftest encrypted-put-can-select-an-algorithm-without-naming-a-key
+  (with-s3-server
+    (fn [^HttpExchange exchange _ _] (.sendResponseHeaders exchange 200 -1))
+    (fn [client seen]
+      (s3/put-object! client "bucket" "s3" "abcd" :encryption "AES256")
+      (s3/put-object! client "bucket" "kms" "abcd" :encryption "aws:kms")
+      (is (= [[["AES256"] nil] [["aws:kms"] nil]]
+             (mapv (fn [{:keys [headers]}]
+                     ((juxt #(get % "x-amz-server-side-encryption")
+                            #(get % "x-amz-server-side-encryption-aws-kms-key-id")) headers))
+                   @seen))))))
+
 (deftest purge-and-delete-bucket-wire-test-bugs-15-and-18
   (testing "clean purge + DeleteBucket + absent HeadBucket succeeds"
     (let [live-keys (atom #{"k1" "k2"})

@@ -697,6 +697,7 @@
 
 (def explicitly-configured-workloads
   {:expansion-gate expansion/workload
+   :sse-s3-without-kms-default (partial enc/workload false)
    :degraded-put-register degraded-put-register-workload
    :partition-delete-storm expansion/partition-delete-storm-workload
    :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
