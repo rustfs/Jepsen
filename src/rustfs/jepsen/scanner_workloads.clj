@@ -9,6 +9,7 @@
             [jepsen.control :as c]
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
+            [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.metrics :as metrics]
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.s3 :as s3]
@@ -407,6 +408,15 @@
                     (s3/delete-object! c bucket tk)
                     (swap! state update :deleted (fnil conj #{}) tk))
                   (catch Throwable _)))
+
+              :scanner-local-checkpoint-retry
+              (try
+                (doseq [i (range 16)]
+                  (let [k (str "ckpt-retry/p-" (mod i 4) "/seed-" i)
+                        res (s3/put-object! c bucket k (str "ckpt-seed-payload-" i))]
+                    (swap! state assoc-in [:written k] {:key k :sha256 (:sha256 res)
+                                                        :size (count (str "ckpt-seed-payload-" i))})))
+                (catch Throwable _))
 
               nil)
             (swap! state assoc :setup-done? true)
@@ -973,7 +983,118 @@
                    (number? source-orphans) (assoc :source-orphans-after-cleanup source-orphans)
                    (= "FileCorrupt" list-result) (assoc :list-file-corrupt-errors 1)
                    (= :ok list-result) (assoc :list-file-corrupt-errors 0)
-                   (number? odm-resurrected) (assoc :odm-resurrected-tombstones odm-resurrected)))))))
+                   (number? odm-resurrected) (assoc :odm-resurrected-tombstones odm-resurrected))))
+
+        :scanner-checkpoint-contention
+        (let [site-a (topo/site-a-nodes test)
+              target (when (seq site-a) (first site-a))]
+          (if-not target
+            (assoc op :type :ok :value {:contended? false :reason :no-nodes})
+            (let [dir (topo/data-dir 1)
+                  script (str "dir=\"" dir "\"; "
+                              "trap 'chmod 0755 \"$dir\" 2>/dev/null || true' EXIT; "
+                              "chmod 0555 \"$dir\"; sleep 0.25; chmod 0755 \"$dir\"")]
+              (try
+                (c/on-nodes test [target] (fn [_ _] (c/su (c/exec :bash :-c script))))
+                (swap! state update :contention-rounds (fnil inc 0))
+                (assoc op :type :ok :value {:contended? true :node target :dir dir})
+                (catch Throwable e
+                  (assoc op :type :info :value {:contended? false :node target :error (.getMessage e)}))))))
+
+        :scanner-local-checkpoint-retry-verify
+        (let [live? (boolean (seq (:nodes test)))
+              site-a (topo/site-a-nodes test)
+              candidate-eps (if (seq site-a)
+                              (mapv #(topo/endpoint-url % (:s3-port test 9000)) site-a)
+                              [endpoint])
+              deadline (+ (System/currentTimeMillis)
+                          (* 1000 (long (if live? (:usage-wait-sec test 45) 0))))
+              poll-once
+              (fn []
+                (let [usage-docs (keep (fn [ep]
+                                         (let [r (probe-admin http test ep (:data-usage admin/paths))
+                                               d (admin/response-json r)]
+                                           (when (and (= 200 (:status r)) (map? d))
+                                             {:resp r :doc d})))
+                                       candidate-eps)
+                      usage-hit (or (first (filter #(string? (get-in (:doc %) ["buckets_usage" bucket "usage_value_state"]))
+                                                   usage-docs))
+                                    (first usage-docs))
+                      usage-doc (:doc usage-hit)
+                      bkt-entry (get-in usage-doc ["buckets_usage" bucket])
+                      uv-state (get bkt-entry "usage_value_state")
+                      obs-objs (get bkt-entry "objects_count")
+                      snap-complete? (get usage-doc "usage_snapshot_complete")
+                      snap-converged? (get usage-doc "usage_snapshot_converged")
+                      scan-docs (keep (fn [ep]
+                                        (let [r (probe-admin http test ep (:scanner-status admin/paths))
+                                              d (admin/response-json r)]
+                                          (when (and (= 200 (:status r)) (map? d))
+                                            d)))
+                                      candidate-eps)
+                      dirty-vals (keep #(get-in % ["metrics" "usage_freshness" "dirty_pending_buckets"]) scan-docs)
+                      dirty-pending (when (seq dirty-vals)
+                                      (long (apply max (map long dirty-vals))))
+                      hard-failures (let [hs (keep #(let [hf (get-in % ["metrics" "bucket_failures" "hard"])]
+                                                      (cond
+                                                        (number? hf) (long hf)
+                                                        (sequential? hf) (count hf)
+                                                        (map? hf) (count hf)
+                                                        :else nil))
+                                                   scan-docs)]
+                                      (when (seq hs) (long (apply max hs))))]
+                  {:usage-resp (:resp usage-hit)
+                   :usage-doc usage-doc
+                   :uv-state uv-state
+                   :obs-objs obs-objs
+                   :snap-complete? snap-complete?
+                   :snap-converged? snap-converged?
+                   :dirty-pending dirty-pending
+                   :hard-failures hard-failures
+                   :scan-count (count scan-docs)}))
+              {:keys [usage-resp usage-doc uv-state obs-objs snap-complete? snap-converged?
+                      dirty-pending hard-failures scan-count]}
+              (loop []
+                (let [res (poll-once)
+                      settled? (and (= "certified" (some-> (:uv-state res) str str/lower-case))
+                                    (number? (:dirty-pending res))
+                                    (zero? (long (:dirty-pending res))))]
+                  (if (or settled? (not live?) (>= (System/currentTimeMillis) deadline))
+                    res
+                    (do
+                      (Thread/sleep 1000)
+                      (recur)))))
+              log-stats (if (seq site-a)
+                          (try
+                            (let [counts (c/on-nodes test site-a
+                                           (fn [_ _]
+                                             (let [raw (c/su
+                                                        (c/exec :awk
+                                                                (str "{if (index($0, \"Scanner disk bucket scan failed\") > 0) failed++} "
+                                                                     "END {print failed+0}")
+                                                                rdb/log-file))]
+                                               (Long/parseLong (str/trim (str raw))))))
+                                  total-failed (reduce + 0 (vals counts))]
+                              {:logs-inspected? true
+                               :scan-failed-log-count total-failed})
+                            (catch Throwable e
+                              {:logs-inspected? false :log-error (.getMessage e)}))
+                          {:logs-inspected? false})
+              visible (try (into #{} (map :key) (s3/list-objects! conn bucket)) (catch Throwable _ nil))
+              expected-objs (when (some? visible) (count visible))
+              admin-unavail? (or (nil? usage-doc) (zero? scan-count))]
+          (assoc op :type :ok :value
+                 (cond-> (merge {:admin-status (:status usage-resp)
+                                 :admin-unavailable? admin-unavail?
+                                 :contention-rounds (:contention-rounds @state 0)}
+                                log-stats)
+                   (string? uv-state) (assoc :usage-value-state uv-state)
+                   (number? dirty-pending) (assoc :dirty-pending-buckets dirty-pending)
+                   (boolean? snap-complete?) (assoc :usage-snapshot-complete? snap-complete?)
+                   (boolean? snap-converged?) (assoc :usage-snapshot-converged? snap-converged?)
+                   (number? obs-objs) (assoc :observed-objects (long obs-objs))
+                   (number? expected-objs) (assoc :expected-objects expected-objs)
+                   (number? hard-failures) (assoc :bucket-failures-hard hard-failures)))))))
 
   (teardown! [_ _test])
   (close! [_ _test]
@@ -1074,11 +1195,39 @@
     (mk-scanner-workload :scanner-pool-fence opts (gen/mix [put get-op poll])
                          :scanner-pool-fence-verify (scheck/scanner-pool-fence-checker))))
 
+(defn scanner-local-checkpoint-retry-workload
+  "Regression workload for `rustfs/rustfs#9934`: runs local scanner passes
+  under concurrent S3 writes and transient drive/checkpoint contention,
+  asserting `usage_value_state = certified`, `dirty_pending_buckets = 0`, and
+  zero `Scanner disk bucket scan failed` hard-failure drops in node logs."
+  [opts]
+  (let [n (atom 0)
+        put (fn [_ _]
+              (let [i (swap! n inc)]
+                {:type :invoke :f :scanner-put
+                 :value {:key (str "ckpt-retry/p-" (mod i 4) "/k-" i)}}))
+        del (fn [_ _]
+              {:type :invoke :f :scanner-delete
+               :value {:key (str "ckpt-retry/p-0/k-" (max 1 @n))}})
+        contend (fn [_ _] {:type :invoke :f :scanner-checkpoint-contention})
+        poll (fn [_ _] {:type :invoke :f :scanner-usage-poll})]
+    (assoc (mk-scanner-workload :scanner-local-checkpoint-retry opts
+                                (gen/mix [put put del contend poll])
+                                :scanner-local-checkpoint-retry-verify
+                                (scheck/scanner-local-checkpoint-retry-checker))
+           :db-env {:RUSTFS_SCANNER_ENABLED "true"
+                    :RUSTFS_SCANNER_CYCLE "3"
+                    :RUSTFS_SCANNER_SPEED "fastest"
+                    :RUSTFS_SCANNER_BITROT_CYCLE_SECS "0"
+                    :RUSTFS_HEAL_ENABLED "true"
+                    :RUSTFS_HEAL_AUTO_HEAL_ENABLE "true"})))
+
 (def scanner-workloads
-  {:scanner-checkpoint-failover scanner-checkpoint-failover-workload
-   :scanner-usage-convergence   scanner-usage-convergence-workload
-   :scanner-mrf-discharge       scanner-mrf-discharge-workload
-   :scanner-deep-bitrot         scanner-deep-bitrot-workload
-   :scanner-delete-recovery     scanner-delete-recovery-workload
-   :scanner-ilm-repl-coupling   scanner-ilm-repl-coupling-workload
-   :scanner-pool-fence          scanner-pool-fence-workload})
+  {:scanner-checkpoint-failover    scanner-checkpoint-failover-workload
+   :scanner-usage-convergence      scanner-usage-convergence-workload
+   :scanner-mrf-discharge          scanner-mrf-discharge-workload
+   :scanner-deep-bitrot            scanner-deep-bitrot-workload
+   :scanner-delete-recovery        scanner-delete-recovery-workload
+   :scanner-ilm-repl-coupling      scanner-ilm-repl-coupling-workload
+   :scanner-pool-fence             scanner-pool-fence-workload
+   :scanner-local-checkpoint-retry scanner-local-checkpoint-retry-workload})

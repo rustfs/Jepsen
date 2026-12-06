@@ -16,7 +16,7 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest advanced-registry-and-suites-test
-  (is (= 10 (count aw/advanced-workloads)))
+  (is (= 11 (count aw/advanced-workloads)))
   (is (= 1 (count aw/upgrade-workloads)))
   (is (= #{:rolling-upgrade-rollback
            :cross-pool-lock-and-dual-commit
@@ -27,7 +27,8 @@
            :s3-tables-rename-chaos
            :versioned-site-repl-bulk-purge
            :worm-adversarial-chaos
-           :fresh-cluster-mrf-no-legacy-storm}
+           :fresh-cluster-mrf-no-legacy-storm
+           :replacement-heal-delete}
          (set (keys aw/advanced-workloads))))
   (doseq [k (keys aw/advanced-workloads)]
     (is (contains? workloads/workloads k)))
@@ -35,7 +36,7 @@
                    :pools 1 :rate 10 :time-limit 10 :faults #{:partition}
                    :bucket "test-bkt" :s3-port 9000 :access-key "k" :secret-key "s"}]
     (is (= 1 (count (core/all-tests (assoc base-opts :suite :upgrade)))))
-    (is (= 10 (count (core/all-tests (assoc base-opts :suite :advanced)))))
+    (is (= 11 (count (core/all-tests (assoc base-opts :suite :advanced)))))
     (is (= (set (keys workloads/workloads)) (set (map :workload (core/all-tests (assoc base-opts :suite :all))))))
     (is (= #{:encrypted-version-history :encrypted-tier-history :oidc-jwks-rotation}
            (set (map :workload (core/all-tests (assoc base-opts :suite :identity-encryption))))))))

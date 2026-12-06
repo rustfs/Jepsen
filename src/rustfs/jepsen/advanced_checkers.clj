@@ -10,6 +10,7 @@
     8. versioned-site-repl-bulk-purge-checker (#9068, #9670)
     9. worm-adversarial-chaos-checker
    10. fresh-cluster-mrf-no-legacy-storm-checker (#9810, #9790)
+   11. replacement-heal-delete-checker          (#9918)
 
   Every checker fails closed (`:valid? false`) on any observed invariant
   violation and returns `:valid? :unknown` (never a vacuous `true`) whenever
@@ -834,4 +835,185 @@
                    :else true)
          :held-unverified-legacy held
          :scanner-cycles-completed? cycles-ok?
+         :errors errors}))))
+
+;; ---------------------------------------------------------------------------
+;; 11. Replacement Heal + Concurrent Delete Convergence Checker (#9918)
+;; ---------------------------------------------------------------------------
+
+(defn analyze-storage-info-healing
+  "Inspect `/rustfs/admin/v3/storageinfo` JSON (supporting both the
+  `{\"info\": {\"disks\": [...]}}` envelope and flat `{\"disks\": [...]}`) and
+  report drives still marked `healing: true`, `unrecoverable`, or offline."
+  [doc]
+  (when (map? doc)
+    (let [disks (or (when (sequential? (get-in doc ["info" "disks"]))
+                      (get-in doc ["info" "disks"]))
+                    (when (sequential? (get doc "disks"))
+                      (get doc "disks")))]
+      (when (sequential? disks)
+        (let [disk-entry (fn [d]
+                           {:endpoint (get d "endpoint")
+                            :path (get d "path")
+                            :state (get d "state")
+                            :healing? (boolean (get d "healing"))})
+              healing-drives
+              (vec (for [d disks
+                         :let [st (str/lower-case (str (get d "state" "")))]
+                         :when (or (true? (get d "healing"))
+                                   (= "healing" st))]
+                     (disk-entry d)))
+              unrecoverable-drives
+              (vec (for [d disks
+                         :let [st (str/lower-case (str (get d "state" "")))
+                               rst (str/lower-case (str (get d "runtimeState" "")))
+                               err (str/lower-case (str (get d "error" "")))
+                               detail (str/lower-case (str (get-in d ["heal_info" "detail"] "")))]
+                         :when (or (true? (get d "unrecoverable"))
+                                   (= "unrecoverable" st)
+                                   (= "unrecoverable" rst)
+                                   (str/includes? st "unrecoverable")
+                                   (str/includes? rst "unrecoverable")
+                                   (str/includes? err "unrecoverable")
+                                   (str/includes? detail "unrecoverable"))]
+                     (disk-entry d)))
+              offline-disks (or (get-in doc ["backend" "offlineDisks"])
+                                (get-in doc ["info" "backend" "offlineDisks"]))]
+          {:disks-count (count disks)
+           :healing-drives healing-drives
+           :healing-count (count healing-drives)
+           :unrecoverable-drives unrecoverable-drives
+           :unrecoverable-count (count unrecoverable-drives)
+           :offline-disks (when (number? offline-disks) (long offline-disks))})))))
+
+(defn replacement-heal-delete-checker
+  "Verifies blank-drive auto-replacement heal under concurrent live
+  `DeleteObject` operations (`rustfs/rustfs#9918`):
+    1. Blank-drive replacement heal was triggered and live `DeleteObject` ops ran.
+    2. `/rustfs/admin/v3/storageinfo` settles with zero drives stuck at
+       `healing: true`, zero `unrecoverable` drives, and zero offline drives.
+    3. Every surviving key reads back bit-exact (matching expected SHA-256).
+    4. Every deleted key remains absent (HTTP 404) across all verified nodes.
+    5. Returns `:valid? :unknown` when replacement, deletes, or `storageinfo`
+       evidence is missing."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [repl-ops (filter #(and (= :ok (:type %))
+                                   (= :rhd-trigger-replacement (:f %))
+                                   (true? (get-in % [:value :replaced?])))
+                             history)
+            del-ops (ok-ops history :rhd-delete)
+            verifies (ok-ops history :rhd-final-verify)
+            live-verifies (remove #(true? (get-in % [:value :admin-unavailable?])) verifies)
+            replacement-observed? (or (seq repl-ops)
+                                      (some #(true? (get-in % [:value :replacement-triggered?])) verifies))
+            normalize-verify
+            (fn [op]
+              (let [v (:value op)
+                    parsed (when (map? (:storage-info v))
+                             (analyze-storage-info-healing (:storage-info v)))
+                    disks-count (or (:disks-count v) (:disks-count parsed))
+                    healing-count (or (:healing-count v) (:healing-count parsed))
+                    healing-drives (or (:healing-drives v) (:healing-drives parsed) [])
+                    unrec-count (or (:unrecoverable-count v) (:unrecoverable-count parsed))
+                    unrec-drives (or (:unrecoverable-drives v) (:unrecoverable-drives parsed) [])
+                    offline-disks (or (:offline-disks v) (:offline-disks parsed))]
+                (assoc v
+                       :disks-count disks-count
+                       :healing-count healing-count
+                       :healing-drives healing-drives
+                       :unrecoverable-count unrec-count
+                       :unrecoverable-drives unrec-drives
+                       :offline-disks offline-disks)))
+            norm-verifies (mapv normalize-verify live-verifies)
+            verify-errors
+            (for [v norm-verifies
+                  :let [{:keys [endpoint healing-count healing-drives
+                                unrecoverable-count unrecoverable-drives
+                                offline-disks surviving-checks deleted-checks]} v]
+                  err (concat
+                       (when (and (number? healing-count) (pos? healing-count))
+                         [{:type :drive-stuck-healing
+                           :endpoint endpoint
+                           :count healing-count
+                           :drives (vec (take 8 healing-drives))}])
+                       (when (and (number? unrecoverable-count) (pos? unrecoverable-count))
+                         [{:type :drive-unrecoverable
+                           :endpoint endpoint
+                           :count unrecoverable-count
+                           :drives (vec (take 8 unrecoverable-drives))}])
+                       (when (and (number? offline-disks) (pos? offline-disks))
+                         [{:type :offline-drives-after-replacement
+                           :endpoint endpoint
+                           :count offline-disks}])
+                       (for [[k obs] surviving-checks
+                             :let [e (cond
+                                       (false? (:found? obs))
+                                       {:type :surviving-key-lost :endpoint endpoint :key k}
+
+                                       (and (true? (:found? obs))
+                                            (:expected-sha256 obs)
+                                            (not= (:expected-sha256 obs) (:sha256 obs)))
+                                       {:type :surviving-key-corrupted
+                                        :endpoint endpoint
+                                        :key k
+                                        :expected (:expected-sha256 obs)
+                                        :actual (:sha256 obs)})]
+                             :when e]
+                         e)
+                       (for [[k obs] deleted-checks
+                             :let [st (:status obs)
+                                   e (cond
+                                       (true? (:found? obs))
+                                       {:type :deleted-key-resurrected
+                                        :endpoint endpoint
+                                        :key k
+                                        :status st}
+
+                                       (and (nil? (:found? obs))
+                                            (number? st)
+                                            (pos? st)
+                                            (not= 404 st))
+                                       {:type :deleted-key-unexpected-status
+                                        :endpoint endpoint
+                                        :key k
+                                        :status st})]
+                             :when e]
+                         e))]
+              err)
+            divergence-errors
+            (when (> (count norm-verifies) 1)
+              (let [snaps (mapv (fn [v]
+                                  {:surviving (into {} (map (fn [[k o]] [k (select-keys o [:found? :sha256])]))
+                                                    (:surviving-checks v))
+                                   :deleted (into {} (map (fn [[k o]] [k (select-keys o [:found? :status])]))
+                                                  (:deleted-checks v))})
+                                norm-verifies)]
+                (when-not (apply = snaps)
+                  [{:type :replacement-heal-cross-node-divergence
+                    :endpoints (mapv :endpoint norm-verifies)}])))
+            incomplete-evidence?
+            (or (not replacement-observed?)
+                (empty? del-ops)
+                (empty? norm-verifies)
+                (some #(true? (get-in % [:value :admin-unavailable?])) verifies)
+                (some (fn [v]
+                        (or (not (number? (:disks-count v)))
+                            (not (pos? (:disks-count v)))
+                            (not (number? (:healing-count v)))
+                            (not (number? (:unrecoverable-count v)))
+                            (empty? (:surviving-checks v))
+                            (empty? (:deleted-checks v))
+                            (some #(nil? (:found? (val %))) (:surviving-checks v))
+                            (some #(nil? (:found? (val %))) (:deleted-checks v))))
+                      norm-verifies))
+            errors (vec (concat verify-errors divergence-errors))]
+        {:valid? (cond
+                   (seq errors) false
+                   incomplete-evidence? :unknown
+                   :else true)
+         :replacement-triggered? (boolean replacement-observed?)
+         :delete-ops (count del-ops)
+         :verified-endpoints (count norm-verifies)
          :errors errors}))))

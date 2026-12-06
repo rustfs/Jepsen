@@ -1,6 +1,6 @@
 # RustFS Jepsen workload coverage
 
-The suite registers 54 workloads across core (5), storage (6), enterprise (19), scanner (9), composite (2), advanced/upgrade (10), and identity/encryption (3) checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
+The suite registers 56 workloads across core (5), storage (6), enterprise (19), scanner (10), composite (2), advanced/upgrade (11), and identity/encryption (3) checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
 
 ## Identity and encryption histories (`--suite identity-encryption`)
 
@@ -57,7 +57,7 @@ See [encrypted history requirements](encrypted-history.md) and [OIDC rotation](o
 | 18 | `quota` | `quota-checker` | `HARD` quota limit enforced across PUT/CopyObject/multipart; zero byte leaks; WORM-safe `FIFO` eviction |
 | 19 | `on-demand-migration` | `on-demand-migration-checker` | Bit-exact lazy pull-through; local overwrite & delete tombstones strictly shadow legacy source (zero resurrection) |
 
-## Scanner-Centric Issue-Driven Workloads (`--suite scanner`, 7 Workloads)
+## Scanner-Centric Issue-Driven Workloads (`--suite scanner`, 10 Workloads)
 
 The scanner checkers evaluate observed scanner and data-plane evidence. Admin HTTP success alone does not demonstrate a scan, failover, recovery or repair.
 
@@ -72,8 +72,9 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 | S7 | `scanner-pool-fence` | `scanner-pool-fence-checker` | `#8456`, `#8961`, `#8477`, `#9469`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`: bounded cache working set, dynamic concurrency recovery, transient drive recovery, non-blocking status reads, >64 part probe, zero decommission `FileCorrupt` / cleanup orphans |
 | S8 | `scanner-all-responsibilities` | `scanner-all-responsibilities-checker` | Concurrent all-6 `ScannerWorkSource` duties on `dual-3x2` (usage, ILM, bucket replication, site replication, autonomous bitrot heal, foreground traffic) |
 | S9 | `scanner-foreground-sla` | `foreground-sla-checker` | 4-phase foreground latency/throughput isolation (`baseline` -> `scanner-active` -> `scanner-fault` -> `recovery`) |
+| S10 | `scanner-local-checkpoint-retry` | `scanner-local-checkpoint-retry-checker` | `#9934`: local scanner passes under concurrent S3 writes and transient drive/checkpoint contention; usage converges (`usage_value_state = certified`, `dirty_pending_buckets = 0`) with zero `Scanner disk bucket scan failed` log drops |
 
-## Advanced & Upgrade Chaos Workloads (`--suite advanced` / `--suite upgrade`, 10 Workloads)
+## Advanced & Upgrade Chaos Workloads (`--suite advanced` / `--suite upgrade`, 11 Workloads)
 
 | # | Workload | Checker | Upstream Issues & Verified Invariants |
 |---:|---|---|---|
@@ -87,6 +88,7 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 | 8 | `versioned-site-repl-bulk-purge` | `versioned-site-repl-bulk-purge-checker` | `#9068`, `#9670`, `dual-3x2`: bulk `DeleteObjects` (up to 1,000 keys, with/without `VersionId`) + force-delete under WAN faults; 0 `ServiceUnavailable` batch failures, identical `ListObjectVersions` on Site A & Site B, and Site B disk space reclamation |
 | 9 | `worm-adversarial-chaos` | `worm-adversarial-chaos-checker` | S3 Object Lock immutability under chaos against forged replication headers, multipart overwrites, self-`CopyObject`, batch null-version deletes, and `PutObjectRetention` downgrades; 0 unauthorized mutations/deletes and intact retention/bytes |
 | 10 | `fresh-cluster-mrf-no-legacy-storm` | `fresh-cluster-mrf-no-legacy-storm-checker` | `#9810`, `#9790`: fresh cluster under `:slow-disk` + `:packet` write stalls and `.usage-cache.bin.bkp` corruption; `held_unverified_legacy == 0` and scanner completes cycles without `RetryBucket` stall |
+| 11 | `replacement-heal-delete` | `replacement-heal-delete-checker` | `#9918`: blank-drive auto-replacement heal on 4x4 erasure cluster with concurrent live `DeleteObject` operations; `storageinfo` settles with zero `healing: true` or `unrecoverable` drives, bit-exact survivors, and 404 deleted keys |
 
 For the #9811 restart case on provisioned hostname-based nodes, run `lein run test --topology 4x4 --workload slow-lock-rpc-h2-chaos --faults crash-all --time-limit 90 --nemesis-interval 20`. The continuous S3 workload exercises the cluster as it comes back. DNS lookups use the deployment resolver.
 
