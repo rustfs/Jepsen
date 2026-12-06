@@ -7,6 +7,7 @@ The suite registers 54 workloads across core (5), storage (6), enterprise (19), 
 | Workload | Required observations |
 |---|---|
 | `encrypted-version-history` | Two acknowledged SSE-KMS versions, a load sample, and exact full/range/current reads on every configured node after recovery. |
+| `sse-s3-without-kms-default` | A running KMS without a service default on every node, two acknowledged SSE-S3 versions, and exact encrypted full/range/current reads from every node after recovery. |
 | `encrypted-tier-history` | The old version is observed on the named remote tier before overwrite, the transition is retried, and post-recovery historical reads still return those bytes. |
 | `oidc-jwks-rotation` | Per-node issuance checks across JWKS rotation, discovery outage and recovery. |
 
