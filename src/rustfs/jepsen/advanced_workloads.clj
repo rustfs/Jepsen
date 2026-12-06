@@ -11,11 +11,13 @@
     7. :s3-tables-rename-chaos            (#9421, #8993)
     8. :versioned-site-repl-bulk-purge    (dual-3x2, #9068, #9670)
     9. :worm-adversarial-chaos
-   10. :fresh-cluster-mrf-no-legacy-storm (#9810, #9790)"
+   10. :fresh-cluster-mrf-no-legacy-storm (#9810, #9790)
+   11. :replacement-heal-delete           (#9918)"
   (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen.client :as client]
             [jepsen.control :as c]
+            [jepsen.db :as db]
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-checkers :as acheck]
@@ -1529,6 +1531,231 @@
      :checker (acheck/fresh-cluster-mrf-no-legacy-storm-checker)}))
 
 ;; ---------------------------------------------------------------------------
+;; 11. Replacement Heal + Concurrent Delete Convergence Workload
+;;     (`:replacement-heal-delete`, #9918)
+;; ---------------------------------------------------------------------------
+
+(defn- observe-deleted-key [conn bucket k]
+  (try
+    (s3/get-object! conn bucket k)
+    {:found? true :status 200}
+    (catch Throwable e
+      (let [{:keys [class status message]} (s3/classify-exception e)]
+        (if (= :not-found class)
+          {:found? false :status 404}
+          {:found? nil :status (long (or status 0)) :error message})))))
+
+(defrecord ReplacementHealDeleteClient [conn http endpoint bucket key-count state]
+  client/Client
+  (open! [this test node]
+    (assoc this
+           :conn (node-client test node)
+           :http (admin/make-http-client (:request-timeout-ms test 10000))
+           :endpoint (topo/endpoint-url node (:s3-port test 9000))))
+
+  (setup! [_ test]
+    (locking state
+      (when-not (:setup-done? @state)
+        (let [first-node (first (:nodes test))
+              c (node-client test first-node)
+              topo-kw (:topology test :4x4)
+              non-inline-size (topo/non-inline-object-bytes topo-kw false)]
+          (try
+            (s3/ensure-bucket! c bucket :versioned? false)
+            (let [surviving
+                  (into {}
+                        (for [i (range key-count)]
+                          (let [k (format "rhd-keep-%02d" i)
+                                sz (if (even? i) non-inline-size 8192)
+                                payload (s3/deterministic-payload-bytes (+ 100 i) sz)
+                                {:keys [sha256]} (s3/put-object! c bucket k payload)]
+                            [k {:key k :sha256 sha256 :size sz}])))
+                  del-targets
+                  (vec
+                   (for [i (range key-count)]
+                     (let [k (format "rhd-del-%02d" i)
+                           sz (if (even? i) non-inline-size 8192)
+                           payload (s3/deterministic-payload-bytes (+ 500 i) sz)]
+                       (s3/put-object! c bucket k payload)
+                       k)))]
+              (swap! state assoc
+                     :surviving surviving
+                     :delete-targets del-targets
+                     :setup-done? true))
+            (finally
+              (s3/close-client! c)))))))
+
+  (invoke! [_ test op]
+    (case (:f op)
+      :rhd-trigger-replacement
+      (locking state
+        (if (:replacement-triggered? @state)
+          (assoc op :type :ok :value {:replaced? true :already-triggered? true})
+          (let [nodes (vec (:nodes test))]
+            (if (empty? nodes)
+              (assoc op :type :ok :value {:replaced? false :reason :no-nodes})
+              (let [target-node (last nodes)
+                    wipe-dir (topo/data-dir 1)]
+                (try
+                  (c/on-nodes test [target-node]
+                              (fn [t n]
+                                (when-let [d (:db t)]
+                                  (when (satisfies? db/Kill d)
+                                    (db/kill! d t n)))
+                                (c/su
+                                 (c/exec :find wipe-dir :-mindepth 1 :-delete))
+                                (when-let [d (:db t)]
+                                  (when (satisfies? db/Kill d)
+                                    (db/start! d t n)))))
+                  ;; Wait briefly until the restarted node answers S3/admin so
+                  ;; auto-replacement heal has begun, while still returning
+                  ;; before rebuild finishes so DeleteObject runs concurrently.
+                  (let [target-ep (topo/endpoint-url target-node (:s3-port test 9000))
+                        wait-deadline (+ (System/currentTimeMillis) 10000)]
+                    (loop []
+                      (let [up? (try
+                                  (pos? (:status (admin/health-cluster!
+                                                  {:http http :endpoint target-ep :timeout-ms 1000})))
+                                  (catch Throwable _ false))]
+                        (when (and (not up?) (< (System/currentTimeMillis) wait-deadline))
+                          (Thread/sleep 250)
+                          (recur)))))
+                  (swap! state assoc :replacement-triggered? true :replaced-node target-node)
+                  (info "Triggered blank-drive replacement heal on" target-node wipe-dir)
+                  (assoc op :type :ok :value {:replaced? true :node target-node :drive-dir wipe-dir})
+                  (catch Throwable e
+                    (assoc op :type :fail :error [:replacement-trigger-failed (.getMessage e)]))))))))
+
+      :rhd-delete
+      (let [targets (:delete-targets @state)]
+        (if (empty? targets)
+          (assoc op :type :fail :error :no-delete-targets)
+          (let [idx (mod (dec (:del-cursor (swap! state update :del-cursor (fnil inc 0))))
+                         (count targets))
+                k (nth targets idx)]
+            (try
+              (s3/delete-object! conn bucket k)
+              (swap! state update :deleted (fnil conj #{}) k)
+              (assoc op :type :ok :value {:key k})
+              (catch Throwable e
+                (write-err op e))))))
+
+      :rhd-get
+      (let [surv (:surviving @state)]
+        (if (empty? surv)
+          (assoc op :type :fail :error :no-surviving-keys)
+          (let [entry (rand-nth (vals surv))
+                k (:key entry)]
+            (try
+              (let [{:keys [sha256]} (s3/get-object! conn bucket k)]
+                (assoc op :type :ok :value {:key k :found? true :sha256 sha256
+                                            :expected-sha256 (:sha256 entry)}))
+              (catch Throwable e
+                (if (= :not-found (:class (s3/classify-exception e)))
+                  (assoc op :type :ok :value {:key k :found? false :expected-sha256 (:sha256 entry)})
+                  (read-err op e)))))))
+
+      :rhd-storageinfo-poll
+      (try
+        (let [resp (admin/get-storage-info! {:http http :endpoint endpoint
+                                             :access-key (:access-key test)
+                                             :secret-key (:secret-key test)
+                                             :timeout-ms (:request-timeout-ms test 5000)})
+              doc (when (and (number? (:status resp)) (<= 200 (:status resp) 299))
+                    (admin/response-json resp))
+              summary (acheck/analyze-storage-info-healing doc)]
+          (when (and summary (pos? (long (:healing-count summary 0))))
+            (swap! state assoc :healing-observed? true))
+          (if summary
+            (assoc op :type :ok :value summary)
+            (assoc op :type :fail :error [:storageinfo-unavailable (:status resp)])))
+        (catch Throwable e
+          (read-err op e)))
+
+      :rhd-final-verify
+      (let [live? (boolean (seq (:nodes test)))
+            deadline (+ (System/currentTimeMillis)
+                        (long (if live? (:heal-settle-timeout-ms test 90000) 0)))
+            poll-storage
+            (fn []
+              (try
+                (let [resp (admin/get-storage-info! {:http http :endpoint endpoint
+                                                     :access-key (:access-key test)
+                                                     :secret-key (:secret-key test)
+                                                     :timeout-ms (:request-timeout-ms test 5000)})
+                      doc (when (and (number? (:status resp)) (<= 200 (:status resp) 299))
+                            (admin/response-json resp))
+                      summary (acheck/analyze-storage-info-healing doc)]
+                  {:status (:status resp) :summary summary})
+                (catch Throwable e
+                  {:status 0 :summary nil :error (.getMessage e)})))
+            {:keys [status summary]}
+            (loop []
+              (let [res (poll-storage)
+                    s (:summary res)
+                    settled? (and s
+                                  (pos? (long (:disks-count s 0)))
+                                  (zero? (long (:healing-count s 0)))
+                                  (zero? (long (:unrecoverable-count s 0)))
+                                  (not (pos? (long (or (:offline-disks s) 0)))))]
+                (if (or settled? (not live?) (>= (System/currentTimeMillis) deadline))
+                  res
+                  (do
+                    (Thread/sleep 1000)
+                    (recur)))))
+            surviving-checks
+            (into {}
+                  (for [[k {:keys [sha256]}] (:surviving @state)]
+                    (let [obs (try
+                                (observe-object conn bucket k)
+                                (catch Throwable e
+                                  {:found? nil :error (.getMessage e)}))]
+                      [k (assoc obs :expected-sha256 sha256)])))
+            del-keys (seq (:deleted @state))
+            deleted-checks
+            (into {}
+                  (for [k del-keys]
+                    [k (observe-deleted-key conn bucket k)]))]
+        (assoc op :type :ok
+               :value (cond-> {:endpoint endpoint
+                               :admin-status status
+                               :admin-unavailable? (nil? summary)
+                               :replacement-triggered? (boolean (:replacement-triggered? @state))
+                               :healing-observed-during-run? (boolean (:healing-observed? @state))
+                               :surviving-checks surviving-checks
+                               :deleted-checks deleted-checks}
+                        summary (merge summary))))))
+
+  (teardown! [_ _test])
+  (close! [_ _test]
+    (s3/close-client! conn)
+    (admin/close-http-client! http)))
+
+(defn replacement-heal-delete-workload
+  "Regression workload for `rustfs/rustfs#9918`: seeds an unversioned bucket on
+  a 4x4 erasure cluster, triggers blank-drive auto-replacement heal while
+  concurrently issuing live `DeleteObject` operations on a subset of existing
+  keys, and asserts `storageinfo` settles with zero drives stuck at
+  `healing: true` or `unrecoverable`, surviving keys read back bit-exact, and
+  deleted keys stay 404."
+  [opts]
+  (let [key-count (long (:key-count opts 16))
+        state (atom {:surviving {} :delete-targets [] :deleted #{}
+                     :del-cursor 0 :replacement-triggered? false :healing-observed? false})
+        del-gen (fn [_ _] {:type :invoke :f :rhd-delete})
+        get-gen (fn [_ _] {:type :invoke :f :rhd-get})
+        poll-gen (fn [_ _] {:type :invoke :f :rhd-storageinfo-poll})]
+    {:client (ReplacementHealDeleteClient. nil nil nil (:bucket opts) key-count state)
+     :db-env {:RUSTFS_HEAL_ENABLED "true"
+              :RUSTFS_HEAL_AUTO_HEAL_ENABLE "true"
+              :RUSTFS_SCANNER_ENABLED "true"
+              :RUSTFS_SCANNER_CYCLE "3"}
+     :warmup-generator (gen/once {:type :invoke :f :rhd-trigger-replacement})
+     :generator (gen/mix [del-gen del-gen del-gen get-gen poll-gen])
+     :final-generator (gen/each-node (gen/once {:type :invoke :f :rhd-final-verify}))
+     :checker (acheck/replacement-heal-delete-checker)}))
+
+;; ---------------------------------------------------------------------------
 ;; Registry
 ;; ---------------------------------------------------------------------------
 
@@ -1545,4 +1772,5 @@
    :s3-tables-rename-chaos           s3-tables-rename-chaos-workload
    :versioned-site-repl-bulk-purge   versioned-site-repl-bulk-purge-workload
    :worm-adversarial-chaos           worm-adversarial-chaos-workload
-   :fresh-cluster-mrf-no-legacy-storm fresh-cluster-mrf-no-legacy-storm-workload})
+   :fresh-cluster-mrf-no-legacy-storm fresh-cluster-mrf-no-legacy-storm-workload
+   :replacement-heal-delete          replacement-heal-delete-workload})

@@ -18,15 +18,15 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 54 (count workloads/workloads)))
+  (is (= 56 (count workloads/workloads)))
   (is (= 5 (count workloads/core-workloads)))
   (is (= 6 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
-  (is (= 9 (count workloads/scanner-workloads)))
+  (is (= 10 (count workloads/scanner-workloads)))
   (is (contains? workloads/scanner-full-workloads :scanner-all-responsibilities))
   (is (contains? workloads/scanner-full-workloads :scanner-foreground-sla))
   (is (= 2 (count workloads/composite-workloads)))
-  (is (= 10 (count workloads/advanced-workloads)))
+  (is (= 11 (count workloads/advanced-workloads)))
   (is (= 1 (count workloads/upgrade-workloads)))
   (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
   (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))

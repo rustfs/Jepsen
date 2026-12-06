@@ -5,9 +5,11 @@
             [jepsen.history :as h]
             [knossos.linear :as linear]
             [knossos.search :as search]
+            [rustfs.jepsen.advanced-checkers :as acheck]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.scanner-checkers :as scheck]
             [rustfs.jepsen.workloads :as workloads]))
 
 (defn- mk-history
@@ -454,3 +456,113 @@
                  (core/rustfs-test (assoc opts :concurrency 3))))
     (is (thrown? clojure.lang.ExceptionInfo
                  (core/rustfs-test (assoc opts :request-timeout-ms 5000))))))
+
+(deftest scanner-local-checkpoint-retry-checker-test
+  (let [chk (scheck/scanner-local-checkpoint-retry-checker)
+        base {:usage-value-state "certified"
+              :dirty-pending-buckets 0
+              :logs-inspected? true
+              :scan-failed-log-count 0
+              :usage-snapshot-complete? true
+              :usage-snapshot-converged? true
+              :expected-objects 16
+              :observed-objects 16}]
+    (testing "PASS when usage converges to certified with zero dirty buckets and zero scan failures (#9934)"
+      (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value base}]) {})))))
+    (testing ":unknown when history is empty, admin unavailable, or logs were not inspected"
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history []) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify
+                                                                    :value (assoc base :admin-unavailable? true)}]) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify
+                                                                    :value (assoc base :logs-inspected? false)}]) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify
+                                                                    :value (dissoc base :dirty-pending-buckets)}]) {})))))
+    (testing "FAIL on non-certified usage, nonzero dirty_pending_buckets, Scanner disk bucket scan failed logs, or object-count mismatch"
+      (let [not-certified (assoc base :usage-value-state "carried")
+            dirty-nonzero (assoc base :dirty-pending-buckets 2)
+            log-failed (assoc base :scan-failed-log-count 1)
+            incomplete (assoc base :usage-snapshot-converged? false)
+            mismatch (assoc base :observed-objects 12)
+            hard-fail (assoc base :bucket-failures-hard 1)]
+        (is (= :usage-value-state-not-certified
+               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value not-certified}]) {}) :errors first :type)))
+        (is (= :dirty-pending-buckets-nonzero
+               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value dirty-nonzero}]) {}) :errors first :type)))
+        (is (= :scanner-disk-bucket-scan-failed
+               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value log-failed}]) {}) :errors first :type)))
+        (is (= :usage-snapshot-not-converged
+               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value incomplete}]) {}) :errors first :type)))
+        (is (= :usage-object-count-mismatch
+               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value mismatch}]) {}) :errors first :type)))
+        (is (= :bucket-hard-failure-recorded
+               (-> (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-local-checkpoint-retry-verify :value hard-fail}]) {}) :errors first :type)))))
+    (testing "workload is registered in core CLI workloads"
+      (is (contains? workloads/scanner-workloads :scanner-local-checkpoint-retry))
+      (is (some? (:generator (core/rustfs-test {:workload :scanner-local-checkpoint-retry
+                                                :topology :4x4 :pools 1 :concurrency 4
+                                                :nodes ["n1" "n2" "n3" "n4"] :faults #{}
+                                                :bucket "test-bkt" :rate 5 :time-limit 10})))))))
+
+(deftest replacement-heal-delete-checker-test
+  (let [chk (acheck/replacement-heal-delete-checker)
+        healthy-storage {"info" {"disks" [{"endpoint" "http://n4:9000/var/lib/rustfs/data1"
+                                           "path" "/var/lib/rustfs/data1"
+                                           "healing" false
+                                           "state" "ok"}
+                                          {"endpoint" "http://n1:9000/var/lib/rustfs/data1"
+                                           "path" "/var/lib/rustfs/data1"
+                                           "healing" false
+                                           "state" "ok"}]}
+                         "backend" {"offlineDisks" 0}}
+        stuck-healing-storage (assoc-in healthy-storage ["info" "disks" 0 "healing"] true)
+        unrec-storage (assoc-in healthy-storage ["info" "disks" 0 "state"] "unrecoverable")
+        base [{:process 0 :type :ok :f :rhd-trigger-replacement :value {:replaced? true :node "n4"}}
+              {:process 1 :type :ok :f :rhd-delete :value {:key "rhd-del-00"}}
+              {:process 0 :type :ok :f :rhd-final-verify
+               :value (merge {:endpoint "http://n1:9000"
+                              :admin-unavailable? false
+                              :surviving-checks {"rhd-keep-00" {:found? true :sha256 "sha-keep-0" :expected-sha256 "sha-keep-0"}}
+                              :deleted-checks {"rhd-del-00" {:found? false :status 404}}}
+                             (acheck/analyze-storage-info-healing healthy-storage))}
+              {:process 1 :type :ok :f :rhd-final-verify
+               :value (merge {:endpoint "http://n4:9000"
+                              :admin-unavailable? false
+                              :surviving-checks {"rhd-keep-00" {:found? true :sha256 "sha-keep-0" :expected-sha256 "sha-keep-0"}}
+                              :deleted-checks {"rhd-del-00" {:found? false :status 404}}}
+                             (acheck/analyze-storage-info-healing healthy-storage))}]]
+    (testing "PASS when storageinfo settles with zero healing/unrecoverable drives, bit-exact survivors, and 404 deleted keys (#9918)"
+      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
+    (testing ":unknown when replacement was not triggered, deletes did not run, or storageinfo unavailable"
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (rest base)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (remove #(= :rhd-delete (:f %)) base)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in base [2 :value :admin-unavailable?] true)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in base [2 :value :disks-count] 0)) {})))))
+    (testing "FAIL when a drive is left in healing: true (#9918)"
+      (let [stuck (assoc base 2 {:process 0 :type :ok :f :rhd-final-verify
+                                 :value (merge {:endpoint "http://n1:9000"
+                                                :admin-unavailable? false
+                                                :surviving-checks {"rhd-keep-00" {:found? true :sha256 "sha-keep-0" :expected-sha256 "sha-keep-0"}}
+                                                :deleted-checks {"rhd-del-00" {:found? false :status 404}}}
+                                               (acheck/analyze-storage-info-healing stuck-healing-storage))})
+            res (checker/check chk nil (mk-history stuck) {})]
+        (is (false? (:valid? res)))
+        (is (= :drive-stuck-healing (-> res :errors first :type)))))
+    (testing "FAIL on unrecoverable drive, lost/corrupt survivor, or resurrected deleted key"
+      (let [unrec (assoc-in base [2 :value] (merge {:endpoint "http://n1:9000"
+                                                    :admin-unavailable? false
+                                                    :surviving-checks {"rhd-keep-00" {:found? true :sha256 "sha-keep-0" :expected-sha256 "sha-keep-0"}}
+                                                    :deleted-checks {"rhd-del-00" {:found? false :status 404}}}
+                                                   (acheck/analyze-storage-info-healing unrec-storage)))
+            lost-keep (assoc-in base [2 :value :surviving-checks "rhd-keep-00"] {:found? false :expected-sha256 "sha-keep-0"})
+            corrupt-keep (assoc-in base [2 :value :surviving-checks "rhd-keep-00"] {:found? true :sha256 "corrupt" :expected-sha256 "sha-keep-0"})
+            resurrected-del (assoc-in base [2 :value :deleted-checks "rhd-del-00"] {:found? true :status 200})]
+        (is (= :drive-unrecoverable (-> (checker/check chk nil (mk-history unrec) {}) :errors first :type)))
+        (is (= :surviving-key-lost (-> (checker/check chk nil (mk-history lost-keep) {}) :errors first :type)))
+        (is (= :surviving-key-corrupted (-> (checker/check chk nil (mk-history corrupt-keep) {}) :errors first :type)))
+        (is (= :deleted-key-resurrected (-> (checker/check chk nil (mk-history resurrected-del) {}) :errors first :type)))))
+    (testing "workload is registered in core CLI workloads"
+      (is (contains? workloads/advanced-workloads :replacement-heal-delete))
+      (is (some? (:generator (core/rustfs-test {:workload :replacement-heal-delete
+                                                :topology :4x4 :pools 1 :concurrency 4
+                                                :nodes ["n1" "n2" "n3" "n4"] :faults #{}
+                                                :bucket "test-bkt" :rate 5 :time-limit 10})))))))
