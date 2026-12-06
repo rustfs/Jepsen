@@ -18,6 +18,7 @@
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as workloads])
   (:import [java.io IOException]
+           [java.util.concurrent CountDownLatch TimeUnit]
            [software.amazon.awssdk.core.exception SdkClientException]))
 
 (defn- mk-history [ops]
@@ -676,19 +677,44 @@
                   (:errors (checker/check chk nil (mk-history enabled-missing) {}))))))))
 
 (deftest bulk-delete-windowed-s3c1307-client-shape-test
-  (testing "BulkDeleteWindowedS3C1307Client mixes lowercase/Uppercase/UTF-8/dir keys, 16x hot rows, dir/+null pair, and 10s deadline"
+  (testing "BulkDeleteWindowedS3C1307Client mixes lowercase/Uppercase/UTF-8/dir keys, 16x hot rows, dir/+null pair, non-tautological older-null seeding, and 10s deadline"
     (let [wl (aw/bulk-delete-windowed-s3c1307-workload {:bucket "bkt"})
           c (assoc (:client wl) :conn :mock-conn :http :mock-http :endpoint "http://n1:9000")
-          captured (atom nil)]
+          captured (atom nil)
+          bucket-mode (atom :suspended)
+          ver-seq (atom 0)
+          older-null-k "b32-suspended-1-older-null/k-0"
+          older-null-history (atom [])
+          ver-transitions (atom [])]
       (with-redefs [s3/make-client (constantly :mock-c)
                     s3/close-client! (constantly nil)
-                    s3/put-object! (fn [_ _ k _ & _] {:etag "e1" :version-id "null" :sha256 (s3/sha256-hex k)})
-                    s3/delete-object! (fn [_ _ _ & _] {:version-id "null" :delete-marker? true})
+                    s3/set-bucket-versioning! (fn [_ _ status]
+                                                (reset! bucket-mode status)
+                                                (swap! ver-transitions conj status)
+                                                :ok)
+                    s3/put-object! (fn [_ _ k _ & _]
+                                     (let [vid (if (= :enabled @bucket-mode)
+                                                 (str "uuid-v-" (swap! ver-seq inc))
+                                                 "null")]
+                                       (when (= k older-null-k)
+                                         (swap! older-null-history conj {:kind :version :version-id vid :mode @bucket-mode}))
+                                       {:etag "e1" :version-id vid :sha256 (s3/sha256-hex k)}))
+                    s3/delete-object! (fn [_ _ k & _]
+                                        (let [vid (if (= :enabled @bucket-mode)
+                                                    (str "uuid-dm-" (swap! ver-seq inc))
+                                                    "null")]
+                                          (when (= k older-null-k)
+                                            (swap! older-null-history conj {:kind :dm :version-id vid :mode @bucket-mode}))
+                                          {:version-id vid :delete-marker? true}))
                     s3/get-object! (fn [_ _ k & _] {:sha256 (s3/sha256-hex k) :etag "e1" :bytes (.getBytes "ok")})
                     s3/list-versions! (fn [_ _ & {:keys [prefix]}]
-                                        {:versions []
-                                         :delete-markers [{:key prefix :version-id "null" :latest? true}]})
+                                        (if (= prefix older-null-k)
+                                          {:versions [{:key older-null-k :version-id "uuid-v-1" :latest? false}]
+                                           :delete-markers [{:key older-null-k :version-id "null" :latest? true}]}
+                                          {:versions []
+                                           :delete-markers [{:key prefix :version-id "null" :latest? true}]}))
                     s3/delete-objects! (fn [_ _ objects & {:keys [timeout-ms]}]
+                                         (is (= :suspended @bucket-mode))
                                          (reset! captured {:objects objects :timeout-ms timeout-ms})
                                          {:deleted (mapv (fn [{:keys [key version-id]}]
                                                            {:key key :version-id version-id
@@ -703,6 +729,13 @@
               ks (map :key objs)]
           (is (= :ok (:type op)))
           (is (= 10000 (:timeout-ms @captured)))
+          (is (= [:enabled :suspended] @ver-transitions))
+          (is (= [{:kind :version :version-id "null" :mode :suspended}
+                  {:kind :dm :version-id "null" :mode :suspended}
+                  {:kind :version :version-id "uuid-v-1" :mode :enabled}]
+                 @older-null-history))
+          (is (= "uuid-v-1" (get-in op [:value :older-null-newer-vid])))
+          (is (true? (get-in op [:value :suspended-older-null-replaced?])))
           (is (= 16 (count (filter #(= "b32-suspended-1-hot/k-000" %) ks))))
           (is (some #(str/includes? % "-lower/k-") ks))
           (is (some #(str/includes? % "-Upper/K-") ks))
@@ -934,3 +967,179 @@
       (is (number? final-idx))
       (is (< worm-idx restart-idx final-idx))
       (is (empty? overlapping-ops)))))
+
+(deftest s3c1307-suspended-older-null-non-tautological-test
+  (let [older-null-k "b32-suspended-9-older-null/k-0"
+        run-with-lv (fn [lv-resp & {:keys [enabled-vid] :or {enabled-vid "uuid-v-1"}}]
+                      (let [wl (aw/bulk-delete-windowed-s3c1307-workload {:bucket "bkt"})
+                            c (assoc (:client wl) :conn :mock-conn :http :mock-http :endpoint "http://n1:9000")
+                            mode-a (atom :suspended)]
+                        (with-redefs [s3/make-client (constantly :mock-c)
+                                      s3/close-client! (constantly nil)
+                                      s3/set-bucket-versioning! (fn [_ _ status] (reset! mode-a status) :ok)
+                                      s3/put-object! (fn [_ _ k _ & _]
+                                                       {:etag "e1"
+                                                        :version-id (if (= :enabled @mode-a) enabled-vid "null")
+                                                        :sha256 (s3/sha256-hex k)})
+                                      s3/delete-object! (fn [_ _ _ & _] {:version-id "null" :delete-marker? true})
+                                      s3/get-object! (fn [_ _ k & _] {:sha256 (s3/sha256-hex k) :etag "e1" :bytes (.getBytes "ok")})
+                                      s3/list-versions! (fn [_ _ & _] lv-resp)
+                                      s3/delete-objects! (fn [_ _ objects & _]
+                                                           {:deleted (mapv #(assoc % :delete-marker? true :delete-marker-version-id "null") objects)
+                                                            :errors []})]
+                          (client/invoke! c {:nodes ["n1"] :s3-port 9000 :pools 1}
+                                          {:type :invoke :f :s3c1307-batch-delete
+                                           :value {:batch-size 32 :mode :suspended :seq-id 9}}))))]
+    (testing "older-null-ok? fails closed when UUID version remains latest, duplicate DMs remain, UUID version vanished, or seeding failed to create UUID"
+      ;; 1. Newer UUID version stayed latest? true (delete did not demote it)
+      (is (false? (get-in (run-with-lv {:versions [{:key older-null-k :version-id "uuid-v-1" :latest? true}]
+                                        :delete-markers [{:key older-null-k :version-id "null" :latest? false}]})
+                          [:value :suspended-older-null-replaced?])))
+      ;; 2. Duplicate null delete marker left behind
+      (is (false? (get-in (run-with-lv {:versions [{:key older-null-k :version-id "uuid-v-1" :latest? false}]
+                                        :delete-markers [{:key older-null-k :version-id "null" :latest? false}
+                                                         {:key older-null-k :version-id "null" :latest? true}]})
+                          [:value :suspended-older-null-replaced?])))
+      ;; 3. Newer UUID version accidentally purged instead of retained as non-latest
+      (is (false? (get-in (run-with-lv {:versions []
+                                        :delete-markers [{:key older-null-k :version-id "null" :latest? true}]})
+                          [:value :suspended-older-null-replaced?])))
+      ;; 4. Versioning toggle failed to produce a UUID version (stuck in "null")
+      (is (false? (get-in (run-with-lv {:versions [{:key older-null-k :version-id "null" :latest? false}]
+                                        :delete-markers [{:key older-null-k :version-id "null" :latest? true}]}
+                                       :enabled-vid "null")
+                          [:value :suspended-older-null-replaced?])))))
+
+  (testing "ReentrantReadWriteLock prevents :s3c1307-overlap-put on susp-bkt from ever observing :enabled versioning"
+    (let [wl (aw/bulk-delete-windowed-s3c1307-workload {:bucket "bkt"})
+          base-client (:client wl)
+          susp-bkt "bkt-s3c-susp"
+          _ (swap! (:state base-client) assoc
+                   :en-bucket "bkt-s3c-en"
+                   :susp-bucket susp-bkt
+                   :hot-targets #{[susp-bkt "b32-suspended-1-hot/k-000"]}
+                   :tail-targets #{})
+          c1 (assoc base-client :conn :c1 :http :h1 :endpoint "http://n1:9000")
+          c2 (assoc base-client :conn :c2 :http :h2 :endpoint "http://n1:9000")
+          susp-mode (atom :suspended)
+          overlap-saw-enabled? (atom false)]
+      (with-redefs [s3/make-client (constantly :mock-c)
+                    s3/close-client! (constantly nil)
+                    s3/set-bucket-versioning! (fn [_ b status]
+                                                (when (= b susp-bkt)
+                                                  (when (= :enabled status)
+                                                    (Thread/sleep 15))
+                                                  (reset! susp-mode status))
+                                                :ok)
+                    s3/put-object! (fn [conn b k _ & _]
+                                     (when (and (= conn :c2) (= b susp-bkt) (= :enabled @susp-mode))
+                                       (reset! overlap-saw-enabled? true))
+                                     {:etag "e1"
+                                      :version-id (if (= :enabled @susp-mode) "uuid-seed" "null")
+                                      :sha256 (s3/sha256-hex k)})
+                    s3/delete-object! (fn [_ _ _ & _] {:version-id "null" :delete-marker? true})
+                    s3/get-object! (fn [_ _ k & _] {:sha256 (s3/sha256-hex k) :etag "e1" :bytes (.getBytes "ok")})
+                    s3/list-versions! (fn [_ _ & {:keys [prefix]}]
+                                        {:versions [{:key prefix :version-id "uuid-seed" :latest? false}]
+                                         :delete-markers [{:key prefix :version-id "null" :latest? true}]})
+                    s3/delete-objects! (fn [_ _ objects & _]
+                                         {:deleted (mapv #(assoc % :delete-marker? true :delete-marker-version-id "null") objects)
+                                          :errors []})]
+        (let [f1 (future
+                   (dotimes [i 4]
+                     (client/invoke! c1 {:nodes ["n1"] :s3-port 9000 :pools 1}
+                                     {:type :invoke :f :s3c1307-batch-delete
+                                      :value {:batch-size 32 :mode :suspended :seq-id (+ 20 i)}})))
+              f2 (future
+                   (dotimes [_ 20]
+                     (client/invoke! c2 {:nodes ["n1"] :s3-port 9000 :pools 1}
+                                     {:type :invoke :f :s3c1307-overlap-put})))]
+          @f1
+          @f2
+          (is (false? @overlap-saw-enabled?)))))))
+
+(deftest rolling-upgrade-per-key-lock-serialization-test
+  (testing "RollingUpgradeClient serializes put -> put-tagging -> get/head/get-tagging -> state per key"
+    (let [wl (aw/rolling-upgrade-rollback-workload {:bucket "upg-bkt"})
+          base-client (:client wl)
+          c1 (assoc base-client :conn :c1 :http :h1 :endpoint "http://n1:9000")
+          c2 (assoc base-client :conn :c2 :http :h2 :endpoint "http://n2:9000")
+          store (atom {})]
+      (with-redefs [s3/put-object! (fn [_ _ k body & _]
+                                     (Thread/sleep 2)
+                                     (let [sha (s3/sha256-hex body)]
+                                       (swap! store assoc-in [k :sha256] sha)
+                                       {:sha256 sha :etag "e"}))
+                    s3/put-object-tagging! (fn [_ _ k tags & _]
+                                             (Thread/sleep 2)
+                                             (swap! store assoc-in [k :tags] tags)
+                                             :ok)
+                    s3/get-object! (fn [_ _ k & _]
+                                     (Thread/sleep 2)
+                                     (let [{:keys [sha256 tags]} (get @store k)]
+                                       {:sha256 sha256 :etag "e" :bytes (.getBytes "ok") :tag-count (count tags)}))
+                    s3/head-object! (fn [_ _ k & _]
+                                      {:etag "e" :tag-count (count (get-in @store [k :tags]))})
+                    s3/get-object-tagging! (fn [_ _ k & _] (get-in @store [k :tags]))
+                    admin/health-cluster! (constantly {:status 200 :body ""})]
+        (let [run-worker (fn [client worker-id]
+                           (future
+                             (mapv (fn [i]
+                                     (let [tags (if (zero? (mod i 2))
+                                                  {"w" (str worker-id) "i" (str i)}
+                                                  {"w" (str worker-id) "i" (str i) "extra" "3"})]
+                                       (client/invoke! client {:s3-port 9000}
+                                                       {:type :invoke :f :upgrade-overwrite-and-tag
+                                                        :value {:key "upg-ovr-tag-0"
+                                                                :body-v1 (str "v1-" worker-id "-" i)
+                                                                :body-v2 (str "v2-" worker-id "-" i)
+                                                                :tags tags}})))
+                                   (range 10))))
+              r1 @(run-worker c1 1)
+              r2 @(run-worker c2 2)
+              all-ops (concat r1 r2)
+              final (client/invoke! c1 {:s3-port 9000} {:type :invoke :f :upgrade-final-verify})]
+          (is (= 20 (count all-ops)))
+          (doseq [op all-ops]
+            (let [v (:value op)]
+              (is (= :ok (:type op)))
+              (is (false? (:stale-rollback? v)))
+              (is (= (:expected-sha256 v) (:actual-sha256 v)))
+              (is (= (:expected-tag-count v) (:get-tag-count v)))
+              (is (= (:expected-tag-count v) (:head-tag-count v)))
+              (is (= (:expected-tags v) (:actual-tags v)))))
+          (is (= (get-in @store ["upg-ovr-tag-0" :sha256])
+                 (get-in final [:value :tagged-objects "upg-ovr-tag-0" :sha256])))
+          (is (= (get-in @store ["upg-ovr-tag-0" :tags])
+                 (get-in final [:value :tagged-objects "upg-ovr-tag-0" :actual-tags])))))))
+
+  (testing "RollingUpgradeClient per-key lock does not serialize distinct keys"
+    (let [wl (aw/rolling-upgrade-rollback-workload {:bucket "upg-bkt"})
+          base-client (:client wl)
+          c1 (assoc base-client :conn :c1 :http :h1 :endpoint "http://n1:9000")
+          c2 (assoc base-client :conn :c2 :http :h2 :endpoint "http://n2:9000")
+          both-entered (CountDownLatch. 2)
+          entered-concurrently? (atom false)
+          store (atom {})]
+      (with-redefs [s3/put-object! (fn [_ _ k body & _]
+                                     (.countDown both-entered)
+                                     (when (.await both-entered 500 TimeUnit/MILLISECONDS)
+                                       (reset! entered-concurrently? true))
+                                     (let [sha (s3/sha256-hex body)]
+                                       (swap! store assoc-in [k :sha256] sha)
+                                       {:sha256 sha :etag "e"}))
+                    s3/put-object-tagging! (fn [_ _ k tags & _] (swap! store assoc-in [k :tags] tags) :ok)
+                    s3/get-object! (fn [_ _ k & _]
+                                     (let [{:keys [sha256 tags]} (get @store k)]
+                                       {:sha256 sha256 :etag "e" :bytes (.getBytes "ok") :tag-count (count tags)}))
+                    s3/head-object! (fn [_ _ k & _] {:etag "e" :tag-count (count (get-in @store [k :tags]))})
+                    s3/get-object-tagging! (fn [_ _ k & _] (get-in @store [k :tags]))]
+        (let [f1 (future (client/invoke! c1 {:s3-port 9000}
+                                         {:type :invoke :f :upgrade-overwrite-and-tag
+                                          :value {:key "upg-ovr-tag-0" :body-v1 "a1" :body-v2 "a2" :tags {"k" "0"}}}))
+              f2 (future (client/invoke! c2 {:s3-port 9000}
+                                         {:type :invoke :f :upgrade-overwrite-and-tag
+                                          :value {:key "upg-ovr-tag-1" :body-v1 "b1" :body-v2 "b2" :tags {"k" "1"}}}))]
+          (is (= :ok (:type @f1)))
+          (is (= :ok (:type @f2)))
+          (is (true? @entered-concurrently?)))))))

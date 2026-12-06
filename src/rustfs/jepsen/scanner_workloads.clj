@@ -32,6 +32,16 @@
   (let [{:keys [class status code message]} (s3/classify-exception e)]
     (assoc op :type :fail :error [class status code message])))
 
+(defn- key-lock-for
+  "Return a shared per-key monitor Object stored under `[:key-locks k]` in `state-atom`."
+  [state-atom k]
+  (or (get-in @state-atom [:key-locks k])
+      (locking state-atom
+        (or (get-in @state-atom [:key-locks k])
+            (let [lk (Object.)]
+              (swap! state-atom assoc-in [:key-locks k] lk)
+              lk)))))
+
 (defn- probe-admin
   "Issue a SigV4-authenticated GET to a RustFS Admin v3/v4 endpoint."
   [http test endpoint path]
@@ -424,31 +434,33 @@
                         (and seed size) (s3/deterministic-payload-bytes seed size)
                         :else (str "scanner-" key))
               byte-len (if (bytes? payload) (alength ^bytes payload) (count (str payload)))]
-          (try
-            (let [res (s3/put-object! conn bucket key payload)]
-              (swap! state (fn [s]
-                             (-> s
-                                 (assoc-in [:written key] {:key key :sha256 (:sha256 res)
-                                                           :version-id (:version-id res)
-                                                           :size byte-len})
-                                 (update :deleted disj key)
-                                 (update :repl-deleted-keys (fnil disj #{}) key))))
-              (assoc op :type :ok :value (merge (dissoc (:value op) :body) res)))
-            (catch Throwable e (write-err op e))))
+          (locking (key-lock-for state key)
+            (try
+              (let [res (s3/put-object! conn bucket key payload)]
+                (swap! state (fn [s]
+                               (-> s
+                                   (assoc-in [:written key] {:key key :sha256 (:sha256 res)
+                                                             :version-id (:version-id res)
+                                                             :size byte-len})
+                                   (update :deleted disj key)
+                                   (update :repl-deleted-keys (fnil disj #{}) key))))
+                (assoc op :type :ok :value (merge (dissoc (:value op) :body) res)))
+              (catch Throwable e (write-err op e)))))
 
         :scanner-delete
         (let [{:keys [key]} (:value op)]
-          (try
-            (let [res (s3/delete-object! conn bucket key)]
-              (swap! state (fn [s]
-                             (cond-> s
-                               (contains? (:written s) key) (-> (update :written dissoc key)
-                                                                (update :deleted (fnil conj #{}) key))
-                               (and (= domain :scanner-ilm-repl-coupling)
-                                    (str/starts-with? (str key) "ilm-repl/"))
-                               (update :repl-deleted-keys (fnil conj #{}) key))))
-              (assoc op :type :ok :value (merge (:value op) res)))
-            (catch Throwable e (write-err op e))))
+          (locking (key-lock-for state key)
+            (try
+              (let [res (s3/delete-object! conn bucket key)]
+                (swap! state (fn [s]
+                               (cond-> s
+                                 (contains? (:written s) key) (-> (update :written dissoc key)
+                                                                  (update :deleted (fnil conj #{}) key))
+                                 (and (= domain :scanner-ilm-repl-coupling)
+                                      (str/starts-with? (str key) "ilm-repl/"))
+                                 (update :repl-deleted-keys (fnil conj #{}) key))))
+                (assoc op :type :ok :value (merge (:value op) res)))
+              (catch Throwable e (write-err op e)))))
 
         :scanner-repl-config-reload
         ;; Concurrent replication configuration reload churn during repeated deletes (#9892)
@@ -1043,7 +1055,7 @@
 
 (defn- mk-scanner-workload
   [domain opts gen-fn final-f chk]
-  {:client (ScannerJepsenClient. nil nil nil (:bucket opts) domain (atom {:written {} :deleted #{}}))
+  {:client (ScannerJepsenClient. nil nil nil (:bucket opts) domain (atom {:written {} :deleted #{} :key-locks {}}))
    :db-env {:RUSTFS_SCANNER_ENABLED "true"
             :RUSTFS_SCANNER_CYCLE "5"
             :RUSTFS_SCANNER_BITROT_CYCLE_SECS "0"

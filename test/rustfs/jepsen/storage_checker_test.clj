@@ -419,18 +419,28 @@
                  (mapv (juxt :get-tag-count :head-tag-count) (get-in verify-op [:value :versions])))))))))
 
 (deftest unversioned-overwrite-recovery-isolation-and-geometry-test
-  (testing "overwrite-split-geometry stages k_new = R = W - 1 on 1x4 (2/4), 3x2 (3/6), and 4x2 (4/8)"
+  (testing "overwrite-split-geometry stages k_new = R = W - 1 on 1x4 (2/4), 2x2 (2/4), 3x2 (3/6), 4x2 (4/8), and 2x4 (4/8)"
     (let [g1x4 (stw/overwrite-split-geometry {:topology :1x4})
+          g2x2 (stw/overwrite-split-geometry {:topology :2x2})
           g3x2 (stw/overwrite-split-geometry {:topology :3x2})
           g4x2 (stw/overwrite-split-geometry {:topology :4x2})
+          g2x4 (stw/overwrite-split-geometry {:topology :2x4})
           g4x4 (stw/overwrite-split-geometry {:topology :4x4})]
       (is (= 2 (:sub-w-count g1x4)))
       (is (= (:rq g1x4) (:sub-w-count g1x4)))
       (is (= (dec (:wq g1x4)) (:sub-w-count g1x4)))
+      (is (true? (:ec2-2plus2? g1x4)))
+      (is (= 2 (:sub-w-count g2x2)))
+      (is (= (:rq g2x2) (:sub-w-count g2x2)))
+      (is (= (dec (:wq g2x2)) (:sub-w-count g2x2)))
+      (is (true? (:ec2-2plus2? g2x2)))
       (is (= 3 (:sub-w-count g3x2)))
       (is (= (:rq g3x2) (:sub-w-count g3x2)))
       (is (= (dec (:wq g3x2)) (:sub-w-count g3x2)))
       (is (= 4 (:sub-w-count g4x2)))
+      (is (= (:rq g4x2) (:sub-w-count g4x2)))
+      (is (= (dec (:wq g4x2)) (:sub-w-count g4x2)))
+      (is (= 4 (:sub-w-count g2x4)))
       (is (= 5 (:sub-w-count g4x4)))))
 
   (testing "serialized-wait-bucket-heal! retries HTTP 409 HealAlreadyRunning and succeeds"

@@ -27,6 +27,7 @@
   (:import [java.io IOException]
            [java.time Instant]
            [java.time.temporal ChronoUnit]
+           [java.util.concurrent.locks ReentrantReadWriteLock]
            [software.amazon.awssdk.core.exception SdkClientException]
            [software.amazon.awssdk.services.s3.model S3Exception]))
 
@@ -121,6 +122,16 @@
 ;; 1. Rolling Upgrade & Rollback Workload (`:rolling-upgrade-rollback`)
 ;; ---------------------------------------------------------------------------
 
+(defn- key-lock-for
+  "Return a shared per-key monitor Object stored under `[:key-locks k]` in `state-atom`."
+  [state-atom k]
+  (or (get-in @state-atom [:key-locks k])
+      (locking state-atom
+        (or (get-in @state-atom [:key-locks k])
+            (let [lk (Object.)]
+              (swap! state-atom assoc-in [:key-locks k] lk)
+              lk)))))
+
 (defrecord RollingUpgradeClient [conn http endpoint bucket state]
   client/Client
   (open! [this test node]
@@ -192,40 +203,43 @@
 
       :upgrade-overwrite-and-tag
       ;; Mixed-version overwrite undo safety + :tag-count survival across rolling restarts (#9892).
+      ;; Serialize per key across concurrent workers so put -> put-tagging -> get/head/get-tagging
+      ;; -> swap! state execute atomically for each shared `upg-ovr-tag-{0..2}` key.
       (let [{:keys [key body-v1 body-v2 tags]} (:value op)
             tags-map (or tags {"upgrade-stage" "mixed" "owner" "jepsen"})
             expected-tag-count (count tags-map)]
-        (try
-          (let [r1 (s3/put-object! conn bucket key body-v1)
-                r2 (s3/put-object! conn bucket key body-v2)
-                _ (s3/put-object-tagging! conn bucket key tags-map)
-                g (s3/get-object! conn bucket key)
-                h (s3/head-object! conn bucket key)
-                actual-tags (s3/get-object-tagging! conn bucket key)]
-            (swap! state assoc-in [:tagged-objects key]
-                   {:key key
-                    :expected-sha256 (:sha256 r2)
-                    :stale-sha256 (:sha256 r1)
-                    :expected-tag-count expected-tag-count
-                    :expected-tags tags-map})
-            (assoc op :type :ok
-                   :value {:key key
-                           :stale-sha256 (:sha256 r1)
-                           :expected-sha256 (:sha256 r2)
-                           :actual-sha256 (:sha256 g)
-                           :stale-rollback? (= (:sha256 g) (:sha256 r1))
-                           :expected-tag-count expected-tag-count
-                           :get-tag-count (:tag-count g)
-                           :head-tag-count (:tag-count h)
-                           :expected-tags tags-map
-                           :actual-tags actual-tags}))
-          (catch Throwable e
-            (let [{:keys [class status code message]} (s3/classify-exception e)]
-              (if (= 503 status)
-                (assoc op :type :fail
-                       :value {:key key :status 503 :code code :http-503? true}
-                       :error [class status code message])
-                (write-err op e))))))
+        (locking (key-lock-for state key)
+          (try
+            (let [r1 (s3/put-object! conn bucket key body-v1)
+                  r2 (s3/put-object! conn bucket key body-v2)
+                  _ (s3/put-object-tagging! conn bucket key tags-map)
+                  g (s3/get-object! conn bucket key)
+                  h (s3/head-object! conn bucket key)
+                  actual-tags (s3/get-object-tagging! conn bucket key)]
+              (swap! state assoc-in [:tagged-objects key]
+                     {:key key
+                      :expected-sha256 (:sha256 r2)
+                      :stale-sha256 (:sha256 r1)
+                      :expected-tag-count expected-tag-count
+                      :expected-tags tags-map})
+              (assoc op :type :ok
+                     :value {:key key
+                             :stale-sha256 (:sha256 r1)
+                             :expected-sha256 (:sha256 r2)
+                             :actual-sha256 (:sha256 g)
+                             :stale-rollback? (= (:sha256 g) (:sha256 r1))
+                             :expected-tag-count expected-tag-count
+                             :get-tag-count (:tag-count g)
+                             :head-tag-count (:tag-count h)
+                             :expected-tags tags-map
+                             :actual-tags actual-tags}))
+            (catch Throwable e
+              (let [{:keys [class status code message]} (s3/classify-exception e)]
+                (if (= 503 status)
+                  (assoc op :type :fail
+                         :value {:key key :status 503 :code code :http-503? true}
+                         :error [class status code message])
+                  (write-err op e)))))))
 
       :upgrade-final-verify
       (try
@@ -275,7 +289,7 @@
   [opts]
   (let [key-count (:key-count opts 6)
         seq-n (atom 0)
-        state (atom {:keys #{} :tagged-objects {}})
+        state (atom {:keys #{} :tagged-objects {} :key-locks {}})
         put-gen (fn [_ _]
                   (let [i (swap! seq-n inc)]
                     {:type :invoke :f :upgrade-put
@@ -1765,6 +1779,29 @@
             (when (seq @faulted)
               (Thread/sleep 300))))))))
 
+(defn- susp-rwlock-for
+  "Return a shared ReentrantReadWriteLock coordinating Suspended bucket
+  versioning transitions against concurrent Suspended batch/overlap ops."
+  ^ReentrantReadWriteLock [state-atom]
+  (or (:susp-rw-lock @state-atom)
+      (locking state-atom
+        (or (:susp-rw-lock @state-atom)
+            (let [rw (ReentrantReadWriteLock.)]
+              (swap! state-atom assoc :susp-rw-lock rw)
+              rw)))))
+
+(defn- with-read-lock*
+  [^ReentrantReadWriteLock rw f]
+  (let [rl (.readLock rw)]
+    (.lock rl)
+    (try (f) (finally (.unlock rl)))))
+
+(defn- with-write-lock*
+  [^ReentrantReadWriteLock rw f]
+  (let [wl (.writeLock rw)]
+    (.lock wl)
+    (try (f) (finally (.unlock wl)))))
+
 (defrecord BulkDeleteWindowedS3C1307Client [conn http endpoint base-bucket state]
   client/Client
   (open! [this test node]
@@ -1823,93 +1860,122 @@
               tail-key (last seeded-keys)
               older-null-key (str prefix "-older-null/k-0")
               susp-overlap-key (str prefix "-susp-overlap/k-0")
-              dir-null-key (str prefix "-dir-null/")]
+              dir-null-key (str prefix "-dir-null/")
+              rw (when (= :suspended mode) (susp-rwlock-for state))]
           (try
-            ;; Seed hot key + all mixed physical keys (lowercase, Uppercase, UTF-8, dir/)
-            (s3/put-object! conn bkt hot-key (str "seed-hot-" prefix))
-            (doseq [k seeded-keys]
-              (s3/put-object! conn bkt k (str "seed-" k)))
-            (when (= :suspended mode)
-              ;; Create an older `null` delete marker on older-null-key, seed dir-null/
-              ;; with `versionId=null`, and seed susp-overlap-key for concurrent PUT checks.
-              (s3/put-object! conn bkt older-null-key (str "older-null-seed-" prefix))
-              (s3/delete-object! conn bkt older-null-key)
-              (s3/put-object! conn bkt dir-null-key (str "dir-null-seed-" prefix))
-              (s3/put-object! conn bkt susp-overlap-key (str "susp-overlap-seed-" prefix)))
-            (swap! state (fn [s]
-                           (-> s
-                               (update :hot-targets (fnil conj #{}) [bkt hot-key])
-                               (update :tail-targets (fnil conj #{}) [bkt tail-key]))))
-            (let [base-rows (cond-> (mapv (fn [k] {:key k}) seeded-keys)
-                              (= :suspended mode)
-                              (into [{:key older-null-key}
-                                     {:key dir-null-key}
-                                     {:key dir-null-key :version-id "null"}]))
-                  batch-rows (interleave-hot-rows hot-key base-rows)
-                  overlap-targets (if (= :suspended mode)
-                                    [tail-key susp-overlap-key]
-                                    [hot-key tail-key])
-                  stop-flag (atom false)
-                  overlap-fut (run-overlapping-puts! test bkt overlap-targets stop-flag)
-                  t0 (System/nanoTime)
-                  del-res (try
-                            {:ok? true
-                             :resp (s3/delete-objects! conn bkt batch-rows :timeout-ms s3c1307-timeout-ms)
-                             :latency-ms (/ (- (System/nanoTime) t0) 1e6)}
-                            (catch Throwable e
-                              {:ok? false
-                               :error e
-                               :latency-ms (/ (- (System/nanoTime) t0) 1e6)}))
-                  _ (reset! stop-flag true)
-                  overlap-stats (try
-                                  (deref overlap-fut 15000 {:attempts 0 :ok 0 :put-503-count 0 :outcomes []})
-                                  (catch Throwable _ {:attempts 0 :ok 0 :put-503-count 0 :outcomes []}))]
-              (if-not (:ok? del-res)
-                (let [e (:error del-res)
-                      {:keys [class status code message]} (s3/classify-exception e)]
-                  (assoc op :type (if (#{:precondition :definite-fail} class) :fail :info)
-                         :value {:bucket bkt :batch-size batch-size :mode mode
-                                 :latency-ms (:latency-ms del-res)
-                                 :timed-out? (boolean (re-find #"(?i)timeout|timed out|deadline" (str message)))
-                                 :overlap-put-503-count (:put-503-count overlap-stats)}
-                         :error [class status code message]))
-                (let [{:keys [deleted errors]} (:resp del-res)
-                      hot-slots (vec (filter #(= hot-key (:key %)) deleted))
-                      older-null-ok?
-                      (when (= :suspended mode)
-                        (let [lv (s3/list-versions! conn bkt :prefix older-null-key)
-                              dms (filter #(= older-null-key (:key %)) (:delete-markers lv))
-                              vs (filter #(= older-null-key (:key %)) (:versions lv))]
-                          (and (= 1 (count (filter :latest? dms)))
-                               (empty? (filter :latest? vs)))))
-                      dir-null-ok?
-                      (when (= :suspended mode)
-                        (let [dir-errs (filter #(= dir-null-key (:key %)) errors)
-                              dir-dels (filter #(= dir-null-key (:key %)) deleted)]
-                          (and (empty? dir-errs) (>= (count dir-dels) 2))))
-                      susp-overlap-ok?
-                      (when (= :suspended mode)
-                        (let [post-put (s3/put-object! conn bkt susp-overlap-key (str "susp-overlap-post-" prefix))
-                              obs (observe-object conn bkt susp-overlap-key)]
-                          (and (:found? obs) (= (:sha256 post-put) (:sha256 obs)))))]
-                  (assoc op :type :ok
-                         :value (cond-> {:bucket bkt
-                                         :batch-size batch-size
-                                         :mode mode
-                                         :pools (long (:pools test 1))
+            (let [older-null-newer-vid
+                  (when (= :suspended mode)
+                    ;; Write-lock protects the brief Suspended -> Enabled -> Suspended transition
+                    ;; so concurrent Suspended batches/overlap PUTs never observe Enabled mode.
+                    (with-write-lock*
+                     rw
+                     (fn []
+                       ;; Seed a `"null"` delete marker while Suspended, enable versioning to write
+                       ;; a newer UUID version above it (demoting `"null"` DM to isLatest=false,
+                       ;; matching S3C-1310 / DST Phase 6c), then unconditionally restore Suspended.
+                       (s3/put-object! conn bkt older-null-key (str "older-null-seed-" prefix))
+                       (s3/delete-object! conn bkt older-null-key)
+                       (try
+                         (s3/set-bucket-versioning! conn bkt :enabled)
+                         (:version-id (s3/put-object! conn bkt older-null-key (str "older-null-newer-" prefix)))
+                         (finally
+                           (s3/set-bucket-versioning! conn bkt :suspended))))))
+                  run-batch!
+                  (fn []
+                    ;; Seed hot key + all mixed physical keys (lowercase, Uppercase, UTF-8, dir/)
+                    (s3/put-object! conn bkt hot-key (str "seed-hot-" prefix))
+                    (doseq [k seeded-keys]
+                      (s3/put-object! conn bkt k (str "seed-" k)))
+                    (when (= :suspended mode)
+                      ;; Seed dir-null/ with `versionId=null` and susp-overlap-key for concurrent PUT checks.
+                      (s3/put-object! conn bkt dir-null-key (str "dir-null-seed-" prefix))
+                      (s3/put-object! conn bkt susp-overlap-key (str "susp-overlap-seed-" prefix)))
+                    (swap! state (fn [s]
+                                   (-> s
+                                       (update :hot-targets (fnil conj #{}) [bkt hot-key])
+                                       (update :tail-targets (fnil conj #{}) [bkt tail-key]))))
+                    (let [base-rows (cond-> (mapv (fn [k] {:key k}) seeded-keys)
+                                      (= :suspended mode)
+                                      (into [{:key older-null-key}
+                                             {:key dir-null-key}
+                                             {:key dir-null-key :version-id "null"}]))
+                          batch-rows (interleave-hot-rows hot-key base-rows)
+                          overlap-targets (if (= :suspended mode)
+                                            [tail-key susp-overlap-key]
+                                            [hot-key tail-key])
+                          stop-flag (atom false)
+                          overlap-fut (run-overlapping-puts! test bkt overlap-targets stop-flag)
+                          t0 (System/nanoTime)
+                          del-res (try
+                                    {:ok? true
+                                     :resp (s3/delete-objects! conn bkt batch-rows :timeout-ms s3c1307-timeout-ms)
+                                     :latency-ms (/ (- (System/nanoTime) t0) 1e6)}
+                                    (catch Throwable e
+                                      {:ok? false
+                                       :error e
+                                       :latency-ms (/ (- (System/nanoTime) t0) 1e6)}))
+                          _ (reset! stop-flag true)
+                          overlap-stats (try
+                                          (deref overlap-fut 15000 {:attempts 0 :ok 0 :put-503-count 0 :outcomes []})
+                                          (catch Throwable _ {:attempts 0 :ok 0 :put-503-count 0 :outcomes []}))]
+                      (if-not (:ok? del-res)
+                        (let [e (:error del-res)
+                              {:keys [class status code message]} (s3/classify-exception e)]
+                          (assoc op :type (if (#{:precondition :definite-fail} class) :fail :info)
+                                 :value {:bucket bkt :batch-size batch-size :mode mode
                                          :latency-ms (:latency-ms del-res)
-                                         :hot-key hot-key
-                                         :hot-key-slot-count 16
-                                         :hot-key-slots hot-slots
-                                         :deleted-count (count deleted)
-                                         :errors errors
-                                         :overlap-put-attempts (:attempts overlap-stats)
-                                         :overlap-put-ok (:ok overlap-stats)
+                                         :timed-out? (boolean (re-find #"(?i)timeout|timed out|deadline" (str message)))
                                          :overlap-put-503-count (:put-503-count overlap-stats)}
-                                  (= :suspended mode)
-                                  (assoc :suspended-older-null-replaced? (boolean older-null-ok?)
-                                         :suspended-overlap-null-slot-ok? (boolean susp-overlap-ok?)
-                                         :dir-null-pair-ok? (boolean dir-null-ok?)))))))
+                                 :error [class status code message]))
+                        (let [{:keys [deleted errors]} (:resp del-res)
+                              hot-slots (vec (filter #(= hot-key (:key %)) deleted))
+                              older-null-ok?
+                              (when (= :suspended mode)
+                                (let [lv (s3/list-versions! conn bkt :prefix older-null-key)
+                                      dms (filter #(= older-null-key (:key %)) (:delete-markers lv))
+                                      vs (filter #(= older-null-key (:key %)) (:versions lv))
+                                      latest-dms (filter :latest? dms)]
+                                  (and (not (str/blank? (str older-null-newer-vid)))
+                                       (not= "null" older-null-newer-vid)
+                                       (= 1 (count dms))
+                                       (= 1 (count latest-dms))
+                                       (= "null" (:version-id (first latest-dms)))
+                                       (empty? (filter :latest? vs))
+                                       (boolean (some #(and (= older-null-newer-vid (:version-id %))
+                                                            (not (:latest? %)))
+                                                      vs)))))
+                              dir-null-ok?
+                              (when (= :suspended mode)
+                                (let [dir-errs (filter #(= dir-null-key (:key %)) errors)
+                                      dir-dels (filter #(= dir-null-key (:key %)) deleted)]
+                                  (and (empty? dir-errs) (>= (count dir-dels) 2))))
+                              susp-overlap-ok?
+                              (when (= :suspended mode)
+                                (let [post-put (s3/put-object! conn bkt susp-overlap-key (str "susp-overlap-post-" prefix))
+                                      obs (observe-object conn bkt susp-overlap-key)]
+                                  (and (:found? obs) (= (:sha256 post-put) (:sha256 obs)))))]
+                          (assoc op :type :ok
+                                 :value (cond-> {:bucket bkt
+                                                 :batch-size batch-size
+                                                 :mode mode
+                                                 :pools (long (:pools test 1))
+                                                 :latency-ms (:latency-ms del-res)
+                                                 :hot-key hot-key
+                                                 :hot-key-slot-count 16
+                                                 :hot-key-slots hot-slots
+                                                 :deleted-count (count deleted)
+                                                 :errors errors
+                                                 :overlap-put-attempts (:attempts overlap-stats)
+                                                 :overlap-put-ok (:ok overlap-stats)
+                                                 :overlap-put-503-count (:put-503-count overlap-stats)}
+                                          (= :suspended mode)
+                                          (assoc :older-null-newer-vid older-null-newer-vid
+                                                 :suspended-older-null-replaced? (boolean older-null-ok?)
+                                                 :suspended-overlap-null-slot-ok? (boolean susp-overlap-ok?)
+                                                 :dir-null-pair-ok? (boolean dir-null-ok?))))))))]
+              (if (= :suspended mode)
+                (with-read-lock* rw run-batch!)
+                (run-batch!)))
             (catch Throwable e
               (write-err op e))))
 
@@ -1961,7 +2027,10 @@
                                       [en-bkt "s3c-overlap-fallback-0"])
               body (str "s3c-concurrent-put-" (System/nanoTime))]
           (try
-            (let [r (s3/put-object! conn target-bkt target-k body)]
+            (let [put-fn #(s3/put-object! conn target-bkt target-k body)
+                  r (if (= target-bkt susp-bkt)
+                      (with-read-lock* (susp-rwlock-for state) put-fn)
+                      (put-fn))]
               (assoc op :type :ok :value {:bucket target-bkt :key target-k :version-id (:version-id r) :sha256 (:sha256 r)}))
             (catch Throwable e
               (let [{:keys [class status code message]} (s3/classify-exception e)]
@@ -2108,7 +2177,7 @@
     - Post-restart cross-node `ListObjectVersions` reconciliation + `/top/locks` leak check."
   [opts]
   (let [seq-n (atom 100)
-        state (atom {:worm {} :hot-targets #{} :tail-targets #{}})
+        state (atom {:worm {} :hot-targets #{} :tail-targets #{} :susp-rw-lock (ReentrantReadWriteLock.)})
         batch-op (fn [sz mode]
                    (fn [_ _]
                      {:type :invoke :f :s3c1307-batch-delete
