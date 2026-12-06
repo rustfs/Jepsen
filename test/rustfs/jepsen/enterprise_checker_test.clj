@@ -412,12 +412,16 @@
 
   (testing "#18 quota rejects over-limit HARD bucket and FIFO WORM eviction"
     (let [chk (ec/quota-checker)
-          good (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}])
+          good (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false :extract-error-code "InvalidRequest" :extract-partial-stored? false}}])
           over (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 1200 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}])
-          worm (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :fifo :used-bytes 900 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? true}}])]
+          worm (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :fifo :used-bytes 900 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? true}}])
+          incomplete-body (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 30 :limit-bytes 1024 :leaked-bytes 0 :worm-evicted? false :extract-error-code "IncompleteBody" :extract-partial-stored? false}}])
+          partial-stored (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 30 :limit-bytes 1024 :leaked-bytes 0 :worm-evicted? false :extract-error-code "InvalidRequest" :extract-partial-stored? true}}])]
       (is (true? (:valid? (checker/check chk nil good {}))))
       (is (false? (:valid? (checker/check chk nil over {}))))
-      (is (false? (:valid? (checker/check chk nil worm {}))))))
+      (is (false? (:valid? (checker/check chk nil worm {}))))
+      (is (false? (:valid? (checker/check chk nil incomplete-body {}))))
+      (is (false? (:valid? (checker/check chk nil partial-stored {}))))))
 
   (testing "#19 on-demand-migration rejects tombstone resurrection and shadow clobber"
     (let [chk (ec/on-demand-migration-checker)
