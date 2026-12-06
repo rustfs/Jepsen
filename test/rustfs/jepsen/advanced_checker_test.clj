@@ -259,7 +259,8 @@
                 :value {"n1" :killed "n2" :killed "n3" :killed}}
                {:type :info :process :nemesis :f :restart-all}]
         restart {:type :info :process :nemesis :f :restart-all
-                 :value {"n1" :started "n2" :started "n3" :started}}
+                 :value {"n1" :started "n2" :started "n3" :started}
+                 :node-readiness (zipmap (:nodes test) (repeat {:ready-ms 25 :list :ok}))}
         put [{:type :invoke :process 0 :f :h2-small-put}
              {:type :ok :process 0 :f :h2-small-put}]
         list-ops [{:type :invoke :process 1 :f :h2-list}
@@ -274,6 +275,20 @@
         check (fn [& phases] (checker/check chk test (mk-history (apply concat phases)) {}))]
     (testing "all-node restart plus post-restart PUT and exact LIST"
       (is (true? (:valid? (check crash [restart] put list-ops finish)))))
+    (testing "one missing node is inconclusive and first-LIST 503 or readiness timeout fails"
+      (is (= :unknown (:valid? (check crash [(update restart :node-readiness dissoc "n3")]
+                                      put list-ops finish))))
+      (doseq [sample [{:list :failed :ready-ms 42 :error {:status 503}}
+                      {:ready-status 503 :timed-out? true}]]
+        (let [result (check crash [(assoc-in restart [:node-readiness "n3"] sample)] put list-ops finish)]
+          (is (false? (:valid? result)))
+          (is (= (assoc sample :type :cold-restart-node-readiness-failed :node "n3" :index 3)
+                 (first (:errors result)))))))
+    (testing "mixed faults still require progress without a dedicated restart readiness check"
+      (let [history (mk-history (concat crash [(dissoc restart :node-readiness)] put list-ops finish))
+            result (checker/check chk (update test :faults conj :slow-lock-peer) history {})]
+        (is (true? (:valid? result)))
+        (is (nil? (:cold-restart-node-readiness? result)))))
     (testing "pre-restart traffic and requests that span the next crash cannot witness recovery"
       (is (= :unknown (:valid? (check put list-ops crash [restart] finish))))
       (is (= :unknown (:valid? (check crash [(first put) restart (second put)] list-ops finish))))
