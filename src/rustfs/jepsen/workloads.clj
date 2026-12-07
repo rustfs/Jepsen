@@ -22,7 +22,8 @@
             [rustfs.jepsen.scanner-all-in-one :as saio]
             [rustfs.jepsen.scanner-workloads :as swork]
             [rustfs.jepsen.storage-workloads :as stwork]
-            [rustfs.jepsen.topology :as topo]))
+            [rustfs.jepsen.topology :as topo]
+            [rustfs.jepsen.unmounted-drive :as unmounted-drive]))
 
 (defn- make-node-client
   [test node]
@@ -750,6 +751,7 @@
   {:expansion-gate expansion/workload
    :sse-s3-without-kms-default (partial enc/workload false)
    :degraded-put-register degraded-put-register-workload
+   :unmounted-drive-restart unmounted-drive/workload
    :partition-delete-storm expansion/partition-delete-storm-workload
    :partition-heal-delete-bucket expansion/partition-heal-delete-bucket-workload
    :http1-expect-continue expansion/http1-expect-continue-workload})

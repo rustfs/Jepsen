@@ -293,6 +293,10 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
 
+   [nil "--ready-timeout-sec SEC" "Override the S3 readiness deadline for this run (default 60 seconds)."
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
    [nil "--request-timeout-ms MS" "Per-request S3 HTTP/socket timeout in milliseconds."
     :default 5000
     :parse-fn #(Long/parseLong %)
@@ -385,7 +389,8 @@
                                :timeline (timeline/html)
                                :workload (:checker workload)})
                     :generator full-gen}
-             (:db-fixture workload) (assoc :workload-db-fixture (:db-fixture workload))
+             (:db-fixture workload) (-> (assoc :workload-db-fixture (:db-fixture workload))
+                                       (update :nonserializable-keys (fnil conj #{}) :workload-db-fixture))
              (:db-env workload) (assoc :workload-db-env (:db-env workload))
              (:silent-bitrot-buckets workload) (assoc :silent-bitrot-buckets (:silent-bitrot-buckets workload))))))
 
