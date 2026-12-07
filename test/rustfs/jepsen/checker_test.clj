@@ -8,7 +8,8 @@
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.s3 :as s3]
-            [rustfs.jepsen.workloads :as workloads]))
+            [rustfs.jepsen.workloads :as workloads])
+  (:import [software.amazon.awssdk.services.s3.model NoSuchKeyException]))
 
 (defn- mk-history
   [ops]
@@ -16,6 +17,45 @@
    (map-indexed (fn [idx op]
                   (merge {:index idx :time (* idx 1000000)} op))
                 ops)))
+
+(deftest stale-if-match-marker-probe
+  (let [base (workloads/->VersionedClient :client "test" (atom {}))
+        request {:f :verify-if-match-marker}
+        chk (rcheck/if-match-marker-checker)
+        test {:nodes ["n1" "n2"]}
+        no-such-key (-> (NoSuchKeyException/builder) (.statusCode 404) (.build))
+        check (fn [& ops] (:valid? (checker/check chk test (mk-history ops) {})))]
+    (with-redefs [s3/delete-object! (constantly {:delete-marker? true :version-id "marker"})
+                  s3/put-object! (fn [_ _ _ _ & {:keys [if-match]}]
+                                   (if if-match
+                                     (do
+                                       (is (= "\"old-etag\"" if-match))
+                                       (throw no-such-key))
+                                     {:etag "old-etag" :version-id "v1" :sha256 "old-hash"}))
+                  s3/list-versions! (constantly {:versions [{:version-id "v1" :latest? false}]
+                                                 :delete-markers [{:version-id "marker" :latest? true}]})
+                  s3/get-object! (fn [_ _ _ & {:keys [version-id]}]
+                                   (is (= "v1" version-id))
+                                   {:sha256 "old-hash"})]
+      (let [seed (assoc (client/invoke! base test {:f :seed-if-match-marker}) :process 0)
+            probe (fn [node process]
+                    (assoc (client/invoke! (assoc base :node node) test request) :process process))
+            n1 (probe "n1" 1)
+            n2 (probe "n2" 2)]
+        (is (= :ok (:type seed)))
+        (is (= :ok (:type n1)))
+        (is (= :ok (:type n2)))
+        (is (true? (check seed n1 n2)))
+        (is (= :unknown (check seed n1)))
+        (with-redefs [s3/put-object! (constantly {:version-id "accepted"})]
+          (let [unexpected-success (probe "n2" 2)]
+            (is (= 200 (get-in unexpected-success [:error :reply :status])))
+            (is (false? (check seed n1 unexpected-success)))))
+        (with-redefs [s3/list-versions! (constantly {:versions [{:version-id "v1" :latest? false}]
+                                                   :delete-markers [{:version-id "different" :latest? true}]})]
+          (is (false? (check seed n1 (probe "n2" 2)))))
+        (with-redefs [s3/get-object! (constantly {:sha256 "corrupt"})]
+          (is (false? (check seed n1 (probe "n2" 2)))))))))
 
 (deftest nemesis-exception-makes-the-fault-campaign-inconclusive
   (let [chk (rcheck/nemesis-exceptions-checker)

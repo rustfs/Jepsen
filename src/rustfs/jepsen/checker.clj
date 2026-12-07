@@ -533,6 +533,25 @@
          :final-list-checks (count final-lists)
          :errors errors}))))
 
+(defn if-match-marker-checker
+  "Require every endpoint to verify the same pre-fault delete marker after recovery."
+  []
+  (reify checker/Checker
+    (check [_ test history _opts]
+      (let [probes (filter #(#{:seed-if-match-marker :verify-if-match-marker} (:f %)) history)
+            failures (->> probes (filter #(= :fail (:type %)))
+                          (mapv #(select-keys % [:f :node :error])))
+            verified (->> probes
+                          (filter #(and (= :verify-if-match-marker (:f %)) (= :ok (:type %))))
+                          (map :node) set)
+            nodes (set (:nodes test))]
+        {:valid? (cond
+                   (seq failures) false
+                   (and (seq nodes) (= nodes verified)) true
+                   :else :unknown)
+         :verified-nodes verified
+         :failures failures}))))
+
 (defn conditional-write-checker
   "Fails the run when a conditional write is rejected as NotImplemented.
 

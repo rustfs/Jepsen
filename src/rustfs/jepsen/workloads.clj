@@ -344,10 +344,12 @@
 ;; 3. S3 Bucket Versioning Durability & Hard-Delete Workload
 ;; ---------------------------------------------------------------------------
 
+(def ^:private marker-fixture-key "conditional-put-marker")
+
 (defrecord VersionedClient [conn bucket recorded]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node)))
+    (assoc this :conn (make-node-client test node) :node node))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -355,8 +357,53 @@
         (s3/ensure-bucket! c bucket :versioned? true)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
+  (invoke! [this _test op]
     (case (:f op)
+      :seed-if-match-marker
+      (try
+        (let [{:keys [etag version-id sha256]}
+              (s3/put-object! conn bucket marker-fixture-key "retained object")
+              marker (s3/delete-object! conn bucket marker-fixture-key)
+              marker-id (:version-id marker)]
+          (if (and (:delete-marker? marker)
+                   (not (some str/blank? [etag version-id marker-id]))
+                   (not= "null" version-id)
+                   (not= version-id marker-id))
+            (do
+              (swap! recorded assoc :if-match-marker
+                     {:etag etag :version-id version-id :sha256 sha256 :marker-id marker-id})
+              (assoc op :type :ok))
+            (assoc op :type :fail :error :invalid-marker-fixture)))
+        (catch Exception e
+          (handle-read-err op e)))
+
+      :verify-if-match-marker
+      (let [op (assoc op :node (:node this))]
+        (if-let [{:keys [etag version-id sha256 marker-id]} (:if-match-marker @recorded)]
+          (try
+            (let [reply (try
+                          (s3/put-object! conn bucket marker-fixture-key "unexpected replacement"
+                                          :if-match (str "\"" etag "\""))
+                          {:status 200}
+                          (catch Exception e
+                            (select-keys (s3/classify-exception e) [:status :code])))
+                  {:keys [versions delete-markers]}
+                  (s3/list-versions! conn bucket :prefix marker-fixture-key)
+                  retained (s3/get-object! conn bucket marker-fixture-key :version-id version-id)
+                  evidence {:reply reply
+                            :versions (mapv (juxt :version-id :latest?) versions)
+                            :markers (mapv (juxt :version-id :latest?) delete-markers)
+                            :sha256 (:sha256 retained)}]
+              (if (and (= {:status 404 :code "NoSuchKey"} reply)
+                       (= [[version-id false]] (:versions evidence))
+                       (= [[marker-id true]] (:markers evidence))
+                       (= sha256 (:sha256 evidence)))
+                (assoc op :type :ok :value evidence)
+                (assoc op :type :fail :error evidence)))
+            (catch Exception e
+              (handle-read-err op e)))
+          (assoc op :type :fail :error :missing-marker-fixture)))
+
       :put-version
       (let [{:keys [key body]} (:value op)]
         (try
@@ -456,15 +503,19 @@
                          {:type :invoke :f :delete-version
                           :value {:key (:key sample) :version-id (:version-id sample)}}))]
     {:client (VersionedClient. nil (:bucket opts) recorded)
+     :warmup-generator (gen/once {:type :invoke :f :seed-if-match-marker})
      :generator (gen/mix [put-gen put-gen put-gen get-gen del-gen hard-del-gen])
-     :final-generator (concat [(gen/each-node (gen/once {:type :invoke :f :final-list-versions}))]
+     :final-generator (concat [(gen/each-node (gen/once {:type :invoke :f :final-list-versions}))
+                               (gen/each-node (gen/once {:type :invoke :f :verify-if-match-marker}))]
                               (map (fn [i]
                                      (gen/each-node
                                       (gen/once {:type :invoke
                                                  :f :final-get-current
                                                  :value {:key (str "ver-" i)}})))
                                    (range key-count)))
-     :checker (rcheck/versioned-checker)}))
+     :checker (checker/compose
+               {:versioned (rcheck/versioned-checker)
+                :if-match-marker (rcheck/if-match-marker-checker)})}))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Multipart Upload Atomicity, Explicit Abort & Out-of-Order Parts Workload
