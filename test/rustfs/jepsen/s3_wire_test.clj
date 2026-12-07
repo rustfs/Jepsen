@@ -283,6 +283,7 @@
         (is (every? #(and (= "historical-1" (:version-id %)) (= "aws:kms" (:encryption %)) (= "key-1" (:kms-key-id %))) [p g r]))
         (is (= ["versionId=historical-1" "versionId=historical-1"] (mapv :query [get range-get])))
         (is (= ["bytes=1-2"] (get-in range-get [:headers "range"])))
+        (is (= 2 (:content-length r) (:length r)))
         (is (= [(s3/sha256-hex "abcd") (s3/sha256-hex "bc") 206 "bytes 1-2/4"]
                [(:sha256 g) (:sha256 r) (:status r) (:content-range r)]))))))
 

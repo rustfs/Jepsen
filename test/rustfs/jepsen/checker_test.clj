@@ -9,7 +9,8 @@
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.workloads :as workloads])
-  (:import [software.amazon.awssdk.services.s3.model NoSuchKeyException]))
+  (:import [java.util Arrays]
+           [software.amazon.awssdk.services.s3.model NoSuchKeyException]))
 
 (defn- mk-history
   [ops]
@@ -56,6 +57,50 @@
           (is (false? (check seed n1 (probe "n2" 2)))))
         (with-redefs [s3/get-object! (constantly {:sha256 "corrupt"})]
           (is (false? (check seed n1 (probe "n2" 2)))))))))
+
+(deftest large-range-versions-probe
+  (let [base (workloads/->VersionedClient :client "test" (atom {}))
+        chk (rcheck/large-range-versions-checker)
+        test {:nodes ["n1" "n2"] :faults #{:kill}}
+        versions (atom {})
+        calls (atom [])
+        corrupt (atom {})
+        check (fn [ops] (:valid? (checker/check chk test (mk-history ops) {})))
+        read-range (fn [_ _ _ start end & {:keys [version-id]}]
+                     (swap! calls conj version-id)
+                     (is (= [1048575 5242878] [start end]))
+                     (let [payload (get @versions version-id)
+                           slice (Arrays/copyOfRange ^bytes payload (int start) (int (inc end)))]
+                       (merge {:version-id version-id :status 206 :length (alength slice) :content-length 4194304
+                               :content-range "bytes 1048575-5242878/6291456" :sha256 (s3/sha256-hex slice)}
+                              @corrupt)))]
+    (with-redefs [s3/put-object! (fn [_ _ _ payload]
+                                   (let [version-id (str "v" (inc (count @versions)))]
+                                     (swap! versions assoc version-id payload)
+                                     {:version-id version-id}))
+                  s3/get-object-range! read-range]
+      (let [seed (assoc (client/invoke! base test {:f :seed-large-range-versions}) :process 0)
+            ready {:process :nemesis :f :wait-cluster-ready :type :info :value :all-nodes-ready}
+            probe (fn [node process]
+                    (assoc (client/invoke! (assoc base :node node) test {:f :verify-large-range-versions})
+                           :process process))
+            n1 (probe "n1" 1)
+            n2 (probe "n2" 2)
+            invocation (assoc n2 :type :invoke)]
+        (is (= :ok (:type seed)))
+        (is (= ["v1" "v2" "v1" "v2" "v1" "v2" "v1" "v2"] @calls))
+        (is (not= (get-in seed [:value 0 :sha256]) (get-in seed [:value 1 :sha256])))
+        (is (true? (check [seed ready n1 n2])))
+        (is (= :unknown (check [seed n1 n2])))
+        (is (= :unknown (check [seed ready n1])))
+        (is (= :unknown (check [seed invocation ready n1 n2])))
+        (doseq [unexpected [{:status 200} {:content-range "bytes 0-4194303/6291456"}
+                            {:content-length 6291456} {:length 4194303} {:sha256 "wrong"}
+                            {:version-id "different-version"}]]
+          (reset! corrupt unexpected)
+          (let [failure (probe "n2" 2)]
+            (is (= :fail (:type failure)))
+            (is (false? (check [seed ready n1 failure])))))))))
 
 (deftest nemesis-exception-makes-the-fault-campaign-inconclusive
   (let [chk (rcheck/nemesis-exceptions-checker)

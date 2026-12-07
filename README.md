@@ -14,6 +14,8 @@
 | `multipart` | Custom atomicity checker | `CreateMultipartUpload`, out-of-order `UploadPart` (≥5 MiB), `CompleteMultipartUpload`, explicit `AbortMultipartUpload`, concurrent `GetObject` | All-or-nothing visibility, real-time freshness, exact cross-node post-heal SHA-256, and a setup probe for declared part checksum rejection and retry |
 | `list` | Custom convergence checker | Concurrent `PutObject` (overwrites & nested prefixes), `DeleteObject`, mid-run & cross-node post-heal `ListObjectsV2` | Every committed live key present, zero resurrected/phantom/duplicate keys, full cross-node listing convergence |
 
+The `versioned` workload also seeds two plain versions before faults and repeats an unaligned 4 MiB range read of each version on every recovered endpoint. It checks HTTP 206, the exact `Content-Range` and `Content-Length`, version IDs, and body digests. For a single-disk run, use `--topology 1x1 --rustfs-env RUSTFS_VOLUMES=/var/lib/rustfs/data1`. See [RustFS #10059](https://github.com/rustfs/rustfs/issues/10059) for the separate Linux allocator performance workload.
+
 Three additional workloads exercise versioned SSE-KMS reads, encrypted ILM transition retries and OIDC key rotation. Select them individually with `--workload` or together with `--suite identity-encryption`. See [encrypted version and tier histories](docs/encrypted-history.md) and [OIDC rotation](docs/oidc-rotation.md).
 
 Plus 6 dedicated distributed storage-engine chaos workloads (`--suite storage`):
