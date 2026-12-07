@@ -703,6 +703,7 @@
      :length (alength raw)
      :etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
+     :content-length (.contentLength resp)
      :content-range (.contentRange resp)
      :status (.statusCode (.sdkHttpResponse resp))
      :encryption (.serverSideEncryptionAsString resp)

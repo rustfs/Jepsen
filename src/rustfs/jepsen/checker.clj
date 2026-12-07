@@ -552,6 +552,33 @@
          :verified-nodes verified
          :failures failures}))))
 
+(defn large-range-versions-checker
+  "Requires exact reads of both acknowledged version ranges on every recovered endpoint."
+  []
+  (reify checker/Checker
+    (check [_ test history _opts]
+      (let [probes (filter #(#{:seed-large-range-versions :verify-large-range-versions} (:f %)) history)
+            failures (->> probes (filter #(= :fail (:type %)))
+                          (mapv #(select-keys % [:f :node :error])))
+            seed (first (filter #(and (= :seed-large-range-versions (:f %)) (= :ok (:type %))) probes))
+            recovery (when seed
+                       (if (empty? (:faults test))
+                         seed
+                         (last (filter #(and (= :nemesis (:process %)) (= :info (:type %))
+                                             (= :wait-cluster-ready (:f %)) (= :all-nodes-ready (:value %))
+                                             (nil? (:exception %)) (< (:index seed) (:index %)))
+                                       history))))
+            verified (when recovery
+                       (into #{} (comp (filter #(< (:index recovery) (:start %))) (map :node))
+                             (paired-ok-ops history #{:verify-large-range-versions})))
+            nodes (set (:nodes test))]
+        {:valid? (cond
+                   (seq failures) false
+                   (and (seq nodes) (= nodes verified)) true
+                   :else :unknown)
+         :verified-nodes verified
+         :failures failures}))))
+
 (defn conditional-write-checker
   "Fails the run when a conditional write is rejected as NotImplemented.
 

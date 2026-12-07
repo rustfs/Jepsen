@@ -346,6 +346,10 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private marker-fixture-key "conditional-put-marker")
+(def ^:private range-fixture-key "large-versioned-range")
+(def ^:private range-fixture-size (* 6 1024 1024))
+(def ^:private range-start (dec (* 1024 1024)))
+(def ^:private range-length (* 4 1024 1024))
 
 (defrecord VersionedClient [conn bucket recorded]
   client/Client
@@ -404,6 +408,44 @@
             (catch Exception e
               (handle-read-err op e)))
           (assoc op :type :fail :error :missing-marker-fixture)))
+
+      :seed-large-range-versions
+      (try
+        (let [versions (mapv (fn [seed]
+                               (let [payload (s3/deterministic-payload-bytes seed range-fixture-size)
+                                     end (+ range-start range-length)
+                                     slice (java.util.Arrays/copyOfRange payload (int range-start) (int end))
+                                     {:keys [version-id]} (s3/put-object! conn bucket range-fixture-key payload)]
+                                 {:version-id version-id :sha256 (s3/sha256-hex slice)}))
+                             [1 2])
+              ids (map :version-id versions)]
+          (if (and (every? #(and (not (str/blank? %)) (not= "null" %)) ids)
+                   (= 2 (count (set ids))))
+            (do (swap! recorded assoc :large-range-versions versions)
+                (assoc op :type :ok :value versions))
+            (assoc op :type :fail :error :invalid-large-range-versions)))
+        (catch Exception e
+          (handle-read-err op e)))
+
+      :verify-large-range-versions
+      (let [op (assoc op :node (:node this))
+            end (dec (+ range-start range-length))]
+        (if-let [versions (:large-range-versions @recorded)]
+          (try
+            (let [errors (vec
+                          (for [{:keys [version-id] :as version} (concat versions versions)
+                                :let [expected (assoc version :status 206 :length range-length :content-length range-length
+                                                      :content-range (format "bytes %d-%d/%d" range-start end range-fixture-size))
+                                      actual (s3/get-object-range! conn bucket range-fixture-key range-start end :version-id version-id)
+                                      observed (select-keys actual (keys expected))]
+                                :when (not= expected observed)]
+                            {:expected expected :observed observed}))]
+              (if (seq errors)
+                (assoc op :type :fail :error errors)
+                (assoc op :type :ok)))
+            (catch Exception e
+              (handle-read-err op e)))
+          (assoc op :type :fail :error :missing-large-range-versions)))
 
       :put-version
       (let [{:keys [key body]} (:value op)]
@@ -504,10 +546,12 @@
                          {:type :invoke :f :delete-version
                           :value {:key (:key sample) :version-id (:version-id sample)}}))]
     {:client (VersionedClient. nil (:bucket opts) recorded)
-     :warmup-generator (gen/once {:type :invoke :f :seed-if-match-marker})
+     :warmup-generator (gen/phases (gen/once {:type :invoke :f :seed-if-match-marker})
+                                   (gen/once {:type :invoke :f :seed-large-range-versions}))
      :generator (gen/mix [put-gen put-gen put-gen get-gen del-gen hard-del-gen])
      :final-generator (concat [(gen/each-node (gen/once {:type :invoke :f :final-list-versions}))
-                               (gen/each-node (gen/once {:type :invoke :f :verify-if-match-marker}))]
+                               (gen/each-node (gen/once {:type :invoke :f :verify-if-match-marker}))
+                               (gen/each-node (gen/once {:type :invoke :f :verify-large-range-versions}))]
                               (map (fn [i]
                                      (gen/each-node
                                       (gen/once {:type :invoke
@@ -516,6 +560,7 @@
                                    (range key-count)))
      :checker (checker/compose
                {:versioned (rcheck/versioned-checker)
+                :large-range-versions (rcheck/large-range-versions-checker)
                 :if-match-marker (rcheck/if-match-marker-checker)})}))
 
 ;; ---------------------------------------------------------------------------
