@@ -46,6 +46,13 @@
 (defn- format-digest! []
   (first (str/split (c/exec :sha256sum (str guarded-dir "/.rustfs.sys/format.json")) #"\s+")))
 
+(defn- fallback-entries! []
+  ;; NUL separators preserve whitespace and newlines in Linux filenames.
+  (let [paths (c/exec :find guarded-dir :-mindepth 1 :-maxdepth 1 :-print0)]
+    (if (empty? paths)
+      []
+      (str/split paths #"\x00"))))
+
 (defn- restart! [test node phase]
   (let [evidence
         (get (c/on-nodes
@@ -64,18 +71,18 @@
                              ;; The fallback must be writable and empty for the fault to test startup.
                              (c/exec :chown rdb/daemon-user guarded-dir)
                              (c/sudo rdb/daemon-user (c/exec :test :-w guarded-dir))
-                             (when-not (str/blank? (c/exec :ls :-A guarded-dir))
+                             (when-not (empty? (fallback-entries!))
                                (throw (ex-info "The drive fallback is not initially empty." {:node node})))
                              {:format-sha sha}))
 
                          :reattach-restart
                          (do
                            (require-mount-source! guarded-dir "")
-                           (let [entries (c/exec :ls :-A guarded-dir)]
+                           (let [entries (fallback-entries!)]
                              (c/exec :mount :--bind backing-dir guarded-dir)
                              (require-mount-source! guarded-dir fixture-source)
                              {:format-sha (format-digest!)
-                              :fallback-entries (str/split-lines entries)})))]
+                              :fallback-entries entries})))]
                    (rdb/start-node! test node)
                    result))))
              node)]

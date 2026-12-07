@@ -1,10 +1,17 @@
 (ns rustfs.jepsen.unmounted-drive-test
   (:require [clojure.test :refer [deftest is]]
             [jepsen.checker :as checker]
+            [jepsen.control :as c]
             [jepsen.generator.test :as gtest]
             [jepsen.store :as store]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.unmounted-drive :as unmounted-drive]))
+
+(deftest fallback-listing-distinguishes-an-empty-directory-from-odd-names
+  (with-redefs [c/exec (constantly "")]
+    (is (= [] (#'unmounted-drive/fallback-entries!))))
+  (with-redefs [c/exec (constantly "/data/ \u0000/data/line\nbreak\u0000")]
+    (is (= ["/data/ " "/data/line\nbreak"] (#'unmounted-drive/fallback-entries!)))))
 
 (deftest requires-all-degraded-and-recovered-observations
   (let [opts {:workload :unmounted-drive-restart :topology :3x2 :pools 1 :faults #{}

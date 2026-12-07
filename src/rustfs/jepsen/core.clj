@@ -293,6 +293,10 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
 
+   [nil "--ready-timeout-sec SEC" "Override the S3 readiness deadline for this run (default 60 seconds)."
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
    [nil "--request-timeout-ms MS" "Per-request S3 HTTP/socket timeout in milliseconds."
     :default 5000
     :parse-fn #(Long/parseLong %)

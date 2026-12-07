@@ -69,7 +69,7 @@ Run the explicit `unmounted-drive-restart` workload on a dedicated Linux `3x2` f
 
 ```sh
 lein run test --workload unmounted-drive-restart --topology 3x2 --pools 1 \
-  --faults none --local-binary /path/to/rustfs --username jepsen
+  --faults none --local-binary /path/to/rustfs --username jepsen --ready-timeout-sec 160
 ```
 
-The test starts with both drives mounted on each node, then restarts one node with `data1` unmounted and its writable backing directory visible. It checks acknowledged object bytes through that node and a peer, confirms that the fallback directory is still empty, and restores the original mount. After the second restart, every node must return both acknowledged payloads and the original drive format must match.
+The 160-second readiness budget lets the affected node complete the 120-second RustFS peer-readmission window. The test starts with both drives mounted on each node, then restarts one node with `data1` unmounted and its writable backing directory visible. It checks acknowledged object bytes through that node and a peer, confirms that the fallback directory is still empty, and restores the original mount. After the second restart, every node must return both acknowledged payloads and the original drive format must match.
