@@ -32,6 +32,7 @@
             AbortMultipartUploadRequest
             BucketLifecycleConfiguration
             BucketVersioningStatus
+            CommonPrefix
             CompleteMultipartUploadRequest
             CompletedMultipartUpload
             CompletedPart
@@ -69,6 +70,7 @@
             ListBucketsRequest
             ListMultipartUploadsRequest
             ListObjectVersionsRequest
+            ListObjectsRequest
             ListObjectsV2Request
             ListPartsRequest
             MetadataDirective
@@ -102,6 +104,7 @@
             S3Error
             S3Exception
             S3KeyFilter
+            S3Object
             SourceSelectionCriteria
             Tag
             Tagging
@@ -450,6 +453,22 @@
                             {:bucket bucket :prefix prefix :listed (count acc')})))
           (recur next-token (conj seen-tokens next-token) acc'))
         acc'))))
+
+(defn list-objects-v1!
+  "Execute a single S3 ListObjects (V1) page request on `bucket` with optional
+  `:prefix`, `:delimiter`, `:marker`, and `:max-keys`."
+  [^S3Client client bucket & {:keys [prefix delimiter marker max-keys]}]
+  (let [b (-> (ListObjectsRequest/builder)
+              (.bucket bucket))
+        _ (when (some? prefix) (.prefix b ^String prefix))
+        _ (when (some? delimiter) (.delimiter b ^String delimiter))
+        _ (when (some? marker) (.marker b ^String marker))
+        _ (when (some? max-keys) (.maxKeys b (int max-keys)))
+        resp (.listObjects client (.build b))]
+    {:keys (mapv (fn [^S3Object obj] (.key obj)) (.contents resp))
+     :common-prefixes (mapv (fn [^CommonPrefix cp] (.prefix cp)) (.commonPrefixes resp))
+     :truncated? (boolean (.isTruncated resp))
+     :next-marker (.nextMarker resp)}))
 
 (defn- version-entry
   [v]
