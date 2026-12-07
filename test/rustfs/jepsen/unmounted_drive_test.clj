@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [jepsen.checker :as checker]
             [jepsen.generator.test :as gtest]
+            [jepsen.store :as store]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.unmounted-drive :as unmounted-drive]))
 
@@ -23,6 +24,8 @@
                                   %)
                                events))
         check #(checker/check (:checker workload) test % {})]
+    (is (some? (:workload-db-fixture test)))
+    (is (not (contains? (store/serializable-test test) :workload-db-fixture)))
     (is (= 12 (count (gtest/invocations events))))
     (is (true? (:valid? (check events))))
     (is (false? (:valid? (check []))))

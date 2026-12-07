@@ -385,7 +385,8 @@
                                :timeline (timeline/html)
                                :workload (:checker workload)})
                     :generator full-gen}
-             (:db-fixture workload) (assoc :workload-db-fixture (:db-fixture workload))
+             (:db-fixture workload) (-> (assoc :workload-db-fixture (:db-fixture workload))
+                                       (update :nonserializable-keys (fnil conj #{}) :workload-db-fixture))
              (:db-env workload) (assoc :workload-db-env (:db-env workload))
              (:silent-bitrot-buckets workload) (assoc :silent-bitrot-buckets (:silent-bitrot-buckets workload))))))
 
