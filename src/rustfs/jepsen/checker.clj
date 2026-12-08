@@ -1365,10 +1365,17 @@
             restored (witness cut (partial started cut-node))
             survivors (disj (set (:nodes test)) victim)
             readers (disj (set (:nodes test)) cut-node)
+            outage-events (when (and outage rejoin) (subvec events (inc outage) rejoin))
+            canaries (filter #(and (= :read (:f %)) (= :outage-canary (:admission-phase %))
+                                   (survivors (:coordinator %))
+                                   (#{:ok :info :fail} (:type %)))
+                             outage-events)
+            canary-acks (into #{} (map :coordinator) canaries)
+            bad-canaries (remove #(and (= :ok (:type %)) (= :intact (:value %))) canaries)
             writes (filter #(and (= :write (:f %)) (= :outage (:admission-phase %))
                                  (survivors (:coordinator %))
                                  (#{:ok :info :fail} (:type %)))
-                           (when (and outage rejoin) (subvec events (inc outage) rejoin)))
+                           outage-events)
             acked (into #{} (comp (filter #(= :ok (:type %))) (map :coordinator)) writes)
             failed (remove #(= :ok (:type %)) writes)
             unavailable (filter #(and (vector? (:error %)) (= 503 (nth (:error %) 1 nil))) writes)
@@ -1381,8 +1388,9 @@
             observed (when (and drained cut) (read-values :rejoined drained cut))
             reduced (when (and cut restored) (read-values :reduced-quorum cut restored))]
         {:valid? (cond
-                   (seq failed) false
-                   (not (and outage rejoin ready drained cut restored (<= 2 (count acked)))) :unknown
+                   (or (seq failed) (seq bad-canaries)) false
+                   (not (and outage rejoin ready drained cut restored
+                             (= survivors canary-acks) (<= 2 (count acked)))) :unknown
                    (or (not= (set (:nodes test)) (set (keys observed)))
                        (not= readers (set (keys reduced)))
                        (not= 1 (count (set (concat (vals observed) (vals reduced)))))
@@ -1393,6 +1401,8 @@
          :reduced-quorum-observed? (boolean (and cut restored))
          :successful-coordinators acked
          :survivor-put-errors (count failed)
+         :outage-canary-coordinators canary-acks
+         :outage-canary-failures (count bad-canaries)
          :survivor-503s (count unavailable)
          :post-rejoin-values observed
          :reduced-quorum-values reduced}))))

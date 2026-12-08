@@ -227,6 +227,7 @@
     (throw (ex-info "Use --topology 4x4 --pools 1 --faults kill --concurrency >=4 and --request-timeout-ms >=15000."
                     (select-keys opts [:topology :pools :faults :concurrency :request-timeout-ms]))))
   (let [key "degraded-put-register"
+        canary-key "degraded-put-canary"
         victim (last (:nodes opts))
         survivor (first (:nodes opts))
         write-op {:type :invoke :f :write :register-key key :admission-phase :outage}
@@ -239,11 +240,14 @@
      (fn [test _nemesis recovery]
        (gen/phases
         (gen/clients (gen/once {:type :invoke :f :write :register-key key :value 0}))
+        (gen/clients (gen/once {:type :invoke :f :write :register-key canary-key :value :intact}))
         (gen/nemesis (gen/once {:type :info :f :kill :value [victim]}))
         (gen/clients
          (gen/time-limit (:time-limit test)
                          (gen/stagger (/ 1.0 (:rate test))
                                       (->RegisterGenerator (repeat write-op) 0 {}))))
+        (gen/clients (gen/each-node (gen/once {:type :invoke :f :read :register-key canary-key
+                                              :admission-phase :outage-canary})))
         recovery
         (gen/clients (gen/once {:type :invoke :f :await-mrf-drain :register-key key}))
         (read-phase :rejoined)

@@ -515,15 +515,23 @@
                           started ready drained]
                          (map #(assoc read :coordinator %) ["n1" "n2" "n3" "n4"]))
         after-cut (mapv #(assoc reduced :coordinator %) ["n2" "n3" "n4"])
-        history (into (conj before-cut cut) (conj after-cut restore))]
+        raw-history (into (conj before-cut cut) (conj after-cut restore))
+        canaries (mapv (fn [node] {:type :ok :f :read :admission-phase :outage-canary
+                                   :coordinator node :value :intact}) ["n1" "n2" "n3"])
+        with-canaries (fn [events]
+                        (vec (concat (take 1 events) canaries (drop 1 events))))
+        history (with-canaries raw-history)]
     (is (true? (check history)))
+    (is (= :unknown (check raw-history)) "the outage needs a GET witness from every survivor")
+    (is (false? (check (assoc-in history [1 :value] nil))) "the pre-existing key must be readable at quorum")
+    (is (false? (check (assoc-in history [1 :type] :fail))) "a survivor read error fails the run")
     (is (= :unknown (check before-cut)) "reads with twelve original shards do not prove rejoin")
     (is (= :unknown (check (subvec history 1))))
-    (is (= :unknown (check (assoc-in history [3 :value "n4"] :inactive-pool-node))))
-    (is (= :unknown (check (assoc-in history [2 :coordinator] "n4"))))
-    (is (false? (check (assoc-in history [13 :type] :fail))) "returned node must read with one survivor stopped")
-    (is (false? (check (assoc-in history [13 :value] 1))))
-    (is (false? (check (into (conj before-cut cut restore) after-cut))) "reads after restore do not count")
+    (is (= :unknown (check (assoc-in history [6 :value "n4"] :inactive-pool-node))))
+    (is (= :unknown (check (assoc-in history [5 :coordinator] "n4"))))
+    (is (false? (check (assoc-in history [16 :type] :fail))) "returned node must read with one survivor stopped")
+    (is (false? (check (assoc-in history [16 :value] 1))))
+    (is (false? (check (with-canaries (into (conj before-cut cut restore) after-cut)))) "reads after restore do not count")
     (is (false? (check (vec (concat [outage (assoc put :type :info :coordinator "n2"
                                                      :error [:unavailable 503 "SlowDown"])]
                                   (subvec history 1))))))))
