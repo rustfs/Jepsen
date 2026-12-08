@@ -11,6 +11,7 @@
     9. worm-adversarial-chaos-checker
    10. fresh-cluster-mrf-no-legacy-storm-checker (#9810, #9790)
    11. bulk-delete-windowed-s3c1307-checker  (#9707, #9893, #9892-B4)
+   12. delete-legacy-ambiguous-mrf-checker   (#9669)
 
   Every checker fails closed (`:valid? false`) on any observed invariant
   violation and returns `:valid? :unknown` (never a vacuous `true`) whenever
@@ -1285,4 +1286,198 @@
          :worm-probes (count worm-ops)
          :verified-endpoints (count verifies)
          :top-locks-checked? locks-checked?
+         :errors errors}))))
+
+;; ---------------------------------------------------------------------------
+;; 12. Delete Legacy Ambiguous MRF Blocking & Recheck Convergence Checker (#9669)
+;; ---------------------------------------------------------------------------
+
+(defn- non-blank-str?
+  [v]
+  (and (some? v) (not (str/blank? (str v)))))
+
+(defn- field-val
+  [m & ks]
+  (some (fn [k]
+          (when (and (map? m) (contains? m k))
+            (get m k)))
+        ks))
+
+(defn- responsibility-identity-complete?
+  [r]
+  (let [bucket (field-val r :bucket "bucket")
+        object (field-val r :object "object")
+        incarnation (field-val r :incarnation :bucket-incarnation-id "bucketIncarnationId" "incarnation")
+        pool-idx (field-val r :pool-index "poolIndex" "pool_index")
+        set-idx (field-val r :set-index "setIndex" "set_index")]
+    (and (non-blank-str? bucket)
+         (non-blank-str? object)
+         (non-blank-str? incarnation)
+         (some? pool-idx)
+         (some? set-idx))))
+
+(defn delete-legacy-ambiguous-mrf-checker
+  "Verifies `#9669` invariants when a finished delete transaction (`TxA`
+  `CommitFinished`, 0/N `xl.meta`) coexists with a separate unjournaled legacy
+  backup (`TxB` `LegacyAmbiguous`, `xl.meta.bkp` on 1/N drives):
+    1. Both the ambiguous `xl.meta.bkp` backup and `TxA` receipts are preserved.
+    2. Durable MRF partial-write responsibilities park in
+       `status=\"blocked_delete_legacy_ambiguous\"`, appear in the MRF
+       responsibility listing with full identity (bucket, object, incarnation,
+       pool, set), reject risk acceptance, and stop re-dispatching repeated
+       failing tasks (`failed_tasks <= 1`).
+    3. Incarnation-fenced & MRF object heal emit keyed `heal_storage_repair_op`
+       (`result=\"failed\"`) and scheduler emits
+       `state=\"blocked_delete_legacy_ambiguous\"` with bucket/object/version_id,
+       deduplicating repeats.
+    4. After operator residue resolution and `recheck`, the parked
+       responsibility converges and clears."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [observes (ok-ops history :legacy-ambiguous-mrf-observe)
+            risk-attempts (completed-ops history :legacy-ambiguous-accept-risk)
+            rechecks (completed-ops history :legacy-ambiguous-recheck)
+            admin-unavail? (boolean (some #(true? (get-in % [:value :admin-unavailable?])) observes))
+            obs-errors
+            (for [op observes
+                  :let [{:keys [bucket object version-id backup-preserved?
+                                tx-a-receipts-preserved? responsibilities
+                                heal-repair-ops scheduler-events] :as v} (:value op)
+                        failed-tasks (field-val v :failed-tasks :failed_tasks)
+                        matching-resps (filter (fn [r]
+                                                 (and (= bucket (field-val r :bucket "bucket"))
+                                                      (= object (field-val r :object "object"))))
+                                               (or responsibilities []))
+                        unkeyed-repairs (filter (fn [r]
+                                                  (or (not (non-blank-str? (field-val r :bucket "bucket")))
+                                                      (not (non-blank-str? (field-val r :object "object")))))
+                                                (or heal-repair-ops []))
+                        matching-repairs (filter (fn [r]
+                                                   (and (= bucket (field-val r :bucket "bucket"))
+                                                        (= object (field-val r :object "object"))
+                                                        (or (nil? version-id)
+                                                            (= version-id (field-val r :version-id :version_id "versionId" "version_id")))
+                                                        (= "failed" (field-val r :result "result"))))
+                                                 (or heal-repair-ops []))
+                        matching-sched (filter (fn [e]
+                                                 (and (= bucket (field-val e :bucket "bucket"))
+                                                      (= object (field-val e :object "object"))
+                                                      (= "blocked_delete_legacy_ambiguous"
+                                                         (field-val e :state :status "state" "status"))))
+                                               (or scheduler-events []))]
+                  err (concat
+                       (when (false? backup-preserved?)
+                         [{:type :legacy-ambiguous-backup-deleted-prematurely
+                           :bucket bucket :object object :index (:index op)}])
+
+                       (when (false? tx-a-receipts-preserved?)
+                         [{:type :tx-a-delete-receipts-lost
+                           :bucket bucket :object object :index (:index op)}])
+
+                       (when (and (some? responsibilities) (empty? matching-resps))
+                         [{:type :blocked-delete-legacy-ambiguous-responsibility-missing
+                           :bucket bucket :object object :index (:index op)}])
+
+                       (for [r matching-resps
+                             :let [st (field-val r :status :state "status" "state")]
+                             :when (not= "blocked_delete_legacy_ambiguous" st)]
+                         {:type :mrf-responsibility-not-parked
+                          :bucket bucket :object object :status st :index (:index op)})
+
+                       (for [r matching-resps
+                             :when (not (responsibility-identity-complete? r))]
+                         {:type :mrf-responsibility-missing-identity
+                          :bucket bucket :object object :responsibility r :index (:index op)})
+
+                       (when (and (number? failed-tasks) (> (long failed-tasks) 1))
+                         [{:type :mrf-unbounded-task-readmission
+                           :bucket bucket :object object
+                           :failed-tasks failed-tasks :max-allowed 1 :index (:index op)}])
+
+                       (for [r unkeyed-repairs]
+                         {:type :unkeyed-heal-storage-repair-op
+                          :repair r :index (:index op)})
+
+                       (when (and (some? heal-repair-ops) (empty? matching-repairs))
+                         [{:type :missing-keyed-heal-storage-repair-op
+                           :bucket bucket :object object :index (:index op)}])
+
+                       (when (> (count matching-repairs) 1)
+                         [{:type :duplicate-heal-storage-repair-op
+                           :bucket bucket :object object
+                           :count (count matching-repairs) :index (:index op)}])
+
+                       (when (and (some? scheduler-events) (empty? matching-sched))
+                         [{:type :missing-scheduler-blocked-state-event
+                           :bucket bucket :object object :index (:index op)}])
+
+                       (when (> (count matching-sched) 1)
+                         [{:type :duplicate-scheduler-blocked-state-event
+                           :bucket bucket :object object
+                           :count (count matching-sched) :index (:index op)}])
+
+                       (for [e matching-sched
+                             :let [vid (field-val e :version-id :version_id "versionId" "version_id")]
+                             :when (or (not (non-blank-str? (field-val e :bucket "bucket")))
+                                       (not (non-blank-str? (field-val e :object "object")))
+                                       (not (non-blank-str? vid)))]
+                         {:type :scheduler-event-missing-identity
+                          :event e :index (:index op)}))]
+                  err)
+
+            risk-errors
+            (for [op risk-attempts
+                  :let [v (:value op)]
+                  :when (and (= :ok (:type op))
+                             (not (false? (:accepted? v))))]
+              {:type :blocked-delete-legacy-ambiguous-risk-accepted
+               :bucket (:bucket v) :object (:object v) :index (:index op)})
+
+            recheck-errors
+            (for [op rechecks
+                  :let [{:keys [residue-resolved? recheck-ok?
+                                responsibility-cleared? responsibilities-after]} (:value op)]
+                  err (cond-> []
+                        (or (not= :ok (:type op)) (false? recheck-ok?))
+                        (conj {:type :legacy-ambiguous-recheck-failed
+                               :index (:index op) :error (:error op)})
+
+                        (and (true? residue-resolved?)
+                             (or (false? responsibility-cleared?)
+                                 (seq responsibilities-after)))
+                        (conj {:type :mrf-responsibility-not-cleared-after-recheck
+                               :remaining responsibilities-after :index (:index op)}))]
+              err)
+
+            complete-obs? (boolean
+                           (and (seq observes)
+                                (every? (fn [op]
+                                          (let [v (:value op)]
+                                            (and (non-blank-str? (:bucket v))
+                                                 (non-blank-str? (:object v))
+                                                 (boolean? (:backup-preserved? v))
+                                                 (boolean? (:tx-a-receipts-preserved? v))
+                                                 (some? (:responsibilities v))
+                                                 (number? (field-val v :failed-tasks :failed_tasks))
+                                                 (some? (:heal-repair-ops v))
+                                                 (some? (:scheduler-events v)))))
+                                        observes)))
+            complete-recheck? (boolean
+                               (and (seq rechecks)
+                                    (some #(and (= :ok (:type %))
+                                                (true? (get-in % [:value :residue-resolved?]))
+                                                (boolean? (get-in % [:value :responsibility-cleared?])))
+                                          rechecks)))
+            errors (vec (concat obs-errors risk-errors recheck-errors))]
+        {:valid? (cond
+                   (seq errors) false
+                   (or admin-unavail?
+                       (not complete-obs?)
+                       (empty? risk-attempts)
+                       (not complete-recheck?)) :unknown
+                   :else true)
+         :observe-ops (count observes)
+         :risk-acceptance-attempts (count risk-attempts)
+         :recheck-ops (count rechecks)
          :errors errors}))))

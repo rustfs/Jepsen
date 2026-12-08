@@ -95,6 +95,12 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 
 For the #9811 restart case on provisioned hostname-based nodes, run `lein run test --topology 4x4 --workload slow-lock-rpc-h2-chaos --faults crash-all --time-limit 90 --nemesis-interval 20`. The continuous S3 workload exercises the cluster as it comes back. DNS lookups use the deployment resolver.
 
+## Issue-Specific Regression Checkers
+
+| Checker | Upstream Issue | Verified Invariants |
+|---|---|---|
+| `delete-legacy-ambiguous-mrf-checker` | `#9669` | When a finished delete transaction (`TxA` `CommitFinished`, 0/N `xl.meta`) coexists with a separate unjournaled legacy backup (`TxB` `LegacyAmbiguous`, `xl.meta.bkp` on 1/N drives): preserves the ambiguous backup and `TxA` receipts, parks MRF partial-write responsibility in `status="blocked_delete_legacy_ambiguous"` with full identity (bucket, object, incarnation, pool, set), rejects risk acceptance, keeps `failed_tasks <= 1` (no infinite re-admission), emits deduplicated keyed `heal_storage_repair_op` (`result="failed"`) and scheduler `state="blocked_delete_legacy_ambiguous"` (bucket/object/version_id), and clears the responsibility after operator residue resolution and `recheck`. |
+
 ## Live fixtures
 
 | Workload | Required evidence |

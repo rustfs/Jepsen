@@ -1241,3 +1241,98 @@
           (is (= :ok (:type @f1)))
           (is (= :ok (:type @f2)))
           (is (true? @entered-concurrently?)))))))
+
+;; ---------------------------------------------------------------------------
+;; 12. :delete-legacy-ambiguous-mrf (#9669)
+;; ---------------------------------------------------------------------------
+
+(deftest delete-legacy-ambiguous-mrf-checker-test
+  (let [chk (ac/delete-legacy-ambiguous-mrf-checker)
+        resp-entry {:status "blocked_delete_legacy_ambiguous"
+                    :bucket "bkt-9669"
+                    :object "legacy-key"
+                    :version-id "null"
+                    :incarnation "inc-001"
+                    :pool-index 0
+                    :set-index 0}
+        repair-op {:bucket "bkt-9669"
+                   :object "legacy-key"
+                   :version-id "null"
+                   :result "failed"}
+        sched-evt {:state "blocked_delete_legacy_ambiguous"
+                   :bucket "bkt-9669"
+                   :object "legacy-key"
+                   :version-id "null"}
+        good [{:process 0 :type :ok :f :legacy-ambiguous-mrf-observe
+               :value {:bucket "bkt-9669"
+                       :object "legacy-key"
+                       :version-id "null"
+                       :admin-unavailable? false
+                       :backup-preserved? true
+                       :tx-a-receipts-preserved? true
+                       :responsibilities [resp-entry]
+                       :failed-tasks 1
+                       :heal-repair-ops [repair-op]
+                       :scheduler-events [sched-evt]}}
+              {:process 0 :type :fail :f :legacy-ambiguous-accept-risk
+               :value {:bucket "bkt-9669" :object "legacy-key" :accepted? false}}
+              {:process 0 :type :ok :f :legacy-ambiguous-recheck
+               :value {:bucket "bkt-9669"
+                       :object "legacy-key"
+                       :residue-resolved? true
+                       :recheck-ok? true
+                       :responsibility-cleared? true
+                       :responsibilities-after []}}]]
+
+    (testing "PASS on valid blocked_delete_legacy_ambiguous history with bounded tasks, keyed repair, rejected risk, and recheck convergence"
+      (let [res (checker/check chk nil (mk-history good) {})]
+        (is (true? (:valid? res)))
+        (is (empty? (:errors res)))))
+
+    (testing "FAIL-SAFE :unknown when observations, risk acceptance probe, or recheck convergence are missing"
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history []) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (subvec good 0 1)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (subvec good 0 2)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in good [0 :value :admin-unavailable?] true)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (update-in good [0 :value] dissoc :failed-tasks)) {})))))
+
+    (testing "FAIL on unparked active MRF loop (failed_tasks > 1), missing/unkeyed/duplicate repair op, premature backup deletion, and accepted risk"
+      (let [unparked-loop (-> good
+                              (assoc-in [0 :value :responsibilities 0 :status] "active")
+                              (assoc-in [0 :value :failed-tasks] 4))
+            missing-repair (assoc-in good [0 :value :heal-repair-ops] [])
+            unkeyed-repair (assoc-in good [0 :value :heal-repair-ops] [{:result "failed"}])
+            dup-repair (assoc-in good [0 :value :heal-repair-ops] [repair-op repair-op])
+            premature-bkp-del (assoc-in good [0 :value :backup-preserved?] false)
+            lost-txa-receipts (assoc-in good [0 :value :tx-a-receipts-preserved?] false)
+            accepted-risk (assoc good 1 {:process 0 :type :ok :f :legacy-ambiguous-accept-risk
+                                         :value {:bucket "bkt-9669" :object "legacy-key" :accepted? true}})
+            missing-identity (update-in good [0 :value :responsibilities 0] dissoc :incarnation)
+            dup-sched (assoc-in good [0 :value :scheduler-events] [sched-evt sched-evt])
+            not-cleared (assoc-in good [2 :value] {:bucket "bkt-9669"
+                                                   :object "legacy-key"
+                                                   :residue-resolved? true
+                                                   :recheck-ok? true
+                                                   :responsibility-cleared? false
+                                                   :responsibilities-after [resp-entry]})]
+        (let [loop-errs (set (map :type (:errors (checker/check chk nil (mk-history unparked-loop) {}))))]
+          (is (contains? loop-errs :mrf-responsibility-not-parked))
+          (is (contains? loop-errs :mrf-unbounded-task-readmission)))
+        (is (= :missing-keyed-heal-storage-repair-op
+               (-> (checker/check chk nil (mk-history missing-repair) {}) :errors first :type)))
+        (is (some #(= :unkeyed-heal-storage-repair-op (:type %))
+                  (:errors (checker/check chk nil (mk-history unkeyed-repair) {}))))
+        (is (= :duplicate-heal-storage-repair-op
+               (-> (checker/check chk nil (mk-history dup-repair) {}) :errors first :type)))
+        (is (= :legacy-ambiguous-backup-deleted-prematurely
+               (-> (checker/check chk nil (mk-history premature-bkp-del) {}) :errors first :type)))
+        (is (= :tx-a-delete-receipts-lost
+               (-> (checker/check chk nil (mk-history lost-txa-receipts) {}) :errors first :type)))
+        (is (= :blocked-delete-legacy-ambiguous-risk-accepted
+               (-> (checker/check chk nil (mk-history accepted-risk) {}) :errors first :type)))
+        (is (= :mrf-responsibility-missing-identity
+               (-> (checker/check chk nil (mk-history missing-identity) {}) :errors first :type)))
+        (is (= :duplicate-scheduler-blocked-state-event
+               (-> (checker/check chk nil (mk-history dup-sched) {}) :errors first :type)))
+        (is (= :mrf-responsibility-not-cleared-after-recheck
+               (-> (checker/check chk nil (mk-history not-cleared) {}) :errors first :type)))))))
