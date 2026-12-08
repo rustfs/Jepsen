@@ -71,7 +71,16 @@
     (is (= 3 (admin/extract-held-unverified-legacy-count
               {:status 200 :body "{\"snapshot\":{\"responsibilities\":[{\"state\":\"held_unverified_legacy\"},{\"state\":\"discharged\"},{\"reason\":\"held_unverified_legacy\"},{\"classification\":\"held_unverified_legacy\"}]}}"})))
     (is (= 2 (admin/extract-held-unverified-legacy-count
-              {:status 200 :body "{\"nodes\":[{\"reply\":{\"summary\":{\"held_unverified_legacy\":2}}}]}"})))))
+              {:status 200 :body "{\"nodes\":[{\"reply\":{\"summary\":{\"held_unverified_legacy\":2}}}]}"}))))
+  (testing "reads only exact counts from current cluster responses"
+    (let [inventory {"pageComplete" true "nodes" [{"reply" {"snapshot" {"responsibilities"
+                                                                         [{"status" "held_unverified_legacy"}
+                                                                          {"status" "blocked_delete_generation"}]}}}]}]
+      (is (= 1 (admin/extract-held-unverified-legacy-count inventory)))
+      (is (nil? (admin/extract-held-unverified-legacy-count (assoc inventory "nextCursor" "more"))))
+      (is (nil? (admin/extract-held-unverified-legacy-count (assoc inventory "pageComplete" false))))
+      (is (nil? (admin/extract-held-unverified-legacy-count
+                 {"nodes" [{"reply" {"summary" {"heldCount" 2}}}]}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. :rolling-upgrade-rollback
@@ -455,26 +464,111 @@
 ;; 10. :fresh-cluster-mrf-no-legacy-storm
 ;; ---------------------------------------------------------------------------
 
+(deftest fresh-mrf-held-inventory-requires-complete-stable-pages
+  (let [item {"bucket" "mrf-fixture" "object" "deleted" "versionId" nil
+              "responsibilityId" "intent" "status" "held_unverified_legacy"
+              "bucketIncarnationId" "bucket-generation"
+              "sourceBucketIncarnationId" "bucket-generation"
+              "poolIndex" 0 "setIndex" 0}
+        page (fn [cursor topology state items]
+               {"pageComplete" true "topologyFingerprint" topology "nextCursor" cursor
+                "nodes" [{"state" state "nodeId" "owner"
+                          "reply" {"snapshot" {"responsibilities" items}}}]})
+        first-page (page "next" "fleet-a" "ok" [])
+        last-page (page nil "fleet-a" "ok" [item])
+        observe (fn [pages]
+                  (with-redefs [admin/mrf-responsibilities!
+                                (fn [opts] {:status 200 :body (get pages (:cursor opts))})
+                                admin/response-json :body]
+                    (#'aw/held-mrf-snapshot {} "mrf-fixture")))]
+    (is (= {:topology "fleet-a" :records #{{:node "owner" :id "intent"
+                                            :topology "fleet-a" :key "deleted"}}}
+           (observe {nil first-page "next" last-page})))
+    (is (nil? (observe {nil first-page "next" (assoc last-page "topologyFingerprint" "fleet-b")})))
+    (is (nil? (observe {nil first-page "next" first-page})))
+    (is (nil? (observe {nil (page nil "fleet-a" "unavailable" [])})))
+    (is (= #{} (:records (observe {nil (page nil "fleet-a" "ok"
+                                              [(assoc item "sourceBucketIncarnationId" nil)])}))))))
+
+(deftest fresh-mrf-owner-must-confirm-exact-responsibility
+  (let [witness {:node "owner" :id "original" :topology "fleet"}
+        row {"contractVersion" 1 "responsibility" nil}
+        response (fn [owner observation]
+                   {"pageComplete" true "topologyFingerprint" "fleet"
+                    "nodes" [{"state" "ok" "nodeId" owner "reply" {"observation" observation}}]})
+        observe (fn [doc]
+                  (with-redefs [admin/mrf-responsibility!
+                                (fn [opts]
+                                  (is (= {:node "owner" :id "original"} opts))
+                                  {:status 200 :body doc})
+                                admin/response-json :body]
+                    (#'aw/held-mrf-witness-status {} witness)))]
+    (is (= :absent (observe (response "owner" row))))
+    (is (= :retained (observe (response "owner" (assoc row "responsibility" {"responsibilityId" "original"})))))
+    (is (nil? (observe (response "other-node" row))))
+    (is (nil? (observe (response "owner" (dissoc row "responsibility")))))
+    (is (nil? (observe (response "owner" (assoc row "responsibility" {"responsibilityId" "other-id"})))))
+    (is (nil? (observe (assoc (response "owner" row) "topologyFingerprint" "other-fleet"))))))
+
+(deftest fresh-mrf-final-delete-selects-a-live-key-and-its-witnesses
+  (let [witness {:node "owner" :id "first" :topology "fleet" :key "live-key"}
+        peer-witness (assoc witness :node "peer" :id "second")
+        stale (assoc witness :key "already-deleted" :id "third")]
+    (with-redefs [aw/held-mrf-snapshot (constantly {:records #{witness peer-witness stale}})]
+      (is (= {:key "live-key" :mrf-witnesses #{witness peer-witness}}
+             (#'aw/wait-for-held-delete-candidate {} "mrf-fixture" #{"plain-key" "live-key"}))))))
+
+(deftest fresh-mrf-accepts-current-admin-wire-schema
+  (let [witness {:node "owner" :id "original" :topology "fleet" :key "deleted"}
+        respond (fn [reply]
+                  (constantly
+                   {:status 200
+                    :body (str "{\"pageComplete\":true,\"topologyFingerprint\":\"fleet\",\"nodes\":["
+                               "{\"state\":\"ok\",\"nodeId\":\"owner\",\"reply\":" reply "}]}")}))]
+    (with-redefs [admin/mrf-responsibilities!
+                  (respond (str "{\"snapshot\":{\"responsibilities\":["
+                                "{\"status\":\"held_unverified_legacy\",\"bucket\":\"mrf-fixture\","
+                                "\"object\":\"deleted\",\"responsibilityId\":\"original\","
+                                "\"bucketIncarnationId\":\"current\",\"sourceBucketIncarnationId\":\"current\","
+                                "\"poolIndex\":0,\"setIndex\":0}]}}"))
+                  admin/mrf-status!
+                  (respond "{\"summary\":{\"checkpointReadable\":true,\"activeResponsibilityCount\":0}}")
+                  admin/mrf-responsibility!
+                  (respond "{\"observation\":{\"contractVersion\":1,\"responsibility\":null}}")]
+      (is (= #{witness} (:records (#'aw/held-mrf-snapshot {} "mrf-fixture"))))
+      (is (true? (#'aw/mrf-replay-idle? {} 1 "fleet")))
+      (is (= :absent (#'aw/held-mrf-witness-status {} witness))))))
+
 (deftest fresh-cluster-mrf-no-legacy-storm-checker-test
   (let [chk (ac/fresh-cluster-mrf-no-legacy-storm-checker)
-        good [{:process 0 :type :ok :f :fresh-mrf-verify
+        deleted {:node "owner" :id "original" :key "deleted"}
+        older-lease (assoc deleted :id "another-responsibility")
+        good [{:process 0 :type :ok :f :fresh-mrf-delete :value {:mrf-witnesses #{deleted}}}
+              {:process 0 :type :ok :f :fresh-mrf-verify
                :value {:admin-unavailable? false
-                       :held-unverified-legacy 0
+                       :held-unverified-legacy 4
+                       :mrf-observation-complete? true
+                       :verified-deleted-keys #{"deleted"}
+                       :retained-witnesses #{older-lease}
                        :scanner-cycles-completed? true
                        :bkp-quorum-stalled? false
                        :retry-bucket-storm? false}}]]
-    (testing "PASS when held_unverified_legacy == 0 and scanner completes cycles past corrupt .bkp"
+    (testing "PASS when the witnessed responsibility clears and unrelated held records remain"
       (is (true? (:valid? (checker/check chk nil (mk-history good) {})))))
     (testing ":unknown when admin unavailable or required fields missing"
       (is (= :unknown (:valid? (checker/check chk nil (mk-history []) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(assoc-in (first good) [:value :admin-unavailable?] true)]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(update (first good) :value dissoc :held-unverified-legacy)]) {})))))
-    (testing "FAIL when held_unverified_legacy > 0 or scanner stalls on unreadable .usage-cache.bin.bkp"
-      (let [legacy-nonzero (assoc-in good [0 :value :held-unverified-legacy] 4)
-            stalled (assoc-in good [0 :value :scanner-cycles-completed?] false)
-            retry-storm (assoc-in good [0 :value :retry-bucket-storm?] true)]
-        (is (= :fresh-cluster-held-unverified-legacy-nonzero
-               (-> (checker/check chk nil (mk-history legacy-nonzero) {}) :errors first :type)))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(last good)]) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in good [1 :value :mrf-observation-complete?] false)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in good [1 :value :verified-deleted-keys] #{})) {})))))
+    (testing "FAIL when the exact responsibility is stuck, a key resurfaces, or the scanner stalls"
+      (let [retained (assoc-in good [1 :value :retained-witnesses] #{deleted})
+            resurrected (assoc-in good [1 :value :resurrected-keys] #{"deleted"})
+            stalled (assoc-in good [1 :value :scanner-cycles-completed?] false)
+            retry-storm (assoc-in good [1 :value :retry-bucket-storm?] true)]
+        (is (= :deleted-mrf-responsibility-still-held
+               (-> (checker/check chk nil (mk-history retained) {}) :errors first :type)))
+        (is (= :deleted-mrf-key-still-readable
+               (-> (checker/check chk nil (mk-history resurrected) {}) :errors first :type)))
         (is (= :scanner-stalled-by-unreadable-usage-bkp
                (-> (checker/check chk nil (mk-history stalled) {}) :errors first :type)))
         (is (= :usage-bkp-retry-bucket-storm

@@ -928,15 +928,23 @@
 
 (defn mrf-responsibilities!
   "Fetch `GET /rustfs/admin/v4/heal/mrf/cluster/responsibilities`."
-  [{:keys [http endpoint access-key secret-key timeout-ms]
+  [{:keys [http endpoint access-key secret-key timeout-ms cursor]
     :or {timeout-ms 5000}}]
   (admin-request! {:http http
                    :endpoint endpoint
                    :method "GET"
-                   :path (:mrf-responsibilities paths)
+                   :path (cond-> (:mrf-responsibilities paths)
+                           cursor (str "?cursor=" (encode-segment cursor)))
                    :access-key access-key
                    :secret-key secret-key
                    :timeout-ms timeout-ms}))
+
+(defn mrf-responsibility!
+  "Read one MRF responsibility from its owner through the cluster admin route."
+  [{:keys [node id] :as opts}]
+  (admin-request! (assoc opts :method "GET"
+                        :path (str (:mrf-responsibilities paths) "/"
+                                   (encode-segment node) "/" (encode-segment id)))))
 
 (defn- active-mrf-responsibility?
   [item]
@@ -1403,31 +1411,29 @@
 (defn extract-held-unverified-legacy-count
   "Extract the count of `held_unverified_legacy` MRF responsibilities from
   `/rustfs/admin/v4/heal/mrf/cluster/responsibilities` or `/v4/heal/mrf/cluster`.
-  Returns `nil` when unreachable, non-2xx, or no MRF structure is present."
+  Returns `nil` when the response is incomplete or has no exact legacy count."
   [resp-or-doc]
   (let [doc (cond
               (and (map? resp-or-doc) (contains? resp-or-doc :status))
               (response-json resp-or-doc)
               (map? resp-or-doc) resp-or-doc
               :else nil)]
-    (when (map? doc)
+    (when (and (map? doc) (not (false? (get doc "pageComplete"))) (nil? (get doc "nextCursor")))
       (let [top-direct (first-opt-long doc ["held_unverified_legacy" "heldUnverifiedLegacy"])
             nodes (get doc "nodes")
             node-counts (when (sequential? nodes)
-                          (vec
-                           (keep (fn [n]
-                                   (when (map? n)
-                                     (let [reply (get n "reply")
-                                           summary (or (get reply "summary") (get n "summary") reply)
-                                           resps (when (map? reply) (get reply "responsibilities"))
-                                           direct (when (map? summary)
-                                                    (first-opt-long summary ["held_unverified_legacy" "heldUnverifiedLegacy"]))]
-                                       (cond
-                                         (some? direct) direct
-                                         (sequential? resps) (count (filter held-unverified-legacy-item? resps))
-                                         (map? summary) 0
-                                         :else nil))))
-                                 nodes)))
+                          (mapv (fn [node]
+                                  (when (map? node)
+                                    (let [reply (get node "reply")
+                                          summary (or (get reply "summary") (get node "summary") reply)
+                                          resps (or (get-in reply ["snapshot" "responsibilities"])
+                                                    (get reply "responsibilities"))
+                                          direct (when (map? summary)
+                                                   (first-opt-long summary ["held_unverified_legacy" "heldUnverifiedLegacy"]))]
+                                      (cond
+                                        (some? direct) direct
+                                        (sequential? resps) (count (filter held-unverified-legacy-item? resps))))))
+                                nodes))
             snap-resps (cond
                          (sequential? (get-in doc ["snapshot" "responsibilities"]))
                          (get-in doc ["snapshot" "responsibilities"])
@@ -1436,7 +1442,7 @@
                          :else nil)
             resp-count (when (some? snap-resps)
                          (count (filter held-unverified-legacy-item? snap-resps)))
-            nodes-sum (when (seq node-counts) (reduce + 0 node-counts))]
+            nodes-sum (when (and (seq node-counts) (every? some? node-counts)) (reduce + 0 node-counts))]
         (cond
           (some? top-direct) top-direct
           (and (some? nodes-sum) (some? resp-count)) (max nodes-sum resp-count)
