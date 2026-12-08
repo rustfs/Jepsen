@@ -99,7 +99,7 @@
     (assoc opts :expansion-gate? true :expansion-policy (expansion/policy topology expansion-scenario))))
 
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, 4x8, 8x8, 12x4, dual-3x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, 4x8, 8x8, 12x4, 16x4, 32x2, 32x4, 64x2, 64x4, 128x2, 128x4, dual-3x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
@@ -114,11 +114,11 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be at least 1."]]
 
-   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, all)."
+   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, ephyra, all)."
     :default :core
     :parse-fn keyword
-    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :identity-encryption :cert :all}
-               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, all."]]
+    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :identity-encryption :cert :ephyra :all}
+               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, ephyra, all."]]
 
    [nil "--faults LIST" (str "Comma-separated nemesis faults ("
                              (str/join "," (sort (map name rnem/supported-faults)))
@@ -312,7 +312,14 @@
     :validate [pos? "Must be positive."]]
 
    [nil "--skip-os-setup" "Use jepsen.os/noop when target VMs/containers are already provisioned."
-    :default false]])
+    :default false]
+
+   [nil "--ephyra-seed SEED" "Deterministic PRNG seed for Ephyra stateful S3 workloads."
+    :default 20261208
+    :parse-fn #(Long/parseLong %)]
+
+   [nil "--ephyra-replay SPEC" "Replay an Ephyra seed[:iter] or EDN op-sequence file/vector."
+    :default nil]])
 
 (defn rustfs-test
   "Construct a complete Jepsen test map for RustFS (invoking the workload
@@ -421,6 +428,7 @@
     :advanced (sort (keys rwork/advanced-workloads))
     :identity-encryption (sort (keys rwork/identity-and-encryption-workloads))
     :cert [:register :append :conditional-cas :repl-delete-marker-chaos :rolling-upgrade-cas]
+    :ephyra (sort (keys rwork/ephyra-workloads))
     :all (sort (keys rwork/workloads))))
 
 (defn all-tests

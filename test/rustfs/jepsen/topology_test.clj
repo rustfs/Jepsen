@@ -187,3 +187,68 @@
       (is (every? #(= 4 (get drives (str "n" %))) (range 13 25)))
       (is (thrown? clojure.lang.ExceptionInfo
                    (topo/heterogeneous-volumes-arg (subvec nodes 0 20) pools 9000))))))
+
+(deftest large-scale-128node-topologies-and-ellipsis-test
+  (testing "16x4, 32x2, 32x4, 64x2, 64x4, 128x2, and 128x4 match RustFS 16-drive EC:4 quorums"
+    (doseq [[kw nodes drives-per sets] [[:16x4 16 4 4]
+                                        [:32x2 32 2 4]
+                                        [:32x4 32 4 8]
+                                        [:64x2 64 2 8]
+                                        [:64x4 64 4 16]
+                                        [:128x2 128 2 16]
+                                        [:128x4 128 4 32]]]
+      (let [s (get topo/topologies kw)]
+        (is (some? s) (str "Missing topology " kw))
+        (is (= nodes (:nodes s)))
+        (is (= drives-per (:drives-per-node s)))
+        (is (= (* nodes drives-per) (:drives s)))
+        (is (= sets (:set-count s)))
+        (is (= 16 (:set-size s)))
+        (is (= 4 (:parity s)))
+        (is (= 12 (:read-quorum s)))
+        (is (= 12 (:write-quorum s)))
+        (is (= (inc (quot nodes 2)) (:lock-quorum s)))
+        (is (= 4 (:max-tolerable-node-faults s)))
+        (is (true? (:survives-one-node-loss? s))))))
+
+  (testing "zero-padded n001..n128 and unpadded n1..n128 RUSTFS_VOLUMES formatting and parsing"
+    (let [padded-32 (topo/default-nodes :32x2 "n%03d")
+          padded-128 (topo/default-nodes :128x4 "n%03d")
+          unpadded-128 (topo/default-nodes :128x4 "n%d")
+          vol-32 (topo/volumes-arg padded-32 :32x2 9000)
+          vol-128-padded (topo/volumes-arg padded-128 :128x4 9000)
+          vol-128-unpadded (topo/volumes-arg unpadded-128 :128x4 9000)
+          vol-128x2-padded (topo/volumes-arg padded-128 :128x2 9000)]
+      (is (= "n001" (first padded-128)))
+      (is (= "n128" (last padded-128)))
+      (is (= "http://n{001...032}:9000/var/lib/rustfs/data{1...2}" vol-32))
+      (is (= "http://n{001...128}:9000/var/lib/rustfs/data{1...4}" vol-128-padded))
+      (is (= "http://n{1...128}:9000/var/lib/rustfs/data{1...4}" vol-128-unpadded))
+      (is (= "http://n{001...128}:9000/var/lib/rustfs/data{1...2}" vol-128x2-padded))
+      (let [parsed-padded (first (topo/parse-volumes-arg vol-128-padded))
+            parsed-unpadded (first (topo/parse-volumes-arg vol-128-unpadded))]
+        (is (= padded-128 (:hosts parsed-padded)))
+        (is (= unpadded-128 (:hosts parsed-unpadded)))
+        (is (= 512 (count (:urls parsed-padded)))))))
+
+  (testing "heterogeneous 32x2 + 32x2 + 64x2 (128 nodes, 256 drives, 16 sets x 16) spec and volumes"
+    (let [agg (topo/heterogeneous-multi-pool-spec "32x2 + 32x2 + 64x2")
+          nodes-128 (topo/resolve-nodes topo/default-jepsen-nodes :128x2 "n%03d")
+          vols (topo/heterogeneous-volumes-arg nodes-128 "32x2 + 32x2 + 64x2" 9000)
+          drives (topo/heterogeneous-node-drives nodes-128 "32x2 + 32x2 + 64x2")]
+      (is (= [:32x2 :32x2 :64x2] (:pool-topologies agg)))
+      (is (= 3 (:pools agg)))
+      (is (= 128 (:nodes agg)))
+      (is (= 256 (:drives agg)))
+      (is (= 16 (:set-count agg)))
+      (is (= 16 (:set-size agg)))
+      (is (= 4 (:parity agg)))
+      (is (true? (:uniform-geometry? agg)))
+      (is (= [[4 16 4] [4 16 4] [8 16 4]] (:geometry-tuples agg)))
+      (is (= (str "http://n{001...032}:9000/var/lib/rustfs/data{1...2} "
+                  "http://n{033...064}:9000/var/lib/rustfs/data{1...2} "
+                  "http://n{065...128}:9000/var/lib/rustfs/data{1...2}")
+             vols))
+      (is (= 128 (count drives)))
+      (is (every? #(= 2 %) (vals drives)))
+      (is (= 3 (count (topo/parse-volumes-arg vols)))))))

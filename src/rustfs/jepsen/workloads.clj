@@ -17,6 +17,7 @@
             [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.encrypted-versions :as enc]
+            [rustfs.jepsen.ephyra-workloads :as ephyra-work]
             [rustfs.jepsen.oidc-rotation :as oidc-rotation]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-all-in-one :as saio]
@@ -853,9 +854,11 @@
 
 (def advanced-workloads awork/advanced-workloads)
 
+(def ephyra-workloads ephyra-work/ephyra-workloads)
+
 (def workloads
   (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads advanced-workloads
-         identity-and-encryption-workloads))
+         identity-and-encryption-workloads ephyra-workloads))
 
 (def explicitly-configured-workloads
   {:expansion-gate expansion/workload
