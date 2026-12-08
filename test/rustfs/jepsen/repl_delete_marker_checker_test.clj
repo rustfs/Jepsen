@@ -1,0 +1,134 @@
+(ns rustfs.jepsen.repl-delete-marker-checker-test
+  "Positive (PASS), adversarial negative (FAIL), and anti-vacuous (:unknown)
+  unit tests for `:repl-delete-marker-chaos` targeting `rustfs/backlog#3478`
+  and `rustfs/backlog#3485`."
+  (:require [clojure.test :refer [deftest is testing]]
+            [jepsen.checker :as checker]
+            [jepsen.history :as h]
+            [rustfs.jepsen.core :as core]
+            [rustfs.jepsen.repl-delete-marker :as rdm]
+            [rustfs.jepsen.topology :as topo]))
+
+(defn- mk-history [ops]
+  (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
+
+(def ^:private clean-history-ops
+  [{:process 0 :type :invoke :f :rdm-put :value {:key "rdm/k-0" :body "v1" :generation 1}}
+   {:process 0 :type :ok     :f :rdm-put :value {:key "rdm/k-0" :version-id "vid-1" :sha256 "sha-1" :generation 1}}
+   {:process 1 :type :invoke :f :rdm-put :value {:key "rdm/k-1" :body "live-1" :generation 2}}
+   {:process 1 :type :ok     :f :rdm-put :value {:key "rdm/k-1" :version-id "vid-2" :sha256 "sha-live" :generation 2}}
+   {:process 0 :type :invoke :f :rdm-delete-marker :value {:key "rdm/k-0"}}
+   {:process 0 :type :ok     :f :rdm-delete-marker :value {:key "rdm/k-0" :version-id "dm-1" :delete-marker? true}}
+   ;; Post-DeleteMarker unversioned read-proxy GET MUST return 404 (:found? false)
+   {:process 2 :type :invoke :f :rdm-proxy-get :value {:key "rdm/k-0"}}
+   {:process 2 :type :ok     :f :rdm-proxy-get :value {:key "rdm/k-0" :found? false :status 404 :endpoint "http://n1:9000"}}
+   ;; Live key reads return 200 with exact SHA-256
+   {:process 2 :type :invoke :f :rdm-proxy-get :value {:key "rdm/k-1"}}
+   {:process 2 :type :ok     :f :rdm-proxy-get :value {:key "rdm/k-1" :found? true :status 200 :version-id "vid-2" :sha256 "sha-live" :endpoint "http://n2:9000"}}
+   ;; Final verification across 2 source endpoints
+   {:process 0 :type :ok :f :rdm-final-verify
+    :value {:endpoint "http://n1:9000"
+            :replication-configured? true
+            :in-flight 0
+            :top-locks-checked? true
+            :leaked-locks []
+            :source-current {"rdm/k-0" {:found? false :status 404}
+                             "rdm/k-1" {:found? true :status 200 :sha256 "sha-live" :version-id "vid-2"}}
+            :target-current {"rdm/k-0" {:found? false :delete-marker? true}
+                             "rdm/k-1" {:found? true :delete-marker? false :sha256 "sha-live"}}}}
+   {:process 1 :type :ok :f :rdm-final-verify
+    :value {:endpoint "http://n2:9000"
+            :replication-configured? true
+            :in-flight 0
+            :top-locks-checked? true
+            :leaked-locks []
+            :source-current {"rdm/k-0" {:found? false :status 404}
+                             "rdm/k-1" {:found? true :status 200 :sha256 "sha-live" :version-id "vid-2"}}
+            :target-current {"rdm/k-0" {:found? false :delete-marker? true}
+                             "rdm/k-1" {:found? true :delete-marker? false :sha256 "sha-live"}}}}])
+
+(deftest repl-delete-marker-pass-test
+  (let [chk (rdm/repl-delete-marker-checker)
+        res (checker/check chk nil (mk-history clean-history-ops) {})]
+    (is (true? (:valid? res)))
+    (is (= 2 (:ok-puts res)))
+    (is (= 1 (:ok-delete-markers res)))
+    (is (= 1 (:post-delete-marker-read-probes res)))
+    (is (= 0 (:read-503-count res)))
+    (is (empty? (:errors res)))))
+
+(deftest repl-delete-marker-adversarial-failures-test
+  (let [chk (rdm/repl-delete-marker-checker)]
+
+    (testing "FAIL (#3478): read-proxy GET bypasses source DeleteMarker and serves stale target version"
+      (let [resurrected (assoc clean-history-ops 7
+                               {:process 2 :type :ok :f :rdm-proxy-get
+                                :value {:key "rdm/k-0" :found? true :status 200
+                                        :version-id "vid-1" :sha256 "sha-1"
+                                        :endpoint "http://n1:9000"}})
+            res (checker/check chk nil (mk-history resurrected) {})]
+        (is (false? (:valid? res)))
+        (is (= :stale-version-resurrected-past-delete-marker (-> res :errors first :type)))))
+
+    (testing "FAIL (#3478): even with concurrent newer PUT, serving pre-DeleteMarker version fails"
+      (let [concurrent-put [{:process 3 :type :invoke :f :rdm-put :value {:key "rdm/k-0" :body "v2" :generation 3}}
+                            {:process 2 :type :invoke :f :rdm-proxy-get :value {:key "rdm/k-0"}}
+                            {:process 2 :type :ok :f :rdm-proxy-get
+                             :value {:key "rdm/k-0" :found? true :status 200
+                                     :version-id "vid-1" :sha256 "sha-1"
+                                     :endpoint "http://n1:9000"}}
+                            {:process 3 :type :ok :f :rdm-put
+                             :value {:key "rdm/k-0" :version-id "vid-3" :sha256 "sha-3" :generation 3}}]
+            hist (mk-history (concat (take 6 clean-history-ops) concurrent-put (drop 10 clean-history-ops)))
+            res (checker/check chk nil hist {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :stale-version-resurrected-past-delete-marker (:type %)) (:errors res)))))
+
+    (testing "FAIL (#3478): final source read serves key past DeleteMarker"
+      (let [final-bypass (assoc-in clean-history-ops [10 :value :source-current "rdm/k-0"]
+                                   {:found? true :status 200 :version-id "vid-1" :sha256 "sha-1"})
+            res (checker/check chk nil (mk-history final-bypass) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :final-delete-marker-bypassed (:type %)) (:errors res)))))
+
+    (testing "FAIL (#3485): sustained read HTTP 503 lock wedge during replication status write-back"
+      (let [wedge-503s [{:process 2 :type :invoke :f :rdm-proxy-get :value {:key "rdm/k-1"}}
+                        {:process 2 :type :fail :f :rdm-proxy-get
+                         :value {:key "rdm/k-1" :status 503 :code "ServiceUnavailable" :http-503? true}
+                         :error [:indeterminate 503 "ServiceUnavailable" "lock timeout"]}
+                        {:process 2 :type :invoke :f :rdm-proxy-get :value {:key "rdm/k-1"}}
+                        {:process 2 :type :fail :f :rdm-proxy-get
+                         :value {:key "rdm/k-1" :status 503 :code "ServiceUnavailable" :http-503? true}
+                         :error [:indeterminate 503 "ServiceUnavailable" "lock timeout"]}
+                        {:process 2 :type :invoke :f :rdm-proxy-get :value {:key "rdm/k-1"}}
+                        {:process 2 :type :fail :f :rdm-proxy-get
+                         :value {:key "rdm/k-1" :status 503 :code "ServiceUnavailable" :http-503? true}
+                         :error [:indeterminate 503 "ServiceUnavailable" "lock timeout"]}]
+            res (checker/check chk nil (mk-history (concat (take 10 clean-history-ops) wedge-503s (drop 10 clean-history-ops))) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :sustained-read-503-lock-wedge (:type %)) (:errors res)))))
+
+    (testing "FAIL (#3485): leaked replication lock or wedged in-flight replication MRF"
+      (let [leaked (assoc-in clean-history-ops [10 :value :leaked-locks] [{"resource" "jepsen/rdm/k-1" "type" "WRITE"}])
+            wedged (assoc-in clean-history-ops [10 :value :in-flight] 4)]
+        (is (= :orphan-replication-lock (-> (checker/check chk nil (mk-history leaked) {}) :errors first :type)))
+        (is (= :replication-in-flight-wedged (-> (checker/check chk nil (mk-history wedged) {}) :errors first :type)))))
+
+    (testing "Anti-vacuous :unknown when post-DeleteMarker proxy read or replication config is missing"
+      (let [no-post-dm (vec (concat (take 6 clean-history-ops) (drop 8 clean-history-ops)))
+            unconf (assoc-in clean-history-ops [10 :value] {:unconfigured? true})]
+        (is (= :unknown (:valid? (checker/check chk nil (mk-history no-post-dm) {}))))
+        (is (= :unknown (:valid? (checker/check chk nil (mk-history unconf) {}))))))))
+
+(deftest repl-delete-marker-workload-construction-test
+  (let [t1 (core/rustfs-test {:topology :4x4 :nodes topo/default-jepsen-nodes :host-template "n%d"
+                              :pools 1 :workload :repl-delete-marker-chaos :rate 10 :time-limit 15
+                              :faults #{:partition :slow-lock-peer}
+                              :bucket "rdm-bkt" :s3-port 9000 :access-key "k" :secret-key "s"})
+        t2 (core/rustfs-test {:topology :dual-3x2 :nodes topo/default-jepsen-nodes :host-template "n%d"
+                              :pools 1 :workload :repl-delete-marker-chaos :rate 10 :time-limit 15
+                              :faults #{:site-wan-partition}
+                              :bucket "rdm-dual" :s3-port 9000 :access-key "k" :secret-key "s"})]
+    (is (= "rustfs-4x4-repl-delete-marker-chaos" (:name t1)))
+    (is (= "rustfs-dual-3x2-repl-delete-marker-chaos" (:name t2)))
+    (is (= 6 (count (:nodes t2))))))

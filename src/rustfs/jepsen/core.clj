@@ -11,6 +11,7 @@
             [jepsen.os :as os]
             [jepsen.os.debian :as debian]
             [jepsen.tests :as tests]
+            [rustfs.jepsen.cert-verdict :as cert-verdict]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.expansion :as expansion]
@@ -113,11 +114,11 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be at least 1."]]
 
-   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, all)."
+   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, all)."
     :default :core
     :parse-fn keyword
-    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :identity-encryption :all}
-               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, all."]]
+    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :identity-encryption :cert :all}
+               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, identity-encryption, cert, all."]]
 
    [nil "--faults LIST" (str "Comma-separated nemesis faults ("
                              (str/join "," (sort (map name rnem/supported-faults)))
@@ -407,6 +408,7 @@
     :upgrade (sort (keys rwork/upgrade-workloads))
     :advanced (sort (keys rwork/advanced-workloads))
     :identity-encryption (sort (keys rwork/identity-and-encryption-workloads))
+    :cert [:register :append :conditional-cas :repl-delete-marker-chaos :rolling-upgrade-cas]
     :all (sort (keys rwork/workloads))))
 
 (defn all-tests
@@ -420,5 +422,6 @@
   (cli/run!
    (merge (cli/single-test-cmd {:test-fn rustfs-test :opt-spec cli-opts})
           (cli/test-all-cmd {:tests-fn all-tests :opt-spec cli-opts})
-          (cli/serve-cmd))
+          (cli/serve-cmd)
+          (cert-verdict/cert-verdict-cmd))
    args))

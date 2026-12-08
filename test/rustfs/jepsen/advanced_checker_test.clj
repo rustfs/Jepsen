@@ -25,9 +25,12 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest advanced-registry-and-suites-test
-  (is (= 11 (count aw/advanced-workloads)))
-  (is (= 1 (count aw/upgrade-workloads)))
+  (is (= 14 (count aw/advanced-workloads)))
+  (is (= 2 (count aw/upgrade-workloads)))
   (is (= #{:rolling-upgrade-rollback
+           :rolling-upgrade-cas
+           :conditional-cas
+           :repl-delete-marker-chaos
            :cross-pool-lock-and-dual-commit
            :ec1-rejoin-and-double-fault
            :donor-shard-provenance
@@ -45,8 +48,9 @@
   (let [base-opts {:topology :3x1 :nodes topo/default-jepsen-nodes :host-template "n%d"
                    :pools 1 :rate 10 :time-limit 10 :faults #{:partition}
                    :bucket "test-bkt" :s3-port 9000 :access-key "k" :secret-key "s"}]
-    (is (= 1 (count (core/all-tests (assoc base-opts :suite :upgrade)))))
-    (is (= 11 (count (core/all-tests (assoc base-opts :suite :advanced)))))
+    (is (= 2 (count (core/all-tests (assoc base-opts :suite :upgrade)))))
+    (is (= 14 (count (core/all-tests (assoc base-opts :suite :advanced)))))
+    (is (= 5 (count (core/all-tests (assoc base-opts :suite :cert)))))
     (is (some #{:bulk-delete-windowed-s3c1307} (core/suite-workloads :advanced)))
     (is (some #{:unversioned-overwrite-recovery} (core/suite-workloads :storage)))
     (is (= (set (keys workloads/workloads)) (set (map :workload (core/all-tests (assoc base-opts :suite :all))))))
