@@ -53,6 +53,12 @@
     (cond-> (assoc op :type :fail :error [class status code message])
       (http-500-classified? cl) (assoc :http-500? true :status 500 :code (or code "InternalError")))))
 
+(def ^:private valid-post-upgrade-usage-states
+  #{:certified :partial :healthy :active :ok :ready})
+
+(def ^:private invalid-post-upgrade-usage-states
+  #{:usage-not-durable :error :failed :deadlocked :stalled})
+
 (defn normalize-usage-state
   "Normalize a scanner/data-usage state value (string or keyword such as
   `\"Unknown\"`, `\"certified\"`, `\"usage_not_durable\"`, `:partial`) into a
@@ -67,7 +73,16 @@
 
 (defn extract-usage-health
   "Extract normalized scanner/usage health state from `/v3/scanner/status` and
-  `/v3/datausageinfo` HTTP responses for `buckets`."
+  `/v3/datausageinfo` HTTP responses for `buckets`.
+
+  Strict fail-closed precedence:
+    1. Any `:unknown` state (top-level or any bucket) wins (`rustfs/backlog#3489`).
+    2. Any invalid/degraded top-level state (`:usage-not-durable`, `:error`,
+       `:failed`, `:deadlocked`, `:stalled`) wins and is NEVER masked by a
+       `:certified` bucket.
+    3. Any invalid/degraded bucket state wins over healthy buckets.
+    4. Otherwise selects focused bucket state -> top-level state -> any bucket
+       state -> `:healthy` (if 2xx snapshot fields are present)."
   [scanner-resp usage-resp buckets]
   (let [s-status (:status scanner-resp 0)
         u-status (:status usage-resp 0)
@@ -91,10 +106,18 @@
                        (get u-doc "usageState")
                        (get-in s-doc ["metrics" "usage_freshness" "state"])
                        (get-in s-doc ["usage_state"])))
+        all-states (concat (when top-state [top-state]) (vals bucket-states))
+        first-invalid-bucket (first (filter invalid-post-upgrade-usage-states (vals bucket-states)))
         focused-states (keep #(get bucket-states %) buckets)
         effective-state (cond
-                          (some #(= :unknown %) (concat (vals bucket-states) (when top-state [top-state])))
+                          (some #(= :unknown %) all-states)
                           :unknown
+
+                          (contains? invalid-post-upgrade-usage-states top-state)
+                          top-state
+
+                          first-invalid-bucket
+                          first-invalid-bucket
 
                           (seq focused-states)
                           (first focused-states)
@@ -117,6 +140,7 @@
      :scanner-enabled? (when (map? s-doc) (get s-doc "enabled"))
      :usage-http u-status
      :usage-state effective-state
+     :top-usage-state top-state
      :bucket-usage-states bucket-states}))
 
 (defn- query-node-version-info
@@ -267,51 +291,57 @@
 
           :present
           (let [cur-doc (:doc obs)
-                cur-seq (long (:seq cur-doc 0))
-                cur-etag (:etag obs)
-                cur-lineage (vec (or (:lineage cur-doc) []))
-                next-seq (inc cur-seq)
-                snap-id (str "ru-snap-" table "-" next-seq "-" n)
-                next-lineage (conj cur-lineage snap-id)
-                s-key (ccas/snapshot-key table next-seq snap-id)
-                snap-body (pr-str {:table table :seq next-seq :parent-seq cur-seq
-                                   :parent-etag cur-etag :snapshot-id snap-id :lineage next-lineage})
-                snap-sha (s3/sha256-hex snap-body)
-                stage (try (s3/put-object! conn cas-bucket s-key snap-body) {:ok? true}
-                           (catch Throwable e {:ok? false :error e}))]
-            (if-not (:ok? stage)
-              (read-err op (:error stage))
-              (let [ptr-body (pr-str {:table table :seq next-seq :parent-seq cur-seq :parent-etag cur-etag
-                                      :snapshot-id snap-id :lineage next-lineage
-                                      :snapshot-key s-key :snapshot-sha256 snap-sha})
-                    ptr-sha (s3/sha256-hex ptr-body)
-                    base-val {:table table :key p-key :seq next-seq :parent-seq cur-seq :parent-etag cur-etag
-                              :snapshot-id snap-id :snapshot-key s-key :snapshot-sha256 snap-sha
-                              :pointer-sha256 ptr-sha :sha256 ptr-sha :lineage next-lineage
-                              :conditional-mode :if-match}]
-                (try
-                  (let [{:keys [etag sha256]} (s3/put-object! conn cas-bucket p-key ptr-body
-                                                              :if-match (str "\"" cur-etag "\""))
-                        committed (assoc base-val :etag etag :pointer-sha256 sha256 :sha256 sha256)]
-                    (swap! state (fn [s]
-                                   (-> s
-                                       (update :tables (fnil conj #{}) table)
-                                       (assoc-in [:snapshots table snap-id]
-                                                 {:snapshot-key s-key :snapshot-sha256 snap-sha
-                                                  :pointer-sha256 sha256 :seq next-seq}))))
-                    (assoc op :type :ok :value committed))
-                  (catch Throwable e
-                    (let [res (write-err op e)]
-                      (if (= :info (:type res))
-                        (do
-                          (swap! state (fn [s]
-                                         (-> s
-                                             (update :tables (fnil conj #{}) table)
-                                             (assoc-in [:snapshots table snap-id]
-                                                       {:snapshot-key s-key :snapshot-sha256 snap-sha
-                                                        :pointer-sha256 ptr-sha :seq next-seq}))))
-                          (assoc res :value base-val))
-                        res)))))))))
+                raw-seq (:seq cur-doc)]
+            (if-not (integer? raw-seq)
+              (assoc op :type :ok :value {:corrupt-body (pr-str cur-doc)
+                                          :reason :invalid-or-nil-seq
+                                          :table table
+                                          :key p-key})
+              (let [cur-seq (long raw-seq)
+                    cur-etag (:etag obs)
+                    cur-lineage (vec (or (:lineage cur-doc) []))
+                    next-seq (inc cur-seq)
+                    snap-id (str "ru-snap-" table "-" next-seq "-" n)
+                    next-lineage (conj cur-lineage snap-id)
+                    s-key (ccas/snapshot-key table next-seq snap-id)
+                    snap-body (pr-str {:table table :seq next-seq :parent-seq cur-seq
+                                       :parent-etag cur-etag :snapshot-id snap-id :lineage next-lineage})
+                    snap-sha (s3/sha256-hex snap-body)
+                    stage (try (s3/put-object! conn cas-bucket s-key snap-body) {:ok? true}
+                               (catch Throwable e {:ok? false :error e}))]
+                (if-not (:ok? stage)
+                  (read-err op (:error stage))
+                  (let [ptr-body (pr-str {:table table :seq next-seq :parent-seq cur-seq :parent-etag cur-etag
+                                          :snapshot-id snap-id :lineage next-lineage
+                                          :snapshot-key s-key :snapshot-sha256 snap-sha})
+                        ptr-sha (s3/sha256-hex ptr-body)
+                        base-val {:table table :key p-key :seq next-seq :parent-seq cur-seq :parent-etag cur-etag
+                                  :snapshot-id snap-id :snapshot-key s-key :snapshot-sha256 snap-sha
+                                  :pointer-sha256 ptr-sha :sha256 ptr-sha :lineage next-lineage
+                                  :conditional-mode :if-match}]
+                    (try
+                      (let [{:keys [etag sha256]} (s3/put-object! conn cas-bucket p-key ptr-body
+                                                                  :if-match (str "\"" cur-etag "\""))
+                            committed (assoc base-val :etag etag :pointer-sha256 sha256 :sha256 sha256)]
+                        (swap! state (fn [s]
+                                       (-> s
+                                           (update :tables (fnil conj #{}) table)
+                                           (assoc-in [:snapshots table snap-id]
+                                                     {:snapshot-key s-key :snapshot-sha256 snap-sha
+                                                      :pointer-sha256 sha256 :seq next-seq}))))
+                        (assoc op :type :ok :value committed))
+                      (catch Throwable e
+                        (let [res (write-err op e)]
+                          (if (= :info (:type res))
+                            (do
+                              (swap! state (fn [s]
+                                             (-> s
+                                                 (update :tables (fnil conj #{}) table)
+                                                 (assoc-in [:snapshots table snap-id]
+                                                           {:snapshot-key s-key :snapshot-sha256 snap-sha
+                                                            :pointer-sha256 ptr-sha :seq next-seq}))))
+                              (assoc res :value base-val))
+                            res)))))))))))
 
       :ru-cas-read
       (let [table (get-in op [:value :table] "ru-table-0")
@@ -468,12 +498,6 @@
 ;; Rolling Upgrade CAS + #3489 Scanner Usage-State Checker
 ;; ---------------------------------------------------------------------------
 
-(def ^:private valid-post-upgrade-usage-states
-  #{:certified :partial :healthy :active :ok :ready})
-
-(def ^:private invalid-post-upgrade-usage-states
-  #{:usage-not-durable :error :failed :deadlocked :stalled})
-
 (defn- client-http-500?
   [op]
   (let [v (:value op)
@@ -570,13 +594,31 @@
                                       :reason :node-still-on-old-version
                                       :endpoint (get-in vop [:value :endpoint])
                                       :node (get-in vop [:value :node])})
-                   reported-shas (vec (keep #(get-in % [:value :binary-sha256]) verifies))
-                   reported-vers (vec (keep #(get-in % [:value :server-version]) verifies))
-                   target-sha-mismatches (for [vop verifies
-                                               :let [actual (get-in vop [:value :binary-sha256])
-                                                     expected (or (get-in vop [:value :target-binary-sha256])
+                   non-blank-str (fn [x] (when (and (some? x) (not (str/blank? (str x)))) (str x)))
+                   ;; Fail closed when query-node-version-info returns nil/blank for BOTH version & binary SHA-256,
+                   ;; or returns nil/blank binary SHA-256 when a target SHA-256 is expected.
+                   missing-ver-nodes (for [vop verifies
+                                           :let [sha (non-blank-str (get-in vop [:value :binary-sha256]))
+                                                 sver (non-blank-str (get-in vop [:value :server-version]))
+                                                 expected-sha (or (non-blank-str (get-in vop [:value :target-binary-sha256]))
                                                                   (when (= 1 (count target-shas-from-nem))
-                                                                    (first target-shas-from-nem)))]
+                                                                    (non-blank-str (first target-shas-from-nem))))]
+                                           :when (or (and (nil? sha) (nil? sver))
+                                                     (and expected-sha (nil? sha)))]
+                                       {:type :nodes-did-not-converge-to-target-version
+                                        :reason (if (and expected-sha (nil? sha))
+                                                  :missing-binary-sha256
+                                                  :missing-node-version-info)
+                                        :endpoint (get-in vop [:value :endpoint])
+                                        :node (get-in vop [:value :node])
+                                        :expected-binary-sha256 expected-sha})
+                   reported-shas (vec (keep #(non-blank-str (get-in % [:value :binary-sha256])) verifies))
+                   reported-vers (vec (keep #(non-blank-str (get-in % [:value :server-version])) verifies))
+                   target-sha-mismatches (for [vop verifies
+                                               :let [actual (non-blank-str (get-in vop [:value :binary-sha256]))
+                                                     expected (or (non-blank-str (get-in vop [:value :target-binary-sha256]))
+                                                                  (when (= 1 (count target-shas-from-nem))
+                                                                    (non-blank-str (first target-shas-from-nem))))]
                                                :when (and expected actual (not= expected actual))]
                                            {:type :nodes-did-not-converge-to-target-version
                                             :reason :binary-sha256-mismatch
@@ -590,21 +632,49 @@
                                 [{:type :nodes-did-not-converge-to-target-version
                                   :reason :divergent-server-version
                                   :observed-versions (vec (set reported-vers))}])
-                   ;; When nemesis :upgrade-node reported :versions map on the final upgrade op,
-                   ;; verify no active node remained on :old.
+                   ;; Verify ALL cluster nodes completed upgrade (not just a partial subset).
                    last-nem-versions (get-in (last upgrade-ops) [:value :versions])
                    nem-unconverged (when (and (map? last-nem-versions)
                                               (some #(= :old %) (vals last-nem-versions)))
                                      [{:type :nodes-did-not-converge-to-target-version
                                        :reason :nemesis-versions-still-mixed
-                                       :versions last-nem-versions}])]
-               (concat old-label-nodes target-sha-mismatches mixed-shas mixed-vers nem-unconverged))
+                                       :versions last-nem-versions}])
+                   expected-cluster-nodes (cond
+                                            (seq (:nodes test)) (set (map topo/node-name (:nodes test)))
+                                            (seq verifies) (set (keep #(some-> (get-in % [:value :node]) topo/node-name) verifies))
+                                            :else #{})
+                   upgraded-nodes (into (set (keep #(some-> (get-in % [:value :node]) topo/node-name) upgrade-ops))
+                                        (when (map? last-nem-versions)
+                                          (keep (fn [[n st]] (when (= :new st) (topo/node-name n))) last-nem-versions)))
+                   missing-upgraded (when (and (seq upgrade-ops) (seq expected-cluster-nodes))
+                                      (vec (sort (remove upgraded-nodes expected-cluster-nodes))))
+                   incomplete-upgrade (when (seq missing-upgraded)
+                                        [{:type :nodes-did-not-converge-to-target-version
+                                          :reason :incomplete-cluster-upgrade
+                                          :missing-upgraded-nodes missing-upgraded
+                                          :upgraded-nodes (vec (sort upgraded-nodes))}])
+                   verified-node-names (set (keep #(some-> (get-in % [:value :node]) topo/node-name) verifies))
+                   missing-verified (when (and (seq (:nodes test)) (seq verified-node-names))
+                                      (vec (sort (remove verified-node-names (set (map topo/node-name (:nodes test)))))))
+                   incomplete-verify (when (seq missing-verified)
+                                       [{:type :nodes-did-not-converge-to-target-version
+                                         :reason :missing-final-verify-nodes
+                                         :missing-verified-nodes missing-verified}])]
+               (concat old-label-nodes
+                       missing-ver-nodes
+                       target-sha-mismatches
+                       mixed-shas
+                       mixed-vers
+                       nem-unconverged
+                       incomplete-upgrade
+                       incomplete-verify))
 
              ;; 4. Post-upgrade scanner/usage health guard (#3489: must NOT deadlock in `Unknown`)
              scanner-usage-errors
              (for [vop verifies
-                   :let [{:keys [endpoint scanner-status-http usage-http usage-state bucket-usage-states]} (:value vop)
+                   :let [{:keys [endpoint scanner-status-http usage-http usage-state top-usage-state bucket-usage-states]} (:value vop)
                          norm-state (normalize-usage-state usage-state)
+                         norm-top (normalize-usage-state top-usage-state)
                          norm-bucket-states (into {} (for [[b st] (or bucket-usage-states {})]
                                                        [b (normalize-usage-state st)]))
                          unknown-buckets (vec (for [[b st] norm-bucket-states :when (= :unknown st)] b))
@@ -620,18 +690,21 @@
                          (conj {:type :post-upgrade-usage-health-failed
                                 :endpoint endpoint :http-status usage-http})
 
-                         (or (= :unknown norm-state) (seq unknown-buckets))
+                         (or (= :unknown norm-state) (= :unknown norm-top) (seq unknown-buckets))
                          (conj {:type :scanner-usage-state-deadlocked-unknown
                                 :issue "rustfs/backlog#3489"
                                 :endpoint endpoint
                                 :usage-state norm-state
+                                :top-usage-state norm-top
                                 :unknown-buckets unknown-buckets})
 
                          (or (contains? invalid-post-upgrade-usage-states norm-state)
+                             (contains? invalid-post-upgrade-usage-states norm-top)
                              (seq invalid-buckets))
                          (conj {:type :scanner-usage-state-invalid
                                 :endpoint endpoint
                                 :usage-state norm-state
+                                :top-usage-state norm-top
                                 :invalid-buckets invalid-buckets}))]
                err)
              valid-usage-observed? (boolean
@@ -701,26 +774,30 @@
                      (concat (mapv #(gen/once {:type :invoke :f :ru-cas-genesis :value {:table %}}) tables)
                              [(gen/once {:type :invoke :f :ru-versioned-put
                                          :value {:key (first ver-keys) :body "ru-warmup-v0"}})]))
+             time-limit (max 1 (long (:time-limit test 90)))
              client-traffic (->> client-mix
                                  (gen/stagger (/ 1.0 (:rate test 10)))
-                                 (gen/time-limit (:time-limit test 90)))
-             ;; During mixed-version window: step nodes 1-by-1 from old -> target binary
-             ;; without emitting rollback ops mid-upgrade.
+                                 (gen/time-limit time-limit))
+             ;; During mixed-version window: deterministically upgrade ALL `node-count`
+             ;; nodes 1-by-1 without wrapping `upgrade-seq` in `gen/time-limit` and using
+             ;; `gen/any` (not `gen/mix`) so extra faults or short time limits NEVER
+             ;; truncate upgrades before every node finishes transitioning to target binary.
+             upgrade-stagger (max 1 (min interval (quot time-limit (inc node-count))))
              upgrade-seq (when has-rolling?
                            (->> (repeat node-count {:type :info :f :upgrade-node})
-                                (gen/stagger interval)))
+                                (gen/stagger upgrade-stagger)))
              extra-faults (disj faults :rolling-upgrade)
              extra-nem-gen (when (seq extra-faults)
                              (:generator (rnem/build-nemesis-package (assoc test :faults extra-faults))))
              during-nem (cond
                           (and upgrade-seq extra-nem-gen)
-                          (gen/mix [upgrade-seq (gen/time-limit (:time-limit test 90) extra-nem-gen)])
+                          (gen/any upgrade-seq (gen/time-limit time-limit extra-nem-gen))
 
                           upgrade-seq
                           upgrade-seq
 
                           (:generator nem-pkg)
-                          (gen/time-limit (:time-limit test 90) (:generator nem-pkg))
+                          (gen/time-limit time-limit (:generator nem-pkg))
 
                           :else nil)
              during (if during-nem

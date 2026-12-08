@@ -3,9 +3,11 @@
   Data-Lake / Apache Iceberg `:conditional-cas` workload and checker."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
             [jepsen.history :as h]
             [rustfs.jepsen.conditional-cas :as ccas]
             [rustfs.jepsen.core :as core]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]))
 
 (defn- mk-history [ops]
@@ -176,7 +178,82 @@
       (let [too-few (mk-history (build-clean-chain "table-0" 2))
             res (checker/check chk nil too-few {})]
         (is (false? (:valid? res)))
-        (is (= :insufficient-cas-transitions (-> res :errors first :type)))))))
+        (is (= :insufficient-cas-transitions (-> res :errors first :type)))))
+
+    (testing "FAIL when an :info commit is witnessed by a completed :cas-read and subsequently lost"
+      (let [base (build-clean-chain "table-0" 5)
+            ;; Insert an :info seq-6 commit right before final verify, witnessed by a :cas-read,
+            ;; followed by a stale :cas-read back at seq-5 AND final verify still at seq-5!
+            prefix (vec (take (- (count base) 4) base))
+            verifies (vec (drop (- (count base) 4) base))
+            info-and-reads [{:process 3 :type :invoke :f :cas-commit :value {:table "table-0"}}
+                            {:process 3 :type :info :f :cas-commit
+                             :value {:table "table-0" :key (ccas/pointer-key "table-0")
+                                     :seq 6 :parent-seq 5 :parent-etag "etag-5"
+                                     :snapshot-id "s-table-0-6-info" :etag "etag-6-info"
+                                     :pointer-sha256 "psha-6" :sha256 "psha-6"
+                                     :snapshot-sha256 "ssha-6"
+                                     :lineage ["s-table-0-0" "s-table-0-1" "s-table-0-2"
+                                               "s-table-0-3" "s-table-0-4" "s-table-0-5"
+                                               "s-table-0-6-info"]
+                                     :conditional-mode :if-match}}
+                            ;; Completed read observes the :info commit!
+                            {:process 2 :type :invoke :f :cas-read :value {:table "table-0"}}
+                            {:process 2 :type :ok :f :cas-read
+                             :value {:table "table-0" :key (ccas/pointer-key "table-0") :found? true
+                                     :seq 6 :snapshot-id "s-table-0-6-info" :etag "etag-6-info"
+                                     :pointer-sha256 "psha-6" :sha256 "psha-6"
+                                     :snapshot-sha256 "ssha-6" :snapshot-found? true}}
+                            ;; Later read regresses back to seq 5!
+                            {:process 1 :type :invoke :f :cas-read :value {:table "table-0"}}
+                            {:process 1 :type :ok :f :cas-read
+                             :value {:table "table-0" :key (ccas/pointer-key "table-0") :found? true
+                                     :seq 5 :snapshot-id "s-table-0-5" :etag "etag-5"
+                                     :pointer-sha256 "psha-5" :sha256 "psha-5"
+                                     :snapshot-sha256 "ssha-5" :snapshot-found? true}}]
+            res (checker/check chk nil (mk-history (concat prefix info-and-reads verifies)) {})]
+        (is (false? (:valid? res)))
+        (is (= 1 (:promoted-info-commits res)))
+        (is (some #(= :stale-read-regression (:type %)) (:errors res)))
+        (is (some #(= :lost-cas-commit (:type %)) (:errors res)))))
+
+    (testing "FAIL on dual If-None-Match: * genesis winners when one is :ok and another witnessed one is :info"
+      (let [base (build-clean-chain "table-0" 5)
+            info-gen-winner (assoc base 3
+                                   {:process 1 :type :info :f :cas-genesis
+                                    :value {:table "table-0" :key (ccas/pointer-key "table-0")
+                                            :seq 0 :parent-seq nil :parent-etag nil
+                                            :snapshot-id "s-table-0-0-info-fork" :etag "etag-0-info-fork"
+                                            :pointer-sha256 "psha-0-info" :sha256 "psha-0-info"
+                                            :snapshot-sha256 "ssha-0-info"
+                                            :lineage ["s-table-0-0-info-fork"]
+                                            :conditional-mode :if-none-match}})
+            ;; A read observes the :info genesis commit, proving BOTH genesis PUTs succeeded!
+            with-witness (vec (concat (take 4 info-gen-winner)
+                                      [{:process 4 :type :invoke :f :cas-read :value {:table "table-0"}}
+                                       {:process 4 :type :ok :f :cas-read
+                                        :value {:table "table-0" :key (ccas/pointer-key "table-0") :found? true
+                                                :seq 0 :snapshot-id "s-table-0-0-info-fork" :etag "etag-0-info-fork"
+                                                :pointer-sha256 "psha-0-info" :sha256 "psha-0-info"
+                                                :snapshot-sha256 "ssha-0-info" :snapshot-found? true}}]
+                                      (drop 4 info-gen-winner)))
+            res (checker/check chk nil (mk-history with-witness) {})]
+        (is (false? (:valid? res)))
+        (is (some #(= :dual-genesis-winner (:type %)) (:errors res)))))
+
+    (testing "ConditionalCasClient handles {:seq nil} pointer body without NPE and emits corrupt sentinel"
+      (let [c (ccas/->ConditionalCasClient :mock-conn "http://n1:9000" "bkt" (atom {:tables #{"table-0"}}) (atom 0))
+            res (with-redefs [s3/get-object! (fn [_ _ _]
+                                               {:body "{:table \"table-0\" :seq nil :snapshot-id \"s0\"}"
+                                                :etag "e0" :sha256 "sha0"})]
+                  (client/invoke! c nil {:type :invoke :f :cas-commit :value {:table "table-0"}}))]
+        (is (= :ok (:type res)))
+        (is (= :invalid-or-nil-seq (get-in res [:value :reason])))
+        (is (contains? (:value res) :corrupt-body))
+        (let [chk-res (checker/check chk nil (mk-history [{:process 0 :type :invoke :f :cas-commit}
+                                                          (assoc res :process 0)]) {})]
+          (is (false? (:valid? chk-res)))
+          (is (some #(= :corrupt-http-200-payload (:type %)) (:errors chk-res))))))))
 
 (deftest conditional-cas-workload-construction-test
   (let [t (core/rustfs-test {:topology :4x4 :nodes topo/default-jepsen-nodes :host-template "n%d"

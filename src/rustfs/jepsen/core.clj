@@ -243,6 +243,11 @@
     :default 9000
     :parse-fn #(Long/parseLong %)]
 
+   [nil "--ssh-port PORT" "SSH port for Jepsen control connections."
+    :default 22
+    :parse-fn #(Long/parseLong %)
+    :validate [#(<= 1 % 65535) "Must be between 1 and 65535."]]
+
    [nil "--access-key KEY" "RustFS root access key."
     :default "rustfsadmin"]
 
@@ -332,7 +337,11 @@
                              :active-pools-atom active-pools-atom
                              :dynamic-env-atom dynamic-env-atom
                              :nodes nodes
-                             :db db-impl)
+                             :db db-impl
+                             :ssh (assoc (or (:ssh opts) {})
+                                         :port (long (or (:ssh-port opts)
+                                                         (get-in opts [:ssh :port])
+                                                         22))))
                 expansion?
                 (assoc :node-drives (expansion/node-drives-map nodes (:topology opts) (:expansion-scenario opts))
                        :active-expansion-nodes

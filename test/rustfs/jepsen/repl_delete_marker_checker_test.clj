@@ -4,9 +4,12 @@
   and `rustfs/backlog#3485`."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
             [jepsen.history :as h]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.repl-delete-marker :as rdm]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]))
 
 (defn- mk-history [ops]
@@ -113,6 +116,63 @@
             wedged (assoc-in clean-history-ops [10 :value :in-flight] 4)]
         (is (= :orphan-replication-lock (-> (checker/check chk nil (mk-history leaked) {}) :errors first :type)))
         (is (= :replication-in-flight-wedged (-> (checker/check chk nil (mk-history wedged) {}) :errors first :type)))))
+
+    (testing "FAIL: final target missing live key, target SHA mismatch, or source-vs-target divergence"
+      (let [missing-on-target (assoc-in clean-history-ops [10 :value :target-current "rdm/k-1"]
+                                        {:found? false :delete-marker? false})
+            corrupt-on-target (assoc-in clean-history-ops [10 :value :target-current "rdm/k-1" :sha256]
+                                        "corrupt-target-sha")
+            no-target-map (update-in clean-history-ops [10 :value] dissoc :target-current)
+            res-missing (checker/check chk nil (mk-history missing-on-target) {})
+            res-corrupt (checker/check chk nil (mk-history corrupt-on-target) {})
+            res-nomap (checker/check chk nil (mk-history no-target-map) {})]
+        (is (false? (:valid? res-missing)))
+        (is (some #(= :target-live-key-missing (:type %)) (:errors res-missing)))
+        (is (some #(= :source-target-convergence-mismatch (:type %)) (:errors res-missing)))
+        (is (false? (:valid? res-corrupt)))
+        (is (some #(= :target-payload-corrupted (:type %)) (:errors res-corrupt)))
+        (is (some #(= :source-target-convergence-mismatch (:type %)) (:errors res-corrupt)))
+        (is (false? (:valid? res-nomap)))
+        (is (some #(= :missing-target-verification (:type %)) (:errors res-nomap)))))
+
+    (testing "FAIL: mid-run :rdm-target-get detects corrupted or phantom target payload"
+      (let [corrupt-tgt-get (conj clean-history-ops
+                                  {:process 3 :type :invoke :f :rdm-target-get :value {:key "rdm/k-1"}}
+                                  {:process 3 :type :ok :f :rdm-target-get
+                                   :value {:key "rdm/k-1" :found? true :sha256 "corrupt-mid-sha"
+                                           :endpoint "http://n4:9000"}})
+            phantom-tgt-get (conj clean-history-ops
+                                  {:process 3 :type :invoke :f :rdm-target-get :value {:key "rdm/ghost"}}
+                                  {:process 3 :type :ok :f :rdm-target-get
+                                   :value {:key "rdm/ghost" :found? true :sha256 "ghost-sha"
+                                           :endpoint "http://n4:9000"}})
+            res-c (checker/check chk nil (mk-history corrupt-tgt-get) {})
+            res-p (checker/check chk nil (mk-history phantom-tgt-get) {})]
+        (is (false? (:valid? res-c)))
+        (is (some #(= :target-payload-corrupted (:type %)) (:errors res-c)))
+        (is (false? (:valid? res-p)))
+        (is (some #(= :target-phantom-object (:type %)) (:errors res-p)))))
+
+    (testing "setup! fails closed when set-remote-replication-target! fails or returns non-2xx"
+      (let [c (rdm/->ReplDeleteMarkerClient nil nil nil nil "rdm-bkt" (atom {}))
+            test-map {:nodes ["n1" "n2"] :s3-port 9000 :access-key "k" :secret-key "s"}]
+        (with-redefs [s3/make-client (constantly :mock-s3)
+                      s3/close-client! (constantly nil)
+                      s3/ensure-bucket! (constantly :ok)
+                      admin/make-http-client (constantly :mock-http)
+                      admin/close-http-client! (constantly nil)
+                      admin/set-remote-replication-target! (fn [_] {:status 500 :body "boom"})]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                                #"Failed to configure remote replication target"
+                                (client/setup! c test-map))))
+        (with-redefs [s3/make-client (constantly :mock-s3)
+                      s3/close-client! (constantly nil)
+                      s3/ensure-bucket! (constantly :ok)
+                      admin/make-http-client (constantly :mock-http)
+                      admin/close-http-client! (constantly nil)
+                      admin/set-remote-replication-target! (fn [_] (throw (RuntimeException. "conn refused")))]
+          (is (thrown-with-msg? RuntimeException #"conn refused"
+                                (client/setup! c test-map))))))
 
     (testing "Anti-vacuous :unknown when post-DeleteMarker proxy read or replication config is missing"
       (let [no-post-dm (vec (concat (take 6 clean-history-ops) (drop 8 clean-history-ops)))

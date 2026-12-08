@@ -6,9 +6,10 @@ set -euo pipefail
 # Consumes a Spot inventory JSON or plain-text nodes file produced by
 # `rustfs-spot`, verifies independent-VM SSH connectivity (and distinct kernel
 # boot_ids whenever `clock` / `clock-jump` nemeses are enabled), runs the
-# requested Jepsen certification workloads, exports standardized
-# `jepsen-cert-verdict.json` (`schema_version: 1`), and ALWAYS executes
-# `--teardown-cmd` in an `EXIT` trap (including on failure, SIGINT, or SIGTERM).
+# requested Jepsen certification workloads into isolated fresh evidence dirs,
+# exports standardized `jepsen-cert-verdict.json` (`schema_version: 1`), and
+# ALWAYS executes `--teardown-cmd` in an `EXIT` trap (including on failure,
+# SIGINT, or SIGTERM).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -26,7 +27,8 @@ NEMESIS_INTERVAL="${JEPSEN_NEMESIS_INTERVAL:-15}"
 S3_PORT="${JEPSEN_S3_PORT:-9000}"
 SSH_USER="${JEPSEN_SSH_USER:-}"
 SSH_KEY="${JEPSEN_SSH_KEY:-}"
-SSH_PORT="${JEPSEN_SSH_PORT:-22}"
+SSH_PORT="${JEPSEN_SSH_PORT:-}"
+SSH_PORT_CLI_SET=false
 LOCAL_BINARY="${JEPSEN_LOCAL_BINARY:-}"
 UPGRADE_FROM_BINARY="${JEPSEN_UPGRADE_FROM_BINARY:-}"
 CANDIDATE_VERSION="${JEPSEN_CANDIDATE_VERSION:-}"
@@ -37,6 +39,7 @@ VERDICT_OUT=""
 TEARDOWN_CMD=""
 LEIN_BIN="${LEIN_BIN:-lein}"
 SKIP_CLOCK_ISOLATION_CHECK=false
+CLOCK_ISOLATION_VERIFIED=false
 DRY_RUN=false
 TEARDOWN_EXECUTED=false
 
@@ -57,7 +60,7 @@ Cluster & Workload Options:
   --pools N                     Erasure pool count (default: from inventory or 1)
   --workloads LIST              Comma-separated workload names (default:
                                 register,append,conditional-cas,repl-delete-marker-chaos,rolling-upgrade-cas)
-  --suite SUITE                 Alternative to --workloads (cert, core, advanced, upgrade, all)
+  --suite SUITE                 Alternative to --workloads (cert, core, storage, upgrade, advanced)
   --faults LIST                 Comma-separated nemesis faults
                                 (default: partition,asymmetric-partition,kill,pause,packet,drive,clock,clock-jump)
   --time-limit SEC              Per-workload time limit in seconds (default: 120)
@@ -76,8 +79,9 @@ Candidate & Metadata Options:
 SSH & Evidence Options:
   --ssh-user USER               SSH username (default: from inventory or jepsen)
   --ssh-key PATH                SSH private key path (default: from inventory or ~/.ssh/id_ed25519)
-  --ssh-port PORT               SSH port (default: 22)
-  --output-dir DIR              Directory for logs, store, and cert verdict
+  --ssh-port PORT               Uniform SSH port forwarded to SSH preflight & Jepsen
+                                (default: from inventory or 22; heterogeneous per-node ports fail closed)
+  --output-dir DIR              Directory for logs, isolated run copies, and cert verdict
                                 (default: ./spot-jepsen-evidence)
   --verdict-out PATH            Path to jepsen-cert-verdict.json
                                 (default: <output-dir>/jepsen-cert-verdict.json)
@@ -87,6 +91,7 @@ Lifecycle & Safety Options:
   --teardown-cmd CMD            Shell command executed unconditionally in trap EXIT
                                 (e.g., "rustfs-spot destroy --run-id ...")
   --skip-clock-isolation-check  Skip remote /proc/sys/kernel/random/boot_id uniqueness check
+                                (withholds --independent-vm-clock-faults from cert-verdict)
   --dry-run                     Validate inventory and print planned commands without
                                 SSHing, invoking Jepsen, or running destructive teardown
   -h, --help                    Show this help message and exit
@@ -170,6 +175,7 @@ while [[ $# -gt 0 ]]; do
     --ssh-port)
       require_arg "$@"
       SSH_PORT="$2"
+      SSH_PORT_CLI_SET=true
       shift 2
       ;;
     --local-binary)
@@ -279,6 +285,8 @@ if [[ ! -f "${INVENTORY}" ]]; then
 fi
 
 # Parse Spot inventory (JSON or plain-text nodes file) via python3.
+# Fails closed if heterogeneous per-node ssh_port values are encountered, since
+# Jepsen's SSH conn-spec supports a single uniform SSH port per cluster.
 PARSED_OUTPUT="$(python3 - "${INVENTORY}" <<'PYEOF'
 import json
 import sys
@@ -291,6 +299,7 @@ if not raw:
     sys.exit(2)
 
 nodes = []
+node_ports = []
 meta = {
     "ssh_user": "",
     "ssh_key": "",
@@ -307,13 +316,21 @@ def extract_host(item):
             v = item.get(k)
             if isinstance(v, str) and v.strip():
                 return v.strip()
-        # Capture per-node ssh hints if top-level is unset
     return ""
+
+def parse_port(val, ctx):
+    try:
+        p = int(str(val).strip())
+        if not (1 <= p <= 65535):
+            raise ValueError("out of range")
+        return p
+    except Exception:
+        sys.stderr.write(f"Invalid ssh_port '{val}' in {ctx}\n")
+        sys.exit(2)
 
 try:
     doc = json.loads(raw)
 except json.JSONDecodeError:
-    # Plain-text nodes file (one host/IP per line)
     for line in raw.splitlines():
         s = line.strip()
         if not s or s.startswith("#"):
@@ -328,13 +345,14 @@ else:
             ("username", "ssh_user"),
             ("ssh_key", "ssh_key"),
             ("ssh_private_key", "ssh_key"),
-            ("ssh_port", "ssh_port"),
             ("topology", "topology"),
             ("pools", "pools"),
         ):
             v = doc.get(k)
             if v is not None and str(v).strip():
                 meta[target] = str(v).strip()
+        if doc.get("ssh_port") is not None and str(doc.get("ssh_port")).strip():
+            meta["ssh_port"] = str(parse_port(doc.get("ssh_port"), "inventory top-level"))
         items = None
         for key in ("nodes", "instances", "hosts", "cluster_nodes"):
             if isinstance(doc.get(key), list):
@@ -347,7 +365,7 @@ else:
         sys.stderr.write("Unsupported JSON inventory root type.\n")
         sys.exit(2)
 
-    for item in items:
+    for idx, item in enumerate(items):
         h = extract_host(item)
         if h:
             nodes.append(h)
@@ -356,10 +374,29 @@ else:
                 meta["ssh_user"] = item["ssh_user"].strip()
             if not meta["ssh_key"] and isinstance(item.get("ssh_key"), str):
                 meta["ssh_key"] = item["ssh_key"].strip()
+            if item.get("ssh_port") is not None and str(item.get("ssh_port")).strip():
+                node_ports.append(parse_port(item.get("ssh_port"), f"node[{idx}] ({h or 'unknown'})"))
 
 if not nodes:
     sys.stderr.write(f"No nodes found in inventory: {inv_path}\n")
     sys.exit(2)
+
+distinct_node_ports = sorted(set(node_ports))
+if len(distinct_node_ports) > 1:
+    sys.stderr.write(
+        f"Error: heterogeneous per-node ssh_port values {distinct_node_ports} are not supported by Jepsen; "
+        "configure a single uniform SSH port across all Spot nodes.\n"
+    )
+    sys.exit(2)
+
+if len(distinct_node_ports) == 1:
+    np = str(distinct_node_ports[0])
+    if meta["ssh_port"] and meta["ssh_port"] != np:
+        sys.stderr.write(
+            f"Error: top-level ssh_port ({meta['ssh_port']}) conflicts with per-node ssh_port ({np}).\n"
+        )
+        sys.exit(2)
+    meta["ssh_port"] = np
 
 print(f"META_SSH_USER={meta['ssh_user']}")
 print(f"META_SSH_KEY={meta['ssh_key']}")
@@ -385,7 +422,7 @@ while IFS= read -r line; do
       fi
       ;;
     META_SSH_PORT=*)
-      if [[ "${SSH_PORT}" == "22" && -n "${line#META_SSH_PORT=}" ]]; then
+      if [[ "${SSH_PORT_CLI_SET}" == false && -z "${SSH_PORT}" && -n "${line#META_SSH_PORT=}" ]]; then
         SSH_PORT="${line#META_SSH_PORT=}"
       fi
       ;;
@@ -409,7 +446,13 @@ TOPOLOGY="${TOPOLOGY:-4x4}"
 POOLS="${POOLS:-1}"
 SSH_USER="${SSH_USER:-jepsen}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
+SSH_PORT="${SSH_PORT:-22}"
 VERDICT_OUT="${VERDICT_OUT:-${OUTPUT_DIR}/jepsen-cert-verdict.json}"
+
+if [[ ! "${SSH_PORT}" =~ ^[0-9]+$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
+  echo "Error: --ssh-port must be an integer between 1 and 65535 (got '${SSH_PORT}')." >&2
+  exit 2
+fi
 
 if [[ -z "${CONCURRENCY}" ]]; then
   case "${TOPOLOGY}" in
@@ -430,6 +473,17 @@ elif [[ -n "${SUITE}" ]]; then
       ;;
     core)
       WORKLOAD_LIST=(register append versioned multipart list)
+      ;;
+    storage)
+      WORKLOAD_LIST=(
+        crash-recovery
+        bitrot-heal
+        batch-delete
+        dlock-cache-coherence
+        bucket-lifecycle
+        hdd-slow-disk
+        unversioned-overwrite-recovery
+      )
       ;;
     upgrade)
       WORKLOAD_LIST=(rolling-upgrade-rollback rolling-upgrade-cas)
@@ -453,7 +507,7 @@ elif [[ -n "${SUITE}" ]]; then
       )
       ;;
     *)
-      echo "Error: unsupported --suite '${SUITE}' for run-spot-jepsen.sh (use cert, core, upgrade, advanced, or pass --workloads)." >&2
+      echo "Error: unsupported --suite '${SUITE}' for run-spot-jepsen.sh (use cert, core, storage, upgrade, advanced, or pass --workloads)." >&2
       exit 2
       ;;
   esac
@@ -470,14 +524,13 @@ echo "==> Spot Jepsen Gate 3 Plan:"
 echo "    Inventory:   ${INVENTORY} (${#NODES[@]} nodes: ${NODES[*]})"
 echo "    Topology:    ${TOPOLOGY} (pools=${POOLS}, concurrency=${CONCURRENCY})"
 echo "    Workloads:   ${WORKLOAD_LIST[*]}"
-echo "    Faults:      ${FAULTS} (independent_vm_clock_faults=${CLOCK_FAULTS_REQUESTED})"
+echo "    Faults:      ${FAULTS} (clock_requested=${CLOCK_FAULTS_REQUESTED}, skip_isolation_check=${SKIP_CLOCK_ISOLATION_CHECK})"
 echo "    SSH:         ${SSH_USER}@<node>:${SSH_PORT} (key=${SSH_KEY})"
 echo "    Verdict Out: ${VERDICT_OUT}"
 if [[ -n "${TEARDOWN_CMD}" ]]; then
   echo "    Teardown:    ${TEARDOWN_CMD}"
 fi
 
-# Verify SSH connectivity and independent-VM kernel isolation.
 SSH_OPTS=(
   -n
   -o BatchMode=yes
@@ -491,7 +544,7 @@ verify_spot_fleet_ssh() {
   local boot_ids=()
   local host boot_id
   for host in "${NODES[@]}"; do
-    echo "==> Verifying SSH + sudo + VM boot_id on ${host}"
+    echo "==> Verifying SSH + sudo + VM boot_id on ${host}:${SSH_PORT}"
     boot_id="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${host}" \
       'sudo -n true && cat /proc/sys/kernel/random/boot_id')"
     if [[ -z "${boot_id}" ]]; then
@@ -502,14 +555,17 @@ verify_spot_fleet_ssh() {
     boot_ids+=("${boot_id}")
   done
 
-  if [[ "${CLOCK_FAULTS_REQUESTED}" == true && "${SKIP_CLOCK_ISOLATION_CHECK}" == false && "${#NODES[@]}" -gt 1 ]]; then
+  if [[ "${CLOCK_FAULTS_REQUESTED}" == true && "${SKIP_CLOCK_ISOLATION_CHECK}" == false ]]; then
     local unique_boots
     unique_boots="$(printf '%s\n' "${boot_ids[@]}" | sort -u | wc -l | tr -d ' ')"
-    if [[ "${unique_boots}" -lt "${#NODES[@]}" ]]; then
+    if [[ "${#NODES[@]}" -gt 1 && "${unique_boots}" -lt "${#NODES[@]}" ]]; then
       echo "ERROR: clock/clock-jump faults require independent VMs, but only ${unique_boots}/${#NODES[@]} distinct kernel boot_ids were observed!" >&2
       return 1
     fi
+    CLOCK_ISOLATION_VERIFIED=true
     echo "==> Independent-VM kernel isolation verified (${unique_boots}/${#NODES[@]} distinct boot_ids)."
+  elif [[ "${CLOCK_FAULTS_REQUESTED}" == true && "${SKIP_CLOCK_ISOLATION_CHECK}" == true ]]; then
+    echo "WARN: --skip-clock-isolation-check was set; --independent-vm-clock-faults will NOT be asserted in cert verdict." >&2
   fi
 }
 
@@ -528,8 +584,19 @@ build_workload_faults() {
   printf '%s' "${wf}"
 }
 
+list_timestamp_dirs() {
+  local dir="$1"
+  if [[ -d "${dir}" ]]; then
+    find "${dir}" -mindepth 1 -maxdepth 1 -type d ! -name 'latest' -exec basename {} \; | LC_ALL=C sort
+  fi
+}
+
 if [[ "${DRY_RUN}" == true ]]; then
-  echo "==> [DRY-RUN] Would verify SSH connectivity and distinct boot_ids across: ${NODES[*]}"
+  if [[ "${CLOCK_FAULTS_REQUESTED}" == true && "${SKIP_CLOCK_ISOLATION_CHECK}" == true ]]; then
+    echo "==> [DRY-RUN] Clock isolation check skipped (--skip-clock-isolation-check); --independent-vm-clock-faults will be withheld."
+  else
+    echo "==> [DRY-RUN] Would verify SSH connectivity (port=${SSH_PORT}) and distinct boot_ids across: ${NODES[*]}"
+  fi
   for wl in "${WORKLOAD_LIST[@]}"; do
     wf="$(build_workload_faults "${wl}")"
     cmd=(
@@ -542,6 +609,7 @@ if [[ "${DRY_RUN}" == true ]]; then
       --rate "${RATE}"
       --nemesis-interval "${NEMESIS_INTERVAL}"
       --s3-port "${S3_PORT}"
+      --ssh-port "${SSH_PORT}"
       --faults "${wf}"
       --username "${SSH_USER}"
       --ssh-private-key "${SSH_KEY}"
@@ -559,7 +627,7 @@ if [[ "${DRY_RUN}" == true ]]; then
   expected_csv="$(IFS=','; echo "${WORKLOAD_LIST[*]}")"
   verdict_cmd=(
     "${LEIN_BIN}" run cert-verdict
-    --input "${REPO_ROOT}/store"
+    --input "${OUTPUT_DIR}/runs"
     --expected-workloads "${expected_csv}"
     --output "${VERDICT_OUT}"
     --strict-exit
@@ -567,21 +635,34 @@ if [[ "${DRY_RUN}" == true ]]; then
   [[ -n "${CANDIDATE_VERSION}" ]] && verdict_cmd+=(--version "${CANDIDATE_VERSION}")
   [[ -n "${SOURCE_SHA}" ]] && verdict_cmd+=(--source-sha "${SOURCE_SHA}")
   [[ -n "${PACKAGE_SHA256}" ]] && verdict_cmd+=(--package-sha256 "${PACKAGE_SHA256}")
-  [[ "${CLOCK_FAULTS_REQUESTED}" == true ]] && verdict_cmd+=(--independent-vm-clock-faults)
+  if [[ "${CLOCK_FAULTS_REQUESTED}" == true && "${SKIP_CLOCK_ISOLATION_CHECK}" == false ]]; then
+    verdict_cmd+=(--independent-vm-clock-faults)
+  else
+    verdict_cmd+=(--no-independent-vm-clock-faults)
+  fi
   echo "==> [DRY-RUN] Would export verdict: ${verdict_cmd[*]}"
   exit 0
 fi
 
-mkdir -p "${OUTPUT_DIR}/logs"
+RUNS_DIR="${OUTPUT_DIR}/runs"
+rm -rf "${RUNS_DIR}"
+mkdir -p "${OUTPUT_DIR}/logs" "${RUNS_DIR}"
 verify_spot_fleet_ssh
 
 cd "${REPO_ROOT}"
 RUN_FAILURES=0
 COLLECTED_INPUTS=()
+FAILED_WORKLOAD_ARGS=()
 
 for wl in "${WORKLOAD_LIST[@]}"; do
   wf="$(build_workload_faults "${wl}")"
   log_file="${OUTPUT_DIR}/logs/${wl}.log"
+  wl_store_dir="${REPO_ROOT}/store/rustfs-${TOPOLOGY}-${wl}"
+
+  # Snapshot existing timestamped runs before invoking Jepsen so stale pre-existing
+  # latest/results.edn directories can NEVER be consumed as fresh evidence.
+  pre_runs="$(list_timestamp_dirs "${wl_store_dir}")"
+
   cmd=(
     "${LEIN_BIN}" run test
     --topology "${TOPOLOGY}"
@@ -592,6 +673,7 @@ for wl in "${WORKLOAD_LIST[@]}"; do
     --rate "${RATE}"
     --nemesis-interval "${NEMESIS_INTERVAL}"
     --s3-port "${S3_PORT}"
+    --ssh-port "${SSH_PORT}"
     --faults "${wf}"
     --username "${SSH_USER}"
     --ssh-private-key "${SSH_KEY}"
@@ -605,32 +687,56 @@ for wl in "${WORKLOAD_LIST[@]}"; do
     cmd+=(--upgrade-from-binary "${UPGRADE_FROM_BINARY}")
   fi
 
-  echo "==> Executing Jepsen workload '${wl}' (faults=${wf}, log=${log_file})"
+  echo "==> Executing Jepsen workload '${wl}' (faults=${wf}, ssh_port=${SSH_PORT}, log=${log_file})"
   set +e
   "${cmd[@]}" >"${log_file}" 2>&1
   wl_rc=$?
   set -e
+
+  post_runs="$(list_timestamp_dirs "${wl_store_dir}")"
+  fresh_run_name="$(LC_ALL=C comm -13 <(printf '%s\n' "${pre_runs}" | sed '/^$/d') <(printf '%s\n' "${post_runs}" | sed '/^$/d') | tail -n 1 || true)"
+
+  if [[ -n "${fresh_run_name}" && -d "${wl_store_dir}/${fresh_run_name}" ]]; then
+    dest_dir="${RUNS_DIR}/rustfs-${TOPOLOGY}-${wl}/${fresh_run_name}"
+    mkdir -p "$(dirname "${dest_dir}")"
+    cp -R "${wl_store_dir}/${fresh_run_name}" "${dest_dir}"
+    COLLECTED_INPUTS+=(--input "${dest_dir}")
+  else
+    echo "WARN: Workload '${wl}' produced no fresh run directory under ${wl_store_dir}" >&2
+    if [[ "${wl_rc}" -eq 0 ]]; then
+      RUN_FAILURES=$((RUN_FAILURES + 1))
+      FAILED_WORKLOAD_ARGS+=(--failed-workload "${wl}:missing-fresh-results")
+    fi
+  fi
+
   if [[ "${wl_rc}" -ne 0 ]]; then
     echo "WARN: Jepsen workload '${wl}' exited with code ${wl_rc} (see ${log_file})" >&2
     RUN_FAILURES=$((RUN_FAILURES + 1))
+    FAILED_WORKLOAD_ARGS+=(--failed-workload "${wl}:${wl_rc}")
   fi
-
-  wl_store_dir="${REPO_ROOT}/store/rustfs-${TOPOLOGY}-${wl}"
-  COLLECTED_INPUTS+=(--input "${wl_store_dir}")
 done
 
 expected_csv="$(IFS=','; echo "${WORKLOAD_LIST[*]}")"
 verdict_cmd=(
   "${LEIN_BIN}" run cert-verdict
-  "${COLLECTED_INPUTS[@]}"
   --expected-workloads "${expected_csv}"
   --output "${VERDICT_OUT}"
   --strict-exit
 )
+if [[ "${#COLLECTED_INPUTS[@]}" -gt 0 ]]; then
+  verdict_cmd+=("${COLLECTED_INPUTS[@]}")
+fi
+if [[ "${#FAILED_WORKLOAD_ARGS[@]}" -gt 0 ]]; then
+  verdict_cmd+=("${FAILED_WORKLOAD_ARGS[@]}")
+fi
 [[ -n "${CANDIDATE_VERSION}" ]] && verdict_cmd+=(--version "${CANDIDATE_VERSION}")
 [[ -n "${SOURCE_SHA}" ]] && verdict_cmd+=(--source-sha "${SOURCE_SHA}")
 [[ -n "${PACKAGE_SHA256}" ]] && verdict_cmd+=(--package-sha256 "${PACKAGE_SHA256}")
-[[ "${CLOCK_FAULTS_REQUESTED}" == true ]] && verdict_cmd+=(--independent-vm-clock-faults)
+if [[ "${CLOCK_ISOLATION_VERIFIED}" == true ]]; then
+  verdict_cmd+=(--independent-vm-clock-faults)
+else
+  verdict_cmd+=(--no-independent-vm-clock-faults)
+fi
 
 echo "==> Exporting Gate 3 certification verdict to ${VERDICT_OUT}"
 set +e

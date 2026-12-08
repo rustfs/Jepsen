@@ -4,10 +4,14 @@
   continuous CAS linearizability + `#3489` scanner usage-state guard)."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
+            [jepsen.generator.context :as gctx]
+            [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [rustfs.jepsen.conditional-cas :as ccas]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.rolling-upgrade-cas :as rucas]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]))
 
 (defn- mk-history [ops]
@@ -90,7 +94,21 @@
                {:status 200 :body "{\"enabled\":true}"}
                {:status 200 :body "{\"buckets_usage\":{\"jepsen\":{\"usage_value_state\":\"certified\"}}}"}
                ["jepsen"])]
-      (is (= :certified (:usage-state res))))))
+      (is (= :certified (:usage-state res)))))
+
+  (testing "top-level usage_not_durable or error is NEVER masked by a certified bucket"
+    (let [not-dur (rucas/extract-usage-health
+                   {:status 200 :body "{\"enabled\":true}"}
+                   {:status 200 :body "{\"usage_value_state\":\"usage_not_durable\",\"buckets_usage\":{\"jepsen\":{\"usage_value_state\":\"certified\"}}}"}
+                   ["jepsen"])
+          top-err (rucas/extract-usage-health
+                   {:status 200 :body "{\"enabled\":true,\"usage_state\":\"error\"}"}
+                   {:status 200 :body "{\"buckets_usage\":{\"jepsen\":{\"usage_value_state\":\"certified\"}}}"}
+                   ["jepsen"])]
+      (is (= :usage-not-durable (:usage-state not-dur)))
+      (is (= :usage-not-durable (:top-usage-state not-dur)))
+      (is (= :error (:usage-state top-err)))
+      (is (= :error (:top-usage-state top-err))))))
 
 (deftest rolling-upgrade-cas-pass-test
   (let [chk (rucas/rolling-upgrade-cas-checker)
@@ -126,27 +144,52 @@
         (is (false? (:valid? res)))
         (is (some #(= :dual-cas-winner-same-etag (:type %)) (:errors res)))))
 
-    (testing "FAIL when nodes fail to converge to target version"
+    (testing "FAIL when nodes fail to converge to target version or return nil version/SHA-256"
       (let [divergent-sha (assoc-in clean [15 :value :binary-sha256] "old-bin-sha")
             still-old (assoc-in clean [15 :value :version-label] :old)
-            mixed-nem (assoc-in clean [11 :value :versions] {"n1" :new "n2" :old})]
+            mixed-nem (assoc-in clean [11 :value :versions] {"n1" :new "n2" :old})
+            nil-both (-> clean
+                         (assoc-in [14 :value :binary-sha256] nil)
+                         (assoc-in [14 :value :server-version] nil))
+            nil-sha-only (assoc-in clean [14 :value :binary-sha256] nil)
+            partial-upgrade (checker/check chk {:nodes ["n1" "n2" "n3"]} (mk-history clean) {})]
         (is (= :nodes-did-not-converge-to-target-version
                (-> (checker/check chk nil (mk-history divergent-sha) {}) :errors first :type)))
         (is (= :nodes-did-not-converge-to-target-version
                (-> (checker/check chk nil (mk-history still-old) {}) :errors first :type)))
         (is (= :nodes-did-not-converge-to-target-version
-               (-> (checker/check chk nil (mk-history mixed-nem) {}) :errors first :type)))))
+               (-> (checker/check chk nil (mk-history mixed-nem) {}) :errors first :type)))
+        (is (false? (:valid? (checker/check chk nil (mk-history nil-both) {}))))
+        (is (= :nodes-did-not-converge-to-target-version
+               (-> (checker/check chk nil (mk-history nil-both) {}) :errors first :type)))
+        (is (false? (:valid? (checker/check chk nil (mk-history nil-sha-only) {}))))
+        (is (= :missing-binary-sha256
+               (-> (checker/check chk nil (mk-history nil-sha-only) {}) :errors first :reason)))
+        (is (false? (:valid? partial-upgrade)))
+        (is (some #(= :incomplete-cluster-upgrade (:reason %)) (:errors partial-upgrade)))))
 
-    (testing "FAIL (#3489): post-upgrade scanner/usage deadlocked in Unknown state"
+    (testing "FAIL (#3489): post-upgrade scanner/usage deadlocked in Unknown or top-level usage-not-durable"
       (let [deadlocked-top (assoc-in clean [14 :value :usage-state] "Unknown")
             deadlocked-bkt (assoc-in clean [15 :value :bucket-usage-states "jepsen"] "Unknown")
+            top-not-durable (assoc-in clean [14 :value :top-usage-state] :usage-not-durable)
             bad-http (assoc-in clean [14 :value :scanner-status-http] 503)]
         (is (= :scanner-usage-state-deadlocked-unknown
                (-> (checker/check chk nil (mk-history deadlocked-top) {}) :errors first :type)))
         (is (= :scanner-usage-state-deadlocked-unknown
                (-> (checker/check chk nil (mk-history deadlocked-bkt) {}) :errors first :type)))
+        (is (= :scanner-usage-state-invalid
+               (-> (checker/check chk nil (mk-history top-not-durable) {}) :errors first :type)))
         (is (= :post-upgrade-scanner-health-failed
                (-> (checker/check chk nil (mk-history bad-http) {}) :errors first :type)))))
+
+    (testing "RollingUpgradeCasClient handles {:seq nil} pointer body without NPE"
+      (let [c (rucas/->RollingUpgradeCasClient :mock-conn :mock-http "n1" "http://n1:9000" "cas" "ver" (atom {}) (atom 0))
+            res (with-redefs [s3/get-object! (fn [_ _ _]
+                                               {:body "{:table \"ru-table-0\" :seq nil}" :etag "e0" :sha256 "s0"})]
+                  (client/invoke! c nil {:type :invoke :f :ru-cas-commit :value {:table "ru-table-0"}}))]
+        (is (= :ok (:type res)))
+        (is (= :invalid-or-nil-seq (get-in res [:value :reason])))
+        (is (contains? (:value res) :corrupt-body))))
 
     (testing "Anti-vacuous guards: missing upgrade transitions -> :unknown; insufficient CAS -> false"
       (let [no-upgrade (vec (remove #(= :upgrade-node (:f %)) clean))
@@ -166,4 +209,28 @@
     (is (= "rustfs-4x4-rolling-upgrade-cas" (:name t)))
     (is (= 4 (count (:nodes t))))
     (is (some? (:generator t)))
-    (is (some? (:checker t)))))
+    (is (some? (:checker t))))
+
+  (testing "phased generator deterministically upgrades ALL node-count nodes before :ru-final-verify even with short time-limit + extra faults"
+    (doseq [tl [5 1]]
+      (let [t (core/rustfs-test {:topology :4x4 :nodes topo/default-jepsen-nodes :host-template "n%d"
+                                 :pools 1 :workload :rolling-upgrade-cas :rate 4 :time-limit tl
+                                 :nemesis-interval 30 :concurrency 4
+                                 :faults #{:rolling-upgrade :partition}
+                                 :upgrade-from-binary "/tmp/rustfs-old"
+                                 :local-binary "/tmp/rustfs-new"
+                                 :bucket "ru-cas" :s3-port 9000 :access-key "k" :secret-key "s"})
+            ctx (gctx/context t)
+            ops (gtest/perfect* t ctx (:generator t))
+            rollback-ops (filter #(and (= :nemesis (:process %)) (= :info (:type %)) (= :rollback-node (:f %))) ops)
+            upgrade-ops (filter #(and (= :nemesis (:process %)) (= :info (:type %)) (= :upgrade-node (:f %))) ops)
+            verify-ops (filter #(and (= :invoke (:type %)) (= :ru-final-verify (:f %))) ops)
+            last-upgrade-idx (last (keep-indexed (fn [i op] (when (and (= :nemesis (:process op)) (= :info (:type op)) (= :upgrade-node (:f op))) i)) ops))
+            first-verify-idx (first (keep-indexed (fn [i op] (when (and (= :invoke (:type op)) (= :ru-final-verify (:f op))) i)) ops))]
+        (is (= 4 (count rollback-ops)))
+        (is (= 4 (count upgrade-ops)))
+        (is (= 4 (count verify-ops)))
+        (is (= #{0 1 2 3} (set (map :process verify-ops))))
+        (is (some? last-upgrade-idx))
+        (is (some? first-verify-idx))
+        (is (< last-upgrade-idx first-verify-idx))))))

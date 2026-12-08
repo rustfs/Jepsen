@@ -5,8 +5,11 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [clojure.tools.cli :as tools-cli]
             [rustfs.jepsen.admin :as admin]
-            [rustfs.jepsen.cert-verdict :as cv])
+            [rustfs.jepsen.cert-verdict :as cv]
+            [rustfs.jepsen.core :as core]
+            [rustfs.jepsen.topology :as topo])
   (:import [java.io File]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -150,9 +153,87 @@
           (.mkdirs empty-dir)
           (let [v (cv/build-cert-verdict {:inputs [(.getPath empty-dir)]})]
             (is (= "FAIL" (get v "status")))
-            (is (false? (get-in v ["metrics" "knossos_valid"])))
-            (is (false? (get-in v ["metrics" "elle_valid"])))
+            (is (nil? (get-in v ["metrics" "knossos_valid"])))
+            (is (nil? (get-in v ["metrics" "elle_valid"])))
             (is (= "MISSING_RESULTS_EDN" (get (first (get v "failures")) "code"))))))
+
+      (testing "knossos_valid and elle_valid are nil (JSON null) when register/append did not run"
+        (let [f1 (write-fixture! tmp "cas-only/rustfs-4x4-conditional-cas/results.edn"
+                                 (pr-str {:valid? true
+                                          :stats {:valid? true :count 15 :ok-count 10}
+                                          :workload {:valid? true :cas-transitions 8}}))
+              {:keys [verdict json]} (cv/export-cert-verdict! {:inputs [(.getPath f1)]})
+              parsed (admin/parse-json-body json)]
+          (is (= "PASS" (get verdict "status")))
+          (is (nil? (get-in verdict ["metrics" "knossos_valid"])))
+          (is (nil? (get-in verdict ["metrics" "elle_valid"])))
+          (is (str/includes? json "\"knossos_valid\": null"))
+          (is (str/includes? json "\"elle_valid\": null"))
+          (is (nil? (get-in parsed ["metrics" "knossos_valid"])))
+          (is (nil? (get-in parsed ["metrics" "elle_valid"])))))
+
+      (testing "FAIL closed when :stats is omitted even if :valid? true and :workload {:valid? true}"
+        (let [f1 (write-fixture! tmp "no-stats/rustfs-4x4-conditional-cas/results.edn"
+                                 (pr-str {:valid? true
+                                          :workload {:valid? true}}))
+              v (cv/build-cert-verdict {:inputs [(.getPath f1)]})]
+          (is (= "FAIL" (get v "status")))
+          (is (= "EMPTY_OR_VACUOUS_HISTORY" (get (first (get v "failures")) "code")))))
+
+      (testing "discover-run-inputs ignores auxiliary subdirs inside store/ (current, logs, artifacts)"
+        (let [store-dir (io/file tmp "aux-store")]
+          (write-fixture! store-dir "rustfs-4x4-register/20261208T140000.000Z/results.edn"
+                          (pr-str {:valid? true
+                                   :stats {:valid? true :count 12 :ok-count 10}
+                                   :workload {:valid? true :linearizable {:valid? true}}}))
+          (write-fixture! store-dir "logs/runner.log" "auxiliary log\n")
+          (write-fixture! store-dir "current/placeholder.txt" "jepsen current dir\n")
+          (.mkdirs (io/file store-dir "artifacts"))
+          (.mkdirs (io/file store-dir ".tmp"))
+          (let [v (cv/build-cert-verdict {:inputs [(.getPath store-dir)]})]
+            (is (= "PASS" (get v "status")))
+            (is (= ["register"] (get-in v ["metrics" "workloads_executed"])))
+            (is (= 1 (get-in v ["summary" "total_checks"])))
+            (is (true? (get-in v ["metrics" "knossos_valid"])))
+            (is (nil? (get-in v ["metrics" "elle_valid"]))))))
+
+      (testing "to-json converts Clojure Ratio, BigDecimal, BigInt, and NaN to valid JSON numbers"
+        (let [encoded (cv/to-json {"ratio_third" (/ 1 3)
+                                   "ratio_half" (/ 3 2)
+                                   "bigdec" 1.25M
+                                   "bigint" 123456789012345678901234567890N
+                                   "nan" Double/NaN})
+              parsed (admin/parse-json-body encoded)]
+          (is (not (str/includes? encoded "1/3")))
+          (is (not (str/includes? encoded "3/2")))
+          (is (some? parsed))
+          (is (= 1.5 (double (get parsed "ratio_half"))))
+          (is (< (Math/abs (- (/ 1.0 3.0) (double (get parsed "ratio_third")))) 1e-9))
+          (is (= 1.25M (get parsed "bigdec")))
+          (is (nil? (get parsed "nan")))))
+
+      (testing "--failed-workload demotes passing results.edn to FAIL (post-write crash / teardown failure)"
+        (let [f1 (write-fixture! tmp "runner-fail/rustfs-4x4-register/results.edn"
+                                 (pr-str {:valid? true
+                                          :stats {:valid? true :count 20 :ok-count 18}
+                                          :workload {:valid? true :linearizable {:valid? true}}}))
+              v (cv/build-cert-verdict {:inputs [(.getPath f1)]
+                                        :expected-workloads ["register"]
+                                        :failed-workloads ["register:1"]})]
+          (is (= "FAIL" (get v "status")))
+          (is (= 0 (get-in v ["summary" "passed"])))
+          (is (= 1 (get-in v ["summary" "failed"])))
+          (is (false? (get-in v ["metrics" "knossos_valid"])))
+          (is (= "WORKLOAD_EXECUTION_FAILED" (get (first (get v "failures")) "code")))))
+
+      (testing "core/rustfs-test forwards --ssh-port into :ssh conn-spec"
+        (let [t (core/rustfs-test {:topology :4x4 :nodes topo/default-jepsen-nodes :host-template "n%d"
+                                   :pools 1 :workload :register :rate 10 :time-limit 10
+                                   :faults #{:partition} :ssh-port 2222
+                                   :ssh {:username "spotrun" :private-key-path "/tmp/k"}
+                                   :bucket "b" :s3-port 9000 :access-key "k" :secret-key "s"})]
+          (is (= 2222 (get-in t [:ssh :port])))
+          (is (= "spotrun" (get-in t [:ssh :username])))))
 
       (testing "FAIL on empty/vacuous history (even if :valid? true)"
         (let [f1 (write-fixture! tmp "vacuous/rustfs-4x4-register/results.edn"
@@ -188,16 +269,22 @@
           (is (= "FAIL" (get v "status")))
           (is (= "NO_RUNS_FOUND" (get (first (get v "failures")) "code")))))
 
-      (testing "detects independent_vm_clock_faults from :perf :nemeses set without history.edn"
+      (testing "detects independent_vm_clock_faults from :perf :nemeses set without history.edn, and --no-independent-vm-clock-faults overrides it to false"
         (let [f1 (write-fixture! tmp "clock-set/rustfs-4x4-register/results.edn"
                                  (pr-str {:valid? true
                                           :stats {:valid? true :count 10 :ok-count 10}
                                           :nemesis-exceptions {:valid? true :error-count 0 :errors []}
                                           :perf {:valid? true :nemeses #{{:name "clock-jump"}}}
                                           :workload {:valid? true :linearizable {:valid? true}}}))
-              v (cv/build-cert-verdict {:inputs [(.getPath f1)]})]
-          (is (= "PASS" (get v "status")))
-          (is (true? (get-in v ["metrics" "independent_vm_clock_faults"])))))
+              v-auto (cv/build-cert-verdict {:inputs [(.getPath f1)]})
+              parsed-no (tools-cli/parse-opts ["--input" (.getPath f1) "--no-independent-vm-clock-faults"] cv/cli-opt-spec)
+              out-no (io/file tmp "out-no-clock.json")]
+          (is (= "PASS" (get v-auto "status")))
+          (is (true? (get-in v-auto ["metrics" "independent_vm_clock_faults"])))
+          (is (empty? (:errors parsed-no)))
+          (is (false? (get-in parsed-no [:options :independent-vm-clock-faults])))
+          (is (= 0 (cv/run-cli! (assoc (:options parsed-no) :output (.getPath out-no) :strict-exit true) [])))
+          (is (false? (get-in (admin/parse-json-body (slurp out-no)) ["metrics" "independent_vm_clock_faults"])))))
 
       (testing "CLI strict exit codes (0 PASS, 1 FAIL, 2 INCONCLUSIVE)"
         (let [pass-f (write-fixture! tmp "cli-pass/rustfs-4x4-conditional-cas/results.edn"

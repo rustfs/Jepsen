@@ -91,32 +91,38 @@
           (try
             (s3/ensure-bucket! src-c bucket :versioned? true)
             (s3/ensure-bucket! tgt-c target-bucket :versioned? true)
-            (let [resp (try
-                         (admin/set-remote-replication-target!
-                          {:http h
-                           :endpoint source-endpoint
-                           :source-bucket bucket
-                           :target-bucket target-bucket
-                           :target-endpoint target-endpoint
-                           :target-access-key (:access-key test)
-                           :target-secret-key (:secret-key test)
-                           :access-key (:access-key test)
-                           :secret-key (:secret-key test)})
-                         (catch Throwable _ nil))
-                  raw-arn (when (and resp (number? (:status resp)) (<= 200 (:status resp) 299))
+            (let [resp (admin/set-remote-replication-target!
+                        {:http h
+                         :endpoint source-endpoint
+                         :source-bucket bucket
+                         :target-bucket target-bucket
+                         :target-endpoint target-endpoint
+                         :target-access-key (:access-key test)
+                         :target-secret-key (:secret-key test)
+                         :access-key (:access-key test)
+                         :secret-key (:secret-key test)})
+                  status (:status resp)
+                  raw-arn (when (and (number? status) (<= 200 status 299))
                             (let [parsed (admin/response-json resp)]
                               (cond
                                 (string? parsed) parsed
                                 (string? (get parsed "arn")) (get parsed "arn")
                                 :else (str/replace (str/trim (str (:body resp))) #"^\"|\"$" ""))))]
-              (when (seq raw-arn)
-                (s3/put-bucket-replication! src-c bucket raw-arn
-                                            :rule-id "jepsen-rdm"
-                                            :prefix "rdm/"
-                                            :delete-marker-replication? true)
-                (swap! state assoc
-                       :replication-configured? true
-                       :replication-arn raw-arn)))
+              (when-not (and (number? status) (<= 200 status 299) (not (str/blank? raw-arn)))
+                (throw (ex-info "Failed to configure remote replication target for repl-delete-marker-chaos"
+                                {:source-endpoint source-endpoint
+                                 :target-endpoint target-endpoint
+                                 :source-bucket bucket
+                                 :target-bucket target-bucket
+                                 :status status
+                                 :body (:body resp)})))
+              (s3/put-bucket-replication! src-c bucket raw-arn
+                                          :rule-id "jepsen-rdm"
+                                          :prefix "rdm/"
+                                          :delete-marker-replication? true)
+              (swap! state assoc
+                     :replication-configured? true
+                     :replication-arn raw-arn))
             (swap! state assoc
                    :source-endpoint source-endpoint
                    :target-endpoint target-endpoint
@@ -326,9 +332,31 @@
              ok-puts (vec (filter #(and (= :ok (:type %)) (= :rdm-put (:f %))) history))
              ok-dms (vec (filter #(and (= :ok (:type %)) (= :rdm-delete-marker (:f %))) history))
              paired-reads (vec (rcheck/paired-ok-ops history #{:rdm-proxy-get}))
+             paired-target-reads (vec (rcheck/paired-ok-ops history #{:rdm-target-get}))
              completed-reads (vec (filter #(and (#{:ok :fail :info} (:type %))
                                                 (= :rdm-proxy-get (:f %)))
                                           history))
+
+             ;; Validate mid-run :rdm-target-get reads against known written payloads
+             target-read-errors
+             (for [op paired-target-reads
+                   :let [{:keys [key found? sha256 endpoint]} (:value op)
+                         put-intervals (filterv #(= :rdm-put (:f %)) (get by-key key []))
+                         written-shas (set (keep rcheck/candidate-sha256 put-intervals))
+                         unknown-put? (some #(nil? (rcheck/candidate-sha256 %)) put-intervals)]
+                   :when found?
+                   :let [err (cond
+                               (empty? put-intervals)
+                               {:type :target-phantom-object
+                                :key key :endpoint endpoint :index (:index op) :sha256 sha256}
+
+                               (and (not unknown-put?) (seq written-shas) sha256
+                                    (not (contains? written-shas sha256)))
+                               {:type :target-payload-corrupted
+                                :key key :endpoint endpoint :index (:index op)
+                                :expected written-shas :actual sha256})]
+                   :when err]
+               err)
 
              ;; Validate every acknowledged DeleteMarker has :delete-marker? true & non-blank VersionId
              dm-ack-errors
@@ -464,6 +492,9 @@
                          (when (and (number? in-flight) (pos? in-flight))
                            [{:type :replication-in-flight-wedged
                              :endpoint endpoint :in-flight in-flight}])
+                         (when-not (map? target-current)
+                           [{:type :missing-target-verification
+                             :endpoint endpoint}])
                          (for [[k intervals] by-key
                                :let [{:keys [acked candidates]} (rcheck/terminal-candidates intervals)
                                      put-cands (filterv #(= :rdm-put (:f %)) candidates)
@@ -490,6 +521,38 @@
                                           :endpoint endpoint :key k
                                           :expected valid-shas :actual (:sha256 src-obs)})
 
+                                   ;; Target-bucket live-key durability & payload integrity
+                                   (and (map? target-current) (not can-be-absent?)
+                                        (or (nil? tgt-obs) (not (:found? tgt-obs)) (:delete-marker? tgt-obs)))
+                                   (conj {:type :target-live-key-missing
+                                          :endpoint endpoint :key k
+                                          :target-observed tgt-obs})
+
+                                   (and (map? target-current) (not can-be-absent?)
+                                        (:found? tgt-obs) (seq valid-shas) (:sha256 tgt-obs)
+                                        (not (contains? valid-shas (:sha256 tgt-obs))))
+                                   (conj {:type :target-payload-corrupted
+                                          :endpoint endpoint :key k
+                                          :expected valid-shas :actual (:sha256 tgt-obs)})
+
+                                   ;; Source-vs-target final convergence
+                                   (and (map? target-current) src-obs (:found? src-obs)
+                                        (or (nil? tgt-obs) (not (:found? tgt-obs)) (:delete-marker? tgt-obs)))
+                                   (conj {:type :source-target-convergence-mismatch
+                                          :endpoint endpoint :key k
+                                          :reason :missing-on-target
+                                          :source-sha256 (:sha256 src-obs)
+                                          :target-observed tgt-obs})
+
+                                   (and (map? target-current) src-obs (:found? src-obs)
+                                        tgt-obs (:found? tgt-obs)
+                                        (not= (:sha256 src-obs) (:sha256 tgt-obs)))
+                                   (conj {:type :source-target-convergence-mismatch
+                                          :endpoint endpoint :key k
+                                          :reason :sha256-divergence
+                                          :source-sha256 (:sha256 src-obs)
+                                          :target-sha256 (:sha256 tgt-obs)})
+
                                    (and tgt-obs (:found? tgt-obs) (not (:delete-marker? tgt-obs)) (not can-be-present?))
                                    (conj {:type :target-delete-marker-not-converged
                                           :endpoint endpoint :key k
@@ -497,12 +560,17 @@
                            e))]
                 err)
               (when (> (count live-verifies) 1)
-                (let [obs (mapv #(get-in % [:value :source-current]) live-verifies)]
-                  (when-not (apply = obs)
-                    [{:type :cross-node-rdm-divergence
-                      :endpoints (mapv #(get-in % [:value :endpoint]) live-verifies)}]))))
+                (let [src-obs (mapv #(get-in % [:value :source-current]) live-verifies)
+                      tgt-obs (mapv #(get-in % [:value :target-current]) live-verifies)]
+                  (concat
+                   (when-not (apply = src-obs)
+                     [{:type :cross-node-rdm-divergence
+                       :endpoints (mapv #(get-in % [:value :endpoint]) live-verifies)}])
+                   (when-not (apply = tgt-obs)
+                     [{:type :cross-node-rdm-target-divergence
+                       :endpoints (mapv #(get-in % [:value :endpoint]) live-verifies)}])))))
 
-             errors (vec (concat dm-ack-errors (:errors read-analysis) wedge-errors final-errors))]
+             errors (vec (concat dm-ack-errors target-read-errors (:errors read-analysis) wedge-errors final-errors))]
          {:valid? (cond
                     (seq errors) false
                     (or unconfigured?
@@ -514,6 +582,7 @@
           :ok-puts (count ok-puts)
           :ok-delete-markers (count ok-dms)
           :post-delete-marker-read-probes (:post-dm-probes read-analysis)
+          :target-reads (count paired-target-reads)
           :total-proxy-reads total-reads
           :read-503-count read-503-cnt
           :max-consecutive-read-503s max-503-streak

@@ -111,10 +111,24 @@
   (cond
     (nil? v) (.append sb "null")
     (boolean? v) (.append sb (if v "true" "false"))
-    (number? v) (let [d (double v)]
-                  (if (or (Double/isNaN d) (Double/isInfinite d))
-                    (.append sb "null")
-                    (.append sb (str v))))
+    (number? v) (cond
+                  (instance? clojure.lang.Ratio v)
+                  (let [d (double v)]
+                    (if (or (Double/isNaN d) (Double/isInfinite d))
+                      (.append sb "null")
+                      (.append sb (str d))))
+
+                  (instance? java.math.BigDecimal v)
+                  (.append sb (.toString ^java.math.BigDecimal v))
+
+                  (or (integer? v) (instance? clojure.lang.BigInt v))
+                  (.append sb (str v))
+
+                  :else
+                  (let [d (double v)]
+                    (if (or (Double/isNaN d) (Double/isInfinite d))
+                      (.append sb "null")
+                      (.append sb (str d)))))
     (string? v) (.append sb (escape-json-string v))
     (keyword? v) (.append sb (escape-json-string (json-key-str v)))
     (symbol? v) (.append sb (escape-json-string (str v)))
@@ -237,14 +251,28 @@
           {:run-dir newest :results-file (io/file newest "results.edn")}
           {:run-dir dir :results-file direct})))))
 
+(defn- workload-run-dir?
+  "True when `sub` inside a `store/` root is an actual Jepsen workload directory
+  (containing `results.edn`, a `latest/` dir, or timestamped run subdirectories),
+  ignoring auxiliary non-run directories such as `current`, `logs`, or `.tmp`."
+  [^File sub]
+  (and (.isDirectory sub)
+       (not (#{"latest" "current"} (.getName sub)))
+       (not (str/starts-with? (.getName sub) "."))
+       (not (timestamp-dir? sub))
+       (or (.isFile (io/file sub "results.edn"))
+           (.isDirectory (io/file sub "latest"))
+           (boolean (some timestamp-dir? (or (seq (.listFiles sub)) []))))))
+
 (defn discover-run-inputs
   "Discover all Jepsen run targets from a sequence of input paths (each may be
   a `results.edn` file, a single run directory, a workload directory, or a
   top-level `store/` directory containing multiple `rustfs-*` workload dirs).
 
-  Returns a vector of `{:run-dir File :results-file File :input-path String}`
-  deduplicated by canonical path. Non-existent or empty explicitly provided
-  paths are preserved so the evaluator fails closed on missing evidence."
+  When scanning a `store/` root, ignores auxiliary non-run subdirectories (such
+  as `current`, `logs/`, or dotfiles) while deduplicating by canonical path.
+  Explicitly provided non-existent or empty run paths are preserved so the
+  evaluator fails closed on missing evidence."
   [input-paths]
   (let [seen (atom #{})
         add-entry (fn [acc {:keys [results-file] :as entry}]
@@ -269,25 +297,16 @@
                  latest-dir (io/file f "latest")
                  children (sort-by #(.getName ^File %) (or (seq (.listFiles f)) []))
                  ts-children (filter timestamp-dir? children)
-                 sub-dirs (filter #(and (.isDirectory ^File %)
-                                        (not= "latest" (.getName ^File %))
-                                        (not (str/starts-with? (.getName ^File %) "."))
-                                        (not (timestamp-dir? ^File %)))
-                                  children)
+                 run-subdirs (filterv workload-run-dir? children)
                  store-root? (and (not (.isFile direct-res))
                                   (not (.isDirectory latest-dir))
                                   (empty? ts-children)
-                                  (seq sub-dirs)
-                                  (some (fn [^File sub]
-                                          (or (.isFile (io/file sub "results.edn"))
-                                              (.isDirectory (io/file sub "latest"))
-                                              (some timestamp-dir? (.listFiles sub))))
-                                        sub-dirs))]
+                                  (seq run-subdirs))]
              (if store-root?
                (reduce (fn [acc' sub]
                          (add-entry acc' (assoc (resolve-workload-dir sub) :input-path (.getPath ^File sub))))
                        acc
-                       sub-dirs)
+                       run-subdirs)
                (add-entry acc (assoc (resolve-workload-dir f) :input-path raw-path))))
 
            :else
@@ -445,12 +464,14 @@
   [{:keys [run-dir results-file input-path missing-input?]}]
   (let [path-str (if results-file (.getPath ^File results-file) (str input-path))
         inferred-from-path (infer-workload-name {} results-file)
+        inferred-knossos-fail (when (#{"register" "degraded-put-register"} inferred-from-path) false)
+        inferred-elle-fail (when (= "append" inferred-from-path) false)
         refs (vec (remove nil? (collect-evidence-refs run-dir results-file)))]
     (if missing-input?
       {:status "FAIL"
        :workload inferred-from-path
-       :knossos-outcome nil
-       :elle-outcome nil
+       :knossos-outcome inferred-knossos-fail
+       :elle-outcome inferred-elle-fail
        :clock-faults? false
        :evidence-refs refs
        :failures [{"workload" inferred-from-path
@@ -462,8 +483,8 @@
         (if-not (:ok? parsed)
           {:status "FAIL"
            :workload inferred-from-path
-           :knossos-outcome nil
-           :elle-outcome nil
+           :knossos-outcome inferred-knossos-fail
+           :elle-outcome inferred-elle-fail
            :clock-faults? false
            :evidence-refs refs
            :failures [{"workload" inferred-from-path
@@ -478,14 +499,14 @@
                 sub-issues (collect-subchecker-issues data)
                 hard-sub-issues (filterv #(false? (:valid? %)) sub-issues)
                 unknown-sub-issues (filterv #(not (false? (:valid? %))) sub-issues)
-                empty-history? (or (true? (history-file-empty? run-dir))
-                                   (and (:present? stats-info)
-                                        (or (nil? (:total-count stats-info))
+                ;; Fail closed whenever :stats is missing or reports zero/non-positive counts.
+                missing-or-empty-stats? (or (not (:present? stats-info))
+                                            (nil? (:total-count stats-info))
                                             (<= (:total-count stats-info) 0)
                                             (nil? (:ok-count stats-info))
-                                            (<= (:ok-count stats-info) 0))))
-                missing-stats-vacuous? (and (not (:present? stats-info))
-                                            (not (map? (:workload data))))
+                                            (<= (:ok-count stats-info) 0))
+                empty-history? (or (true? (history-file-empty? run-dir))
+                                   missing-or-empty-stats?)
                 knossos-out (detect-knossos-outcome workload data)
                 elle-out (detect-elle-outcome workload data)
                 clock? (detect-clock-faults data run-dir)
@@ -498,12 +519,14 @@
                          "message" "results.edn is missing top-level :valid? key"
                          "path" path-str})
 
-                  (or empty-history? missing-stats-vacuous?)
+                  empty-history?
                   (conj {"workload" workload
                          "code" "EMPTY_OR_VACUOUS_HISTORY"
                          "severity" "FAIL"
-                         "message" (str "Run produced an empty or vacuous history (count="
-                                        (:total-count stats-info) ", ok-count=" (:ok-count stats-info) ")")
+                         "message" (if (:present? stats-info)
+                                     (str "Run produced an empty or vacuous history (count="
+                                          (:total-count stats-info) ", ok-count=" (:ok-count stats-info) ")")
+                                     "results.edn is missing required :stats operation counts (fail-closed anti-vacuous guard)")
                          "path" path-str})
 
                   (or (false? valid-val) (seq hard-sub-issues))
@@ -560,6 +583,30 @@
 ;; Verdict Aggregation (Exact Shared Gate 3 JSON Contract)
 ;; ---------------------------------------------------------------------------
 
+(defn- parse-failed-workload-spec
+  "Parse a `--failed-workload` spec (`\"workload:exit-code\"`, `\"workload\"`, or map)."
+  [spec]
+  (cond
+    (map? spec)
+    (let [w (some-> (or (:workload spec) (get spec "workload")) name str/trim)]
+      (when-not (str/blank? w)
+        {:workload w
+         :exit-code (or (:exit-code spec) (get spec "exit_code") "nonzero")
+         :reason (or (:reason spec) (get spec "reason"))}))
+
+    (string? spec)
+    (let [trimmed (str/trim spec)]
+      (when-not (str/blank? trimmed)
+        (let [[w code] (str/split trimmed #":" 2)]
+          (when-not (str/blank? (str/trim w))
+            {:workload (str/trim w)
+             :exit-code (if (and code (not (str/blank? code))) (str/trim code) "nonzero")}))))
+
+    (keyword? spec)
+    {:workload (name spec) :exit-code "nonzero"}
+
+    :else nil))
+
 (defn build-cert-verdict
   "Evaluate all discovered Jepsen runs from `inputs` and assemble the exact
   Gate 3 certification verdict map (`schema_version: 1`) matching
@@ -568,25 +615,49 @@
   Options:
     - `:inputs`                      seq of `results.edn` files, run dirs, or store roots
     - `:expected-workloads`          optional seq/set of workload names that MUST be present
+    - `:failed-workloads`            optional seq of runner-level workload failures (`\"wl:rc\"` or map)
     - `:version`                     optional candidate version string (or nil)
     - `:source-sha`                  optional candidate git commit SHA (or nil)
     - `:package-sha256`              optional candidate binary/package SHA-256 (or nil)
     - `:independent-vm-clock-faults` optional explicit boolean override (else auto-detected)
     - `:generated-at-utc`            optional ISO-8601 UTC timestamp string (defaults to now)"
-  [{:keys [inputs expected-workloads version source-sha package-sha256
+  [{:keys [inputs expected-workloads failed-workloads version source-sha package-sha256
            independent-vm-clock-faults generated-at-utc]}]
   (let [discovered (discover-run-inputs (or inputs []))
-        evaluations (mapv evaluate-run discovered)
+        raw-evaluations (mapv evaluate-run discovered)
+        parsed-runner-failures (vec (keep parse-failed-workload-spec (or failed-workloads [])))
+        runner-failed-set (set (map :workload parsed-runner-failures))
+        ;; Demote any evaluation whose runner process failed (e.g. post-write crash/teardown failure)
+        evaluations (mapv (fn [{:keys [workload status knossos-outcome elle-outcome] :as ev}]
+                            (if (contains? runner-failed-set workload)
+                              (assoc ev
+                                     :status "FAIL"
+                                     :knossos-outcome (when (some? knossos-outcome) false)
+                                     :elle-outcome (when (some? elle-outcome) false))
+                              ev))
+                          raw-evaluations)
         executed-set (set (keep (fn [{:keys [workload failures]}]
                                   (when-not (some #(= "MISSING_RESULTS_EDN" (get % "code")) failures)
                                     workload))
                                 evaluations))
+        runner-failure-entries (mapv (fn [{:keys [workload exit-code reason]}]
+                                       (cond-> {"workload" workload
+                                                "code" "WORKLOAD_EXECUTION_FAILED"
+                                                "severity" "FAIL"
+                                                "message" (str "Workload '" workload "' runner failed (exit=" exit-code ")"
+                                                               (when reason (str ": " reason)))
+                                                "path" nil
+                                                "exit_code" exit-code}
+                                         reason (assoc "reason" reason)))
+                                     parsed-runner-failures)
         expected-names (->> (or expected-workloads [])
                             (map #(if (keyword? %) (name %) (str/trim (str %))))
                             (remove str/blank?)
                             distinct
                             vec)
-        missing-expected (vec (remove executed-set expected-names))
+        missing-expected (vec (remove #(or (contains? executed-set %)
+                                           (contains? runner-failed-set %))
+                                      expected-names))
         missing-failures (mapv (fn [w]
                                  {"workload" w
                                   "code" "MISSING_EXPECTED_WORKLOAD"
@@ -594,21 +665,27 @@
                                   "message" (str "Expected workload '" w "' was not executed or has no results.edn")
                                   "path" nil})
                                missing-expected)
-        no-runs-failures (when (and (empty? evaluations) (empty? missing-failures))
+        no-runs-failures (when (and (empty? evaluations)
+                                    (empty? missing-failures)
+                                    (empty? runner-failure-entries))
                            [{"workload" nil
                              "code" "NO_RUNS_FOUND"
                              "severity" "FAIL"
                              "message" "No Jepsen run directories or results.edn files were found in inputs"
                              "path" nil}])
         all-failures (vec (concat (mapcat :failures evaluations)
+                                  runner-failure-entries
                                   missing-failures
                                   no-runs-failures))
+        ;; Runner-failed workloads that never produced an evaluation still count as failed checks.
+        extra-runner-failed (count (remove (set (map :workload evaluations)) runner-failed-set))
         passed-cnt (count (filter #(= "PASS" (:status %)) evaluations))
         failed-run-cnt (count (filter #(not= "PASS" (:status %)) evaluations))
-        total-checks (+ (count evaluations) (count missing-expected))
-        failed-total (+ failed-run-cnt (count missing-expected))
+        total-checks (+ (count evaluations) extra-runner-failed (count missing-expected))
+        failed-total (+ failed-run-cnt extra-runner-failed (count missing-expected))
         has-hard-fail? (boolean (or (empty? evaluations)
                                     (seq missing-expected)
+                                    (seq runner-failure-entries)
                                     (some #(= "FAIL" (:status %)) evaluations)
                                     (some #(= "FAIL" (get % "severity")) all-failures)))
         has-inconclusive? (boolean (or (some #(= "INCONCLUSIVE" (:status %)) evaluations)
@@ -618,20 +695,27 @@
                          has-inconclusive? "INCONCLUSIVE"
                          (pos? passed-cnt) "PASS"
                          :else "FAIL")
-        readable-run-count (count (remove (fn [{:keys [failures]}]
-                                            (some #(#{"MISSING_RESULTS_EDN" "UNREADABLE_RESULTS_EDN"}
-                                                    (get % "code"))
-                                                  failures))
-                                          evaluations))
         missing-set (set missing-expected)
         knossos-outcomes (keep :knossos-outcome evaluations)
         elle-outcomes (keep :elle-outcome evaluations)
-        knossos-valid? (and (pos? readable-run-count)
-                            (not (contains? missing-set "register"))
-                            (boolean (every? true? knossos-outcomes)))
-        elle-valid? (and (pos? readable-run-count)
-                         (not (contains? missing-set "append"))
-                         (boolean (every? true? elle-outcomes)))
+        knossos-missing-or-failed? (or (contains? missing-set "register")
+                                       (contains? missing-set "degraded-put-register")
+                                       (contains? runner-failed-set "register")
+                                       (contains? runner-failed-set "degraded-put-register"))
+        elle-missing-or-failed? (or (contains? missing-set "append")
+                                    (contains? runner-failed-set "append"))
+        ;; Only report true when at least one matching workload actually executed and passed;
+        ;; return nil (JSON null) when no matching workload ran or was expected.
+        knossos-valid? (cond
+                         knossos-missing-or-failed? false
+                         (empty? knossos-outcomes) nil
+                         (every? true? knossos-outcomes) true
+                         :else false)
+        elle-valid? (cond
+                      elle-missing-or-failed? false
+                      (empty? elle-outcomes) nil
+                      (every? true? elle-outcomes) true
+                      :else false)
         clock-faults? (if (some? independent-vm-clock-faults)
                         (boolean independent-vm-clock-faults)
                         (boolean (some :clock-faults? evaluations)))
@@ -700,13 +784,16 @@
    [nil "--expected-workloads LIST" "Comma-separated list of workload names required for PASS."
     :default []
     :parse-fn parse-csv-strings]
+   [nil "--failed-workload SPEC" "Record a runner-level workload failure as WORKLOAD[:EXIT_CODE] so verdict always fails closed (repeatable)."
+    :default []
+    :assoc-fn (fn [m k v] (update m k conj v))]
    [nil "--version VER" "Candidate RustFS release version."
     :default nil]
    [nil "--source-sha SHA" "Candidate RustFS Git commit SHA."
     :default nil]
    [nil "--package-sha256 SHA256" "Candidate RustFS binary/package SHA-256 digest."
     :default nil]
-   [nil "--independent-vm-clock-faults" "Record independent-VM clock fault execution as true."
+   [nil "--[no-]independent-vm-clock-faults" "Explicitly set independent_vm_clock_faults to true or false (auto-detected if omitted)."
     :default nil]
    [nil "--strict-exit" "Exit 1 on FAIL and 2 on INCONCLUSIVE after writing verdict JSON."
     :default false]
@@ -722,6 +809,7 @@
          {:inputs inputs
           :output-path (:output options)
           :expected-workloads (:expected-workloads options)
+          :failed-workloads (:failed-workload options)
           :version (:version options)
           :source-sha (:source-sha options)
           :package-sha256 (:package-sha256 options)

@@ -185,63 +185,70 @@
 
           :present
           (let [cur-doc (:doc observed)
-                cur-seq (long (:seq cur-doc 0))
-                cur-etag (:etag observed)
-                cur-snap (:snapshot-id cur-doc)
-                cur-lineage (vec (or (:lineage cur-doc) (when cur-snap [cur-snap]) []))
-                next-seq (inc cur-seq)
-                snap-id (str "snap-" table "-" next-seq "-" n)
-                next-lineage (conj cur-lineage snap-id)
-                s-key (snapshot-key table next-seq snap-id)
-                snap-body (pr-str (build-snapshot-doc table next-seq cur-seq cur-etag cur-snap snap-id next-lineage))
-                snap-sha (s3/sha256-hex snap-body)
-                snap-stage (try
-                             (let [r (s3/put-object! conn bucket s-key snap-body)]
-                               {:ok? true :sha256 (:sha256 r)})
-                             (catch Throwable e
-                               {:ok? false :error e}))]
-            (if-not (:ok? snap-stage)
-              (let [{:keys [class status code message]} (s3/classify-exception (:error snap-stage))]
-                (assoc op :type :fail :error [:cas-pre-commit-write-failed class status code message]))
-              (let [ptr-doc (build-pointer-doc table next-seq cur-seq cur-etag cur-snap snap-id next-lineage s-key snap-sha)
-                    ptr-body (pr-str ptr-doc)
-                    ptr-sha (s3/sha256-hex ptr-body)
-                    commit-val {:table table
-                                :key p-key
-                                :seq next-seq
-                                :parent-seq cur-seq
-                                :parent-etag cur-etag
-                                :parent-snapshot-id cur-snap
-                                :snapshot-id snap-id
-                                :snapshot-key s-key
-                                :snapshot-sha256 snap-sha
-                                :pointer-sha256 ptr-sha
-                                :sha256 ptr-sha
-                                :lineage next-lineage
-                                :conditional-mode :if-match}]
-                (try
-                  (let [{:keys [etag sha256]} (s3/put-object! conn bucket p-key ptr-body
-                                                              :if-match (str "\"" cur-etag "\""))
-                        committed (assoc commit-val :etag etag :pointer-sha256 sha256 :sha256 sha256)]
-                    (swap! state (fn [s]
-                                   (-> s
-                                       (update :tables (fnil conj #{}) table)
-                                       (assoc-in [:snapshots table snap-id]
-                                                 {:snapshot-key s-key :snapshot-sha256 snap-sha
-                                                  :pointer-sha256 sha256 :seq next-seq}))))
-                    (assoc op :type :ok :value committed))
-                  (catch Throwable e
-                    (let [res (write-err op e)]
-                      (if (= :info (:type res))
-                        (do
-                          (swap! state (fn [s]
-                                         (-> s
-                                             (update :tables (fnil conj #{}) table)
-                                             (assoc-in [:snapshots table snap-id]
-                                                       {:snapshot-key s-key :snapshot-sha256 snap-sha
-                                                        :pointer-sha256 ptr-sha :seq next-seq}))))
-                          (assoc res :value commit-val))
-                        res)))))))))
+                raw-seq (:seq cur-doc)]
+            (if-not (integer? raw-seq)
+              (assoc op :type :ok :value {:corrupt-body (pr-str cur-doc)
+                                          :reason :invalid-or-nil-seq
+                                          :table table
+                                          :key p-key
+                                          :sha256 (:pointer-sha256 observed)})
+              (let [cur-seq (long raw-seq)
+                    cur-etag (:etag observed)
+                    cur-snap (:snapshot-id cur-doc)
+                    cur-lineage (vec (or (:lineage cur-doc) (when cur-snap [cur-snap]) []))
+                    next-seq (inc cur-seq)
+                    snap-id (str "snap-" table "-" next-seq "-" n)
+                    next-lineage (conj cur-lineage snap-id)
+                    s-key (snapshot-key table next-seq snap-id)
+                    snap-body (pr-str (build-snapshot-doc table next-seq cur-seq cur-etag cur-snap snap-id next-lineage))
+                    snap-sha (s3/sha256-hex snap-body)
+                    snap-stage (try
+                                 (let [r (s3/put-object! conn bucket s-key snap-body)]
+                                   {:ok? true :sha256 (:sha256 r)})
+                                 (catch Throwable e
+                                   {:ok? false :error e}))]
+                (if-not (:ok? snap-stage)
+                  (let [{:keys [class status code message]} (s3/classify-exception (:error snap-stage))]
+                    (assoc op :type :fail :error [:cas-pre-commit-write-failed class status code message]))
+                  (let [ptr-doc (build-pointer-doc table next-seq cur-seq cur-etag cur-snap snap-id next-lineage s-key snap-sha)
+                        ptr-body (pr-str ptr-doc)
+                        ptr-sha (s3/sha256-hex ptr-body)
+                        commit-val {:table table
+                                    :key p-key
+                                    :seq next-seq
+                                    :parent-seq cur-seq
+                                    :parent-etag cur-etag
+                                    :parent-snapshot-id cur-snap
+                                    :snapshot-id snap-id
+                                    :snapshot-key s-key
+                                    :snapshot-sha256 snap-sha
+                                    :pointer-sha256 ptr-sha
+                                    :sha256 ptr-sha
+                                    :lineage next-lineage
+                                    :conditional-mode :if-match}]
+                    (try
+                      (let [{:keys [etag sha256]} (s3/put-object! conn bucket p-key ptr-body
+                                                                  :if-match (str "\"" cur-etag "\""))
+                            committed (assoc commit-val :etag etag :pointer-sha256 sha256 :sha256 sha256)]
+                        (swap! state (fn [s]
+                                       (-> s
+                                           (update :tables (fnil conj #{}) table)
+                                           (assoc-in [:snapshots table snap-id]
+                                                     {:snapshot-key s-key :snapshot-sha256 snap-sha
+                                                      :pointer-sha256 sha256 :seq next-seq}))))
+                        (assoc op :type :ok :value committed))
+                      (catch Throwable e
+                        (let [res (write-err op e)]
+                          (if (= :info (:type res))
+                            (do
+                              (swap! state (fn [s]
+                                             (-> s
+                                                 (update :tables (fnil conj #{}) table)
+                                                 (assoc-in [:snapshots table snap-id]
+                                                           {:snapshot-key s-key :snapshot-sha256 snap-sha
+                                                            :pointer-sha256 ptr-sha :seq next-seq}))))
+                              (assoc res :value commit-val))
+                            res)))))))))))
 
       :cas-read
       (let [table (get-in op [:value :table] "table-0")
@@ -380,9 +387,68 @@
          (or (= :if-match (:conditional-mode v))
              (and (number? (:seq v)) (pos? (long (:seq v))))))))
 
+(defn- paired-info-ops
+  "Return `:info` commit ops matching `f-set`, annotated with their `:start`
+  invocation index."
+  [history f-set]
+  (second
+   (reduce (fn [[open acc] {:keys [f process type index] :as op}]
+             (if-not (contains? f-set f)
+               [open acc]
+               (case type
+                 :invoke [(assoc open process index) acc]
+                 :info [(dissoc open process) (conj acc (assoc op :start (get open process index)))]
+                 [(dissoc open process) acc])))
+           [{} []]
+           history)))
+
+(defn- info-commit-witness-end
+  "If indeterminate (`:info`) commit `ic` on table `t` was observed by ANY
+  completed read, subsequent `:ok` commit (via `:parent-etag` /
+  `:parent-snapshot-id` / `:lineage`), or final verification, return the
+  earliest witness completion `:index` (proving `ic` linearized at or before
+  that index). Returns `nil` when `ic` was never observed."
+  [ic paired-reads paired-ok-commits verifies]
+  (let [v (:value ic)
+        t (commit-op-table ic)
+        sid (:snapshot-id v)
+        et (:etag v)
+        psha (or (:pointer-sha256 v) (:sha256 v))
+        matches-obs? (fn [obs]
+                       (and (map? obs)
+                            (or (and sid (= sid (:snapshot-id obs)))
+                                (and sid (sequential? (:lineage obs)) (some #{sid} (:lineage obs)))
+                                (and et (= et (:etag obs)))
+                                (and psha (= psha (or (:pointer-sha256 obs) (:sha256 obs)))))))
+        read-witnesses (for [r paired-reads
+                             :let [rv (:value r)]
+                             :when (and (= t (or (:table rv) (:key rv) "table-0"))
+                                        (:found? rv)
+                                        (matches-obs? rv))]
+                         (:index r))
+        commit-witnesses (for [c paired-ok-commits
+                               :let [cv (:value c)]
+                               :when (and (= t (commit-op-table c))
+                                          (or (and sid (= sid (:parent-snapshot-id cv)))
+                                              (and sid (sequential? (:lineage cv)) (some #{sid} (:lineage cv)))
+                                              (and et (= et (:parent-etag cv)))))]
+                           (:index c))
+        verify-witnesses (for [vop verifies
+                               :let [obs (get-in vop [:value :tables t])]
+                               :when (and (:found? obs) (matches-obs? obs))]
+                           (:index vop))
+        all-witnesses (concat read-witnesses commit-witnesses verify-witnesses)]
+    (when (seq all-witnesses)
+      (apply min all-witnesses))))
+
 (defn check-cas-history
   "Core reusable Iceberg/S3 conditional-CAS linearizability verification engine.
   Used by both `conditional-cas-checker` and `rolling-upgrade-cas-checker`.
+
+  Promotes any indeterminate (`:info`) commit whose snapshot-id, ETag, or
+  payload digest is subsequently witnessed by ANY completed read, child CAS
+  commit, or final verification into the committed lineage so lost observed
+  `:info` writes and dual `:ok`+`:info` genesis winners are always caught.
 
   `opts`:
     - `:genesis-f`       operation keyword for genesis commits (default `:cas-genesis`)
@@ -413,15 +479,27 @@
                                 :index (:index op)
                                 :f (:f op)
                                 :error (:error op)}))
-        paired-ok-commits (vec (remove #(rcheck/corrupt-payload? (:value %))
-                                       (rcheck/paired-ok-ops history commit-fs)))
-        info-commits (vec (filter #(and (= :info (:type %))
-                                        (contains? commit-fs (:f %))
-                                        (map? (:value %))
-                                        (some? (get-in % [:value :snapshot-id])))
-                                  history))
+        paired-ok-commits (mapv #(assoc % :effective-end (:index %))
+                                (remove #(rcheck/corrupt-payload? (:value %))
+                                        (rcheck/paired-ok-ops history commit-fs)))
+        paired-reads (vec (remove #(rcheck/corrupt-payload? (:value %))
+                                  (rcheck/paired-ok-ops history #{read-f})))
+        verifies (vec (filter #(and (= :ok (:type %)) (= verify-f (:f %))) history))
+        info-commits (vec (filter #(let [v (:value %)]
+                                     (and (map? v)
+                                          (or (some? (:snapshot-id v))
+                                              (some? (:etag v))
+                                              (some? (:pointer-sha256 v))
+                                              (some? (:sha256 v)))))
+                                  (paired-info-ops history commit-fs)))
+        ;; Promote any :info commit witnessed by a read, child commit, or final verify
+        promoted-info-commits (vec (keep (fn [ic]
+                                           (when-let [w-end (info-commit-witness-end ic paired-reads paired-ok-commits verifies)]
+                                             (assoc ic :effective-end w-end :promoted-from-info? true)))
+                                         info-commits))
+        committed-commits (vec (concat paired-ok-commits promoted-info-commits))
         all-possible-commits (concat paired-ok-commits info-commits)
-        ;; Index written SHA-256 digests & ETags by [table snapshot-id] and [table seq]
+        ;; Index written SHA-256 digests & ETags by [table snapshot-id]
         snap-meta-by-id (reduce (fn [acc op]
                                   (let [v (:value op)
                                         t (commit-op-table op)
@@ -437,17 +515,20 @@
                                       acc)))
                                 {}
                                 all-possible-commits)
-        ok-by-table (group-by commit-op-table paired-ok-commits)
+        committed-by-table (group-by commit-op-table committed-commits)
         possible-by-table (group-by commit-op-table all-possible-commits)
 
         ;; 1. At most ONE winner for If-None-Match: * genesis creation per table
+        ;;    (including witnessed :info genesis winners!)
         genesis-errors
-        (for [[t ops] ok-by-table
+        (for [[t ops] committed-by-table
               :let [gen-wins (filterv genesis-commit? ops)]
               :when (> (count gen-wins) 1)]
           {:type :dual-genesis-winner
            :table t
-           :winners (mapv #(select-keys (:value %) [:snapshot-id :etag :seq]) gen-wins)})
+           :winners (mapv #(assoc (select-keys (:value %) [:snapshot-id :etag :seq])
+                                  :type (:type %))
+                          gen-wins)})
 
         ;; 2. Zero forked dual CAS winners on same parent ETag or same seq, and strict +1 monotonicity
         fork-and-mono-errors
@@ -497,36 +578,36 @@
                                 :seq cseq
                                 :parent-etag parent-etag
                                 :expected-parent-etags (vec prev-etags)})
-                 ;; Real-time linearizability across commits on the same table:
-                 ;; If ok commit C1 finished strictly before ok commit C2 started,
+                 ;; Real-time linearizability across committed ops (including promoted :info commits):
+                 ;; If commit C1 linearized by :effective-end strictly before C2 started,
                  ;; C2 MUST have strictly larger :seq than C1.
                  rt-violations (for [c1 ops
                                      c2 ops
                                      :let [s1 (get-in c1 [:value :seq])
                                            s2 (get-in c2 [:value :seq])]
                                      :when (and (number? s1) (number? s2)
-                                                (< (:index c1) (:start c2))
+                                                (< (:effective-end c1) (:start c2))
                                                 (<= (long s2) (long s1)))]
                                  {:type :stale-cas-linearizability-violation
                                   :table t
                                   :earlier-seq s1
-                                  :earlier-end (:index c1)
+                                  :earlier-end (:effective-end c1)
                                   :later-seq s2
                                   :later-start (:start c2)})]
              (concat dual-etag dual-seq non-mono etag-breaks rt-violations)))
-         ok-by-table)
+         committed-by-table)
 
         ;; 3. Mid-run read freshness and byte-exact SHA-256 verification
-        paired-reads (vec (remove #(rcheck/corrupt-payload? (:value %))
-                                  (rcheck/paired-ok-ops history #{read-f})))
+        ;;    Checks against ALL committed ops (both :ok AND witnessed :info commits!)
         read-errors
         (mapcat
          (fn [r]
            (let [v (:value r)
                  t (or (:table v) (:key v) "table-0")
-                 prior-ok (filter #(< (:index %) (:start r)) (get ok-by-table t))
-                 max-prior-seq (when (seq prior-ok)
-                                 (apply max (keep #(get-in % [:value :seq]) prior-ok)))
+                 prior-committed (filter #(< (:effective-end %) (:start r)) (get committed-by-table t))
+                 max-prior-seq (when (seq prior-committed)
+                                 (let [seqs (keep #(get-in % [:value :seq]) prior-committed)]
+                                   (when (seq seqs) (apply max seqs))))
                  found? (:found? v)
                  obs-seq (:seq v)
                  obs-sid (:snapshot-id v)
@@ -559,17 +640,18 @@
                       :expected (:snapshot-sha256 meta) :actual obs-snap-sha}))))
          paired-reads)
 
-        ;; 4. Final multi-endpoint verification: gap-free lineage, zero lost updates,
-        ;;    byte-exact SHA-256 on every surviving endpoint, and cross-node agreement
-        verifies (vec (filter #(and (= :ok (:type %)) (= verify-f (:f %))) history))
+        ;; 4. Final multi-endpoint verification: gap-free lineage, zero lost updates
+        ;;    (including witnessed :info commits!), byte-exact SHA-256 on every surviving
+        ;;    endpoint, and cross-node agreement
         final-errors
         (concat
          (for [vop verifies
                :let [ep (get-in vop [:value :endpoint])
                      tables-map (get-in vop [:value :tables] {})]
-               [t ok-ops] ok-by-table
+               [t committed-ops] committed-by-table
                :let [obs (get tables-map t)
-                     max-ok-seq (apply max (keep #(get-in % [:value :seq]) ok-ops))
+                     committed-seqs (keep #(get-in % [:value :seq]) committed-ops)
+                     max-committed-seq (when (seq committed-seqs) (apply max committed-seqs))
                      all-possible-seqs (set (keep #(get-in % [:value :seq]) (get possible-by-table t)))
                      found? (boolean (:found? obs))
                      final-seq (:seq obs)
@@ -578,14 +660,15 @@
                      final-lineage (:lineage obs)
                      final-snaps (:snapshots obs)
                      final-meta (when final-sid (get snap-meta-by-id [t final-sid]))]
+               :when (some? max-committed-seq)
                err (cond-> []
                      (not found?)
-                     (conj {:type :cas-table-lost :endpoint ep :table t :max-acked-seq max-ok-seq})
+                     (conj {:type :cas-table-lost :endpoint ep :table t :max-acked-seq max-committed-seq})
 
-                     (and found? (or (not (number? final-seq)) (< (long final-seq) (long max-ok-seq))))
+                     (and found? (or (not (number? final-seq)) (< (long final-seq) (long max-committed-seq))))
                      (conj {:type :lost-cas-commit
                             :endpoint ep :table t
-                            :expected-min-seq max-ok-seq :actual-seq final-seq})
+                            :expected-min-seq max-committed-seq :actual-seq final-seq})
 
                      (and found? final-meta (:pointer-sha256 final-meta) final-ptr-sha
                           (not= (:pointer-sha256 final-meta) final-ptr-sha))
@@ -601,16 +684,19 @@
                             :endpoint ep :table t :final-seq final-seq
                             :lineage-length (count final-lineage)})
 
-                     ;; Every acknowledged commit MUST be present at its exact sequence slot in lineage
+                     ;; Every committed (acked or witnessed :info) commit MUST be present at its exact sequence slot
                      (and found? (sequential? final-lineage))
-                     (into (for [cop ok-ops
-                                 :let [cseq (long (get-in cop [:value :seq]))
-                                       csid (get-in cop [:value :snapshot-id])
+                     (into (for [cop committed-ops
+                                 :let [raw-cseq (get-in cop [:value :seq])
+                                       csid (get-in cop [:value :snapshot-id])]
+                                 :when (and (number? raw-cseq) csid)
+                                 :let [cseq (long raw-cseq)
                                        at-slot (when (and (<= 0 cseq) (< cseq (count final-lineage)))
                                                  (nth final-lineage cseq))]
-                                 :when (and csid (not= csid at-slot))]
+                                 :when (not= csid at-slot)]
                              {:type :lost-cas-commit
                               :endpoint ep :table t :seq cseq
+                              :promoted-from-info? (boolean (:promoted-from-info? cop))
                               :expected-snapshot-id csid :actual-at-slot at-slot}))
 
                      ;; Even when lineage is not provided, verify 0..final-seq has no missing commits
@@ -622,7 +708,7 @@
 
                      ;; Verify every committed snapshot payload read back from this endpoint
                      (and found? (map? final-snaps))
-                     (into (for [cop ok-ops
+                     (into (for [cop committed-ops
                                  :let [csid (get-in cop [:value :snapshot-id])
                                        exp-sha (get-in cop [:value :snapshot-sha256])
                                        s-obs (get final-snaps csid)]
@@ -669,9 +755,10 @@
                (seq errors) false
                (empty? verifies) :unknown
                :else true)
-     :tables-checked (count ok-by-table)
+     :tables-checked (count committed-by-table)
      :genesis-commits genesis-count
      :cas-transitions cas-transitions
+     :promoted-info-commits (count promoted-info-commits)
      :min-required-transitions min-req
      :mid-reads (count paired-reads)
      :verified-endpoints (count verifies)
