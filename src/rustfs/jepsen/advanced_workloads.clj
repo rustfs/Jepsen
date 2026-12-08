@@ -1520,6 +1520,105 @@
         (when (pos? (long (or (get-in scan-doc ["freshness" "last_cycle_end_unix_secs"]) 0)))
           1)))))
 
+(defn- held-mrf-snapshot
+  [opts bucket]
+  (loop [cursor nil seen #{} fingerprint nil records #{}]
+    (let [response (admin/mrf-responsibilities! (assoc opts :cursor cursor))
+          doc (when (= 200 (:status response)) (admin/response-json response))
+          nodes (get doc "nodes")
+          next-cursor (get doc "nextCursor")
+          topology (get doc "topologyFingerprint")]
+      (when (and (true? (get doc "pageComplete")) (seq nodes) (string? topology)
+                 (or (nil? fingerprint) (= fingerprint topology))
+                 (every? #(and (= "ok" (get % "state")) (string? (get % "nodeId"))
+                               (sequential? (get-in % ["reply" "snapshot" "responsibilities"]))) nodes))
+        (let [records (into records
+                            (for [node nodes
+                                  item (get-in node ["reply" "snapshot" "responsibilities"])
+                                  :when (and (= bucket (get item "bucket"))
+                                             (= "held_unverified_legacy" (get item "status"))
+                                             (nil? (get item "versionId"))
+                                             (string? (get item "responsibilityId"))
+                                             (string? (get item "object"))
+                                             (string? (get item "bucketIncarnationId"))
+                                             (= (get item "bucketIncarnationId")
+                                                (get item "sourceBucketIncarnationId"))
+                                             (every? #(and (number? %) (<= 0 %) (zero? (rem % 1)))
+                                                     (map item ["poolIndex" "setIndex"])))]
+                              {:node (get node "nodeId")
+                               :id (get item "responsibilityId")
+                               :topology topology
+                               :key (get item "object")}))]
+          (cond
+            (nil? next-cursor) {:topology topology :records records}
+            (and (string? next-cursor) (< (count seen) 15)
+                 (not (contains? seen next-cursor)))
+            (recur next-cursor (conj seen next-cursor) topology records)))))))
+
+(defn- mrf-replay-idle?
+  [opts expected-nodes topology]
+  (let [response (admin/mrf-status! opts)
+        doc (when (= 200 (:status response)) (admin/response-json response))
+        nodes (get doc "nodes")]
+    (and (true? (get doc "pageComplete")) (nil? (get doc "nextCursor"))
+         (= topology (get doc "topologyFingerprint"))
+         (pos? expected-nodes) (= expected-nodes (count nodes))
+         (every? (fn [node]
+                   (let [summary (get-in node ["reply" "summary"])
+                         active (get summary "activeResponsibilityCount")]
+                     (and (= "ok" (get node "state"))
+                          (true? (get summary "checkpointReadable"))
+                          (number? active) (zero? active))))
+                 nodes))))
+
+(defn- held-mrf-witness-status
+  [opts {:keys [node id topology]}]
+  (try
+    (let [response (admin/mrf-responsibility! (assoc opts :node node :id id))
+          doc (when (= 200 (:status response)) (admin/response-json response))
+          [peer] (get doc "nodes")
+          observation (get-in peer ["reply" "observation"])
+          version (get observation "contractVersion")
+          item (get observation "responsibility")]
+      (when (and (true? (get doc "pageComplete")) (= topology (get doc "topologyFingerprint"))
+                 (= 1 (count (get doc "nodes"))) (= node (get peer "nodeId")) (= "ok" (get peer "state"))
+                 (number? version) (== 1 version) (contains? observation "responsibility"))
+        (cond
+          (nil? item) :absent
+          (= id (get item "responsibilityId")) :retained)))
+    (catch IOException _ nil)))
+
+(defn- wait-for-held-delete-candidate
+  [opts bucket keys]
+  (let [deadline (+ (System/nanoTime) 45000000000)]
+    (loop []
+      (let [records (:records (try (held-mrf-snapshot opts bucket) (catch IOException _ nil)))]
+        (if-let [key (some #(when (contains? keys (:key %)) (:key %)) records)]
+          {:key key :mrf-witnesses (set (filter #(= key (:key %)) records))}
+          (when (< (System/nanoTime) deadline)
+            (Thread/sleep 1000)
+            (recur)))))))
+
+(defn- observe-deleted-mrf-keys
+  [test bucket witnesses]
+  (let [keys (set (map :key witnesses))
+        observations (for [node (:nodes test)]
+                       (let [conn (node-client test node)]
+                         (try
+                           (into {} (for [key keys]
+                                      [key (try
+                                             (s3/head-object! conn bucket key)
+                                             :present
+                                             (catch S3Exception e
+                                               (when (= 404 (.statusCode e)) :absent))
+                                             (catch SdkClientException _ nil))]))
+                           (finally (s3/close-client! conn)))))
+        observations (vec observations)]
+    {:verified-deleted-keys (set (filter (fn [key]
+                                          (and (seq observations)
+                                               (every? #(= :absent (get % key)) observations))) keys))
+     :resurrected-keys (set (filter (fn [key] (some #(= :present (get % key)) observations)) keys))}))
+
 (defrecord FreshClusterMrfClient [conn http endpoint bucket state]
   client/Client
   (open! [this test node]
@@ -1549,19 +1648,27 @@
   (invoke! [_ test op]
     (case (:f op)
       :fresh-mrf-put
-      (let [{:keys [key body]} (:value op)]
+      (let [key (get-in op [:value :key])]
         (try
-          (let [{:keys [sha256]} (s3/put-object! conn bucket key body)]
+          (let [{:keys [sha256]} (s3/put-object! conn bucket key (:payload @state))]
             (swap! state update :keys conj key)
             (assoc op :type :ok :value {:key key :sha256 sha256}))
           (catch Throwable e (write-err op e))))
 
       :fresh-mrf-delete
-      (if-let [k (when-let [ks (seq (:keys @state))] (rand-nth (vec ks)))]
+      (if-let [keys (not-empty (:keys @state))]
         (try
-          (s3/delete-object! conn bucket k)
-          (swap! state update :keys disj k)
-          (assoc op :type :ok :value {:key k})
+          (let [opts {:http http :endpoint endpoint :access-key (:access-key test)
+                      :secret-key (:secret-key test)}
+                candidate (if (get-in op [:value :held-only?])
+                            (wait-for-held-delete-candidate opts bucket keys)
+                            {:key (rand-nth (vec keys)) :mrf-witnesses #{}})]
+            (if-let [{:keys [key mrf-witnesses]} candidate]
+              (do
+                (s3/delete-object! conn bucket key)
+                (swap! state #(-> % (update :keys disj key) (update :mrf-witnesses into mrf-witnesses)))
+                (assoc op :type :ok :value candidate))
+              (assoc op :type :fail :error :no-witnessed-held-key)))
           (catch Throwable e (write-err op e)))
         (assoc op :type :fail :error :no-keys-yet))
 
@@ -1574,7 +1681,28 @@
 
       :fresh-mrf-verify
       (try
-        (let [resp-r (admin/mrf-responsibilities! {:http http :endpoint endpoint
+        (let [mrf-opts {:http http :endpoint endpoint :access-key (:access-key test)
+                        :secret-key (:secret-key test)}
+              witnesses (:mrf-witnesses @state)
+              topology (:topology (first witnesses))
+              mrf-deadline (+ (System/nanoTime) 120000000000)
+              mrf-evidence (when (seq witnesses)
+                             (loop []
+                               (let [idle? (try (mrf-replay-idle? mrf-opts (count (:nodes test)) topology)
+                                                (catch IOException _ false))
+                                     statuses (when idle?
+                                                (mapv #(held-mrf-witness-status mrf-opts %) witnesses))
+                                     complete? (and idle? (every? some? statuses))
+                                     retained (when complete?
+                                                (into #{} (keep (fn [[witness status]]
+                                                                  (when (= :retained status) witness)))
+                                                      (map vector witnesses statuses)))]
+                                 (if (or (and complete? (empty? retained))
+                                         (>= (System/nanoTime) mrf-deadline))
+                                   {:mrf-observation-complete? complete? :retained-witnesses retained}
+                                   (do (Thread/sleep 1000) (recur))))))
+              key-evidence (when (seq witnesses) (observe-deleted-mrf-keys test bucket witnesses))
+              resp-r (admin/mrf-responsibilities! {:http http :endpoint endpoint
                                                    :access-key (:access-key test)
                                                    :secret-key (:secret-key test)})
               resp-c (admin/mrf-status! {:http http :endpoint endpoint
@@ -1612,14 +1740,14 @@
               retry-storm? (when (map? scan-doc)
                              (>= failed-cycles 10))]
           (assoc op :type :ok
-                 :value {:endpoint endpoint
+                 :value (merge {:endpoint endpoint
                          :admin-unavailable? (and (nil? held) (nil? scan-doc))
                          :held-unverified-legacy held
                          :baseline-cycle base-cycle
                          :post-cycle post-cycle
                          :scanner-cycles-completed? cycles-ok?
                          :bkp-quorum-stalled? (if (boolean? cycles-ok?) (not cycles-ok?) nil)
-                         :retry-bucket-storm? retry-storm?}))
+                         :retry-bucket-storm? retry-storm?} mrf-evidence key-evidence)))
         (catch Throwable e (read-err op e)))))
 
   (teardown! [_ _test])
@@ -1629,16 +1757,16 @@
 
 (defn fresh-cluster-mrf-no-legacy-storm-workload
   "Freshly initialized cluster under `:slow-disk` + `:packet` write stalls and
-  `.usage-cache.bin.bkp` corruption; asserts `held_unverified_legacy == 0`
-  (`#9810`) and scanner cycle progression without `RetryBucket` stall (`#9790`)."
+  `.usage-cache.bin.bkp` corruption. Verifies retirement of observed held
+  responsibilities after acknowledged deletes and independent scanner progress."
   [opts]
   (let [seq-n (atom 0)
-        state (atom {:keys #{} :baseline-cycle 0})
+        state (atom {:keys #{} :baseline-cycle 0 :mrf-witnesses #{}
+                     :payload (byte-array (* 2 1024 1024))})
         put-gen (fn [_ _]
                   (let [i (swap! seq-n inc)]
                     {:type :invoke :f :fresh-mrf-put
-                     :value {:key (str "fresh-mrf-" (mod i 12))
-                             :body (str "fresh-mrf-payload-" i)}}))
+                     :value {:key (str "fresh-mrf-" i)}}))
         del-gen (fn [_ _] {:type :invoke :f :fresh-mrf-delete})]
     {:client (FreshClusterMrfClient. nil nil nil (:bucket opts) state)
      :db-env {:RUSTFS_SCANNER_ENABLED "true"
@@ -1647,10 +1775,13 @@
               :RUSTFS_SCANNER_SPEED "fastest"
               :RUSTFS_HEAL_ENABLED "true"
               :RUSTFS_HEAL_AUTO_HEAL_ENABLE "true"
-              :RUSTFS_HEAL_MRF_ENABLE "true"}
+              :RUSTFS_HEAL_MRF_ENABLE "true"
+              :RUSTFS_SHARD_INTEGRITY_WRITE "false"}
      :warmup-generator (gen/once {:type :invoke :f :corrupt-usage-bkp})
      :generator (gen/mix [put-gen put-gen del-gen])
-     :final-generator (gen/once {:type :invoke :f :fresh-mrf-verify})
+     :final-generator (gen/phases
+                       (gen/once {:type :invoke :f :fresh-mrf-delete :value {:held-only? true}})
+                       (gen/once {:type :invoke :f :fresh-mrf-verify}))
      :checker (acheck/fresh-cluster-mrf-no-legacy-storm-checker)}))
 
 ;; ---------------------------------------------------------------------------

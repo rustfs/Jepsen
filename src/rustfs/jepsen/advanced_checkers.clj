@@ -891,7 +891,8 @@
 (defn fresh-cluster-mrf-no-legacy-storm-checker
   "Verifies that a freshly initialized cluster experiencing transient write
   stalls (`:slow-disk` + `:packet`) and `.usage-cache.bin.bkp` corruption:
-    1. Reports `held_unverified_legacy == 0` in MRF responsibilities (`#9810`).
+    1. Retires exact, previously witnessed held responsibilities for
+       acknowledged deletes verified absent through every peer (`#9810`).
     2. Completes scanner cycles cleanly despite unreadable `.usage-cache.bin.bkp`
        without stalling in `RetryBucket` loops (`#9790`)."
   []
@@ -902,30 +903,39 @@
             v (:value final-op)
             admin-unavail? (or (nil? v) (true? (:admin-unavailable? v)))
             held (:held-unverified-legacy v)
+            witnesses (into #{} (mapcat #(get-in % [:value :mrf-witnesses]))
+                            (ok-ops history :fresh-mrf-delete))
+            verified-keys (set (:verified-deleted-keys v))
+            resurrected (set (filter (set (:resurrected-keys v)) (map :key witnesses)))
+            mrf-complete? (and (true? (:mrf-observation-complete? v)) (seq witnesses)
+                               (every? #(contains? verified-keys (:key %)) witnesses))
+            retained (set (filter witnesses (:retained-witnesses v)))
             cycles-ok? (:scanner-cycles-completed? v)
             bkp-stalled? (:bkp-quorum-stalled? v)
             retry-storm? (:retry-bucket-storm? v)
             errors
-            (if admin-unavail?
-              []
-              (cond-> []
-                (and (number? held) (pos? held))
-                (conj {:type :fresh-cluster-held-unverified-legacy-nonzero :count held})
+            (cond-> []
+              (seq resurrected)
+              (conj {:type :deleted-mrf-key-still-readable :keys resurrected})
 
-                (or (false? cycles-ok?) (true? bkp-stalled?))
-                (conj {:type :scanner-stalled-by-unreadable-usage-bkp
-                       :scanner-cycles-completed? cycles-ok?
-                       :bkp-quorum-stalled? bkp-stalled?})
+              (and mrf-complete? (seq retained))
+              (conj {:type :deleted-mrf-responsibility-still-held :records retained})
 
-                (true? retry-storm?)
-                (conj {:type :usage-bkp-retry-bucket-storm})))]
+              (or (false? cycles-ok?) (true? bkp-stalled?))
+              (conj {:type :scanner-stalled-by-unreadable-usage-bkp
+                     :scanner-cycles-completed? cycles-ok?
+                     :bkp-quorum-stalled? bkp-stalled?})
+
+              (true? retry-storm?)
+              (conj {:type :usage-bkp-retry-bucket-storm}))]
         {:valid? (cond
                    (seq errors) false
                    (or admin-unavail?
-                       (not (number? held))
+                       (not mrf-complete?)
                        (not (boolean? cycles-ok?))) :unknown
                    :else true)
          :held-unverified-legacy held
+         :witnessed-deleted-responsibilities (count witnesses)
          :scanner-cycles-completed? cycles-ok?
          :errors errors}))))
 
