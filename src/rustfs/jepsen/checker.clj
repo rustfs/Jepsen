@@ -329,8 +329,9 @@
        exact [key VersionId] was explicitly deleted, and never resurrects after
        an explicit :delete-version completed before the read started.
     3. Reading by VersionId always matches the exact SHA-256 recorded on PUT.
-    4. Final ListObjectVersions includes every live acknowledged version and
-       delete marker, excludes explicitly deleted versions, has zero duplicates,
+    4. Final ListObjectVersions includes every acknowledged version and delete
+       marker unless it could have been hard deleted, excludes acknowledged hard
+       deletes, has zero duplicates,
        enforces a single `isLatest=true` per key when present, and agrees across nodes.
     5. Final GetObject (no VersionId) agrees with the terminal real-time state
        including SHA-256 computed for `:info` puts, and agrees across nodes.
@@ -416,6 +417,14 @@
             ;; deleting the latest delete-marker can legally restore an older version,
             ;; and deleting the latest version can reveal a prior version or absence.
             by-key-intervals (mutation-intervals history #{:put-version :delete-marker :delete-version})
+            ambiguous-delete-starts
+            (reduce (fn [starts {:keys [key f type start value]}]
+                      (let [vid (:version-id value)]
+                        (if (and (= :delete-version f) (= :info type) (not (blank-version-id? vid)))
+                          (update starts [key vid] (fnil min start) start)
+                          starts)))
+                    {}
+                    (mapcat val by-key-intervals))
             all-known-shas-by-key
             (reduce (fn [acc [[k _] sha]]
                       (if sha (update acc k (fnil conj #{}) sha) acc))
@@ -466,7 +475,11 @@
             final-lists (filter #(= :final-list-versions (:f %)) ok-ops)
             final-list-errors
             (for [op final-lists
-                  :let [raw-versions (or (get-in op [:value :versions]) [])
+                  :let [allowed-absent? (fn [id]
+                                          (or (contains? del-versions id)
+                                              (when-some [start (get ambiguous-delete-starts id)]
+                                                (< start (:index op)))))
+                        raw-versions (or (get-in op [:value :versions]) [])
                         raw-markers (or (get-in op [:value :delete-markers]) [])
                         ver-counts (frequencies (map (juxt :key :version-id) raw-versions))
                         marker-counts (frequencies (map (juxt :key :version-id) raw-markers))
@@ -493,13 +506,13 @@
                        latest-errors
                        resurrected-in-list
                        (for [[[k vid] _] known-versions
-                             :when (and (not (contains? del-versions [k vid]))
+                             :when (and (not (allowed-absent? [k vid]))
                                         (not (contains? listed-versions [k vid])))]
                          {:type :version-missing-from-final-listing
                           :key k :version-id vid})
                        (for [[k vid] known-markers
                              :when (and (not (blank-version-id? vid))
-                                        (not (contains? del-versions [k vid]))
+                                        (not (allowed-absent? [k vid]))
                                         (not (contains? listed-markers [k vid])))]
                          {:type :delete-marker-missing-from-final-listing
                           :key k :version-id vid}))]
