@@ -101,6 +101,67 @@
           (is (false? (:valid? result)))
           (is (some #{error} (map :type (:errors result)))))))))
 
+(deftest versioned-delete-log-crash-recovery-checker-test
+  (let [absent "crash-delete-log-absent"
+        replaced "crash-delete-log-replaced"
+        versioned-keys ["crash-versioned-a" "crash-versioned-b"]
+        chk (rcheck/crash-recovery-checker {:absent absent :replaced replaced :versioned-keys versioned-keys})
+        test {:nodes ["n1" "n2"]}
+        pair (fn [process f value]
+               [{:process process :type :invoke :f f :value value}
+                {:process process :type :ok :f f :value value}])
+        seeds (mapcat (fn [[f value]] (pair 0 f value))
+                      [[:durable-put {:key absent :sha256 "deleted"}]
+                       [:durable-put {:key replaced :sha256 "old"}]
+                       [:durable-delete {:key replaced}]
+                       [:durable-put {:key replaced :sha256 "replacement"}]
+                       [:durable-delete {:key absent}]])
+        versions (for [key versioned-keys role [:retained :target]]
+                   {:key key :role role :version-id (str key "-" (name role))
+                    :sha256 (str key "-sha-" (name role))})
+        versions-by-role (group-by :role versions)
+        version-puts (mapcat #(pair 0 :durable-version-put %) versions)
+        targets (mapv #(select-keys % [:key :version-id]) (:target versions-by-role))
+        batch (pair 0 :durable-version-batch-delete {:targets targets :deleted targets :errors []})
+        crash {:process :nemesis :type :info :f :crash-all :value {"n1" :killed "n2" :killed}}
+        restart {:process :nemesis :type :info :f :restart-all :value {"n1" :started "n2" :started}}
+        retained (:retained versions-by-role)
+        versioned {:objects (into {} (for [{:keys [key version-id sha256]} retained
+                                           :let [found {:found? true :version-id version-id :sha256 sha256}]]
+                                       [key {:target {:found? false} :retained found :latest found}]))
+                   :listing {:versions (mapv #(assoc (select-keys % [:key :version-id]) :latest? true) retained)
+                             :delete-markers []}}
+        read-pair (fn [p endpoint observations]
+                    (pair p :crash-final-verify
+                          {:endpoint endpoint :listed-keys [replaced]
+                           :objects {absent {:found? false} replaced {:found? true :sha256 "replacement"}}
+                           :versioned observations}))
+        n1 (read-pair 0 "http://n1:9000" versioned)
+        n2 (read-pair 1 "http://n2:9000" versioned)
+        check (fn [& phases] (checker/check chk test (mk-history (apply concat seeds version-puts phases)) {}))]
+    (testing "requires exact batch acknowledgements and reads from all nodes after the restart"
+      (is (true? (:valid? (check batch [crash restart] n1 n2))))
+      (is (= :unknown (:valid? (check batch [crash restart] n1))))
+      (is (= :unknown (:valid? (check [crash] batch [restart] n1 n2))))
+      (let [partial (assoc-in batch [1 :value :deleted] [(first targets)])
+            result (check partial [crash restart] n1 n2)]
+        (is (false? (:valid? result)))
+        (is (= :unexpected-version-batch-acknowledgement (-> result :errors first :type)))))
+    (testing "rejects resurrected versions, lost older bytes and stale or duplicate version listings on one peer"
+      (let [key (first versioned-keys)
+            invalid [{:data (assoc-in versioned [:objects key :target :found?] true)
+                      :error :unexpected-version-after-crash}
+                     {:data (assoc-in versioned [:objects key :retained :sha256] "corrupt")
+                      :error :unexpected-version-after-crash}
+                     {:data (update-in versioned [:listing :versions] conj (first targets))
+                      :error :unexpected-versions-listed-after-crash}
+                     {:data (assoc-in versioned [:objects key :latest :version-id] (:version-id (first targets)))
+                      :error :unexpected-version-after-crash}]]
+        (doseq [{:keys [data error]} invalid]
+          (let [result (check batch [crash restart] n1 (read-pair 1 "http://n2:9000" data))]
+            (is (false? (:valid? result)))
+            (is (some #{error} (map :type (:errors result))))))))))
+
 (deftest delete-log-crash-recovery-generator-test
   (let [opts {:workload :crash-recovery :topology :4x1 :host-template "n%d" :pools 1
               :nodes ["n1" "n2" "n3" "n4"] :concurrency 4 :rate 10 :time-limit 10
@@ -113,7 +174,8 @@
                              (and (= :info (:type %)) (= :nemesis (:process %))))
                         events)]
     (is (= [:durable-put :durable-put :durable-delete :durable-put :durable-delete
-            :crash-all :restart-all :wait-cluster-ready
+            :durable-version-put :durable-version-put :durable-version-put :durable-version-put
+            :durable-version-batch-delete :crash-all :restart-all :wait-cluster-ready
             :crash-final-verify :crash-final-verify :crash-final-verify :crash-final-verify]
            (mapv :f invokes)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"requires --faults crash-all"

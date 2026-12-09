@@ -81,8 +81,9 @@
 
 (defn- observe-object [conn bucket key & {:keys [version-id]}]
   (try
-    (let [{:keys [sha256 etag bytes]} (s3/get-object! conn bucket key :version-id version-id)]
-      {:found? true :sha256 sha256 :etag etag :size (alength ^bytes bytes)})
+    (let [{:keys [sha256 etag bytes] returned-id :version-id} (s3/get-object! conn bucket key :version-id version-id)]
+      (cond-> {:found? true :sha256 sha256 :etag etag :size (alength ^bytes bytes)}
+        returned-id (assoc :version-id returned-id)))
     (catch Throwable e
       (if (= :not-found (:class (s3/classify-exception e)))
         {:found? false}
@@ -91,6 +92,16 @@
 ;; ---------------------------------------------------------------------------
 ;; 1. Crash-Recovery / Power-Loss Durability Barrier Workload
 ;; ---------------------------------------------------------------------------
+
+(defn- observe-crash-versions
+  [conn {:keys [versioned-bucket version-ids]}]
+  {:objects (into {}
+                  (for [[key {:keys [retained target]}] version-ids
+                        :when (and retained target)]
+                    [key {:retained (observe-object conn versioned-bucket key :version-id retained)
+                          :target (observe-object conn versioned-bucket key :version-id target)
+                          :latest (observe-object conn versioned-bucket key)}]))
+   :listing (s3/list-versions! conn versioned-bucket)})
 
 (defrecord CrashRecoveryClient [conn endpoint bucket state]
   client/Client
@@ -103,6 +114,8 @@
     (let [c (node-client test (first (:nodes test)))]
       (try
         (s3/ensure-bucket! c bucket :versioned? false)
+        (when-let [versioned-bucket (:versioned-bucket @state)]
+          (s3/ensure-bucket! c versioned-bucket :versioned? true))
         (finally (s3/close-client! c)))))
 
   (invoke! [_ _test op]
@@ -131,6 +144,30 @@
           (catch Throwable e
             (write-err op e))))
 
+      :durable-version-put
+      (let [{:keys [key role seed]} (:value op)
+            body (s3/deterministic-payload-bytes seed 4096)]
+        (try
+          (let [{:keys [sha256 version-id]} (s3/put-object! conn (:versioned-bucket @state) key body)]
+            (if (or (str/blank? version-id) (= "null" version-id))
+              (assoc op :type :fail :error :version-id-required)
+              (do
+                (swap! state assoc-in [:version-ids key role] version-id)
+                (assoc op :type :ok :value {:key key :role role :version-id version-id :sha256 sha256}))))
+          (catch Throwable e
+            (write-err op e))))
+
+      :durable-version-batch-delete
+      (let [targets (mapv (fn [key] {:key key :version-id (get-in @state [:version-ids key :target])})
+                          (:value op))]
+        (if (some (comp nil? :version-id) targets)
+          (assoc op :type :fail :error :missing-acknowledged-target-version)
+          (try
+            (let [result (s3/delete-objects! conn (:versioned-bucket @state) targets)]
+              (assoc op :type :ok :value (assoc result :targets targets)))
+            (catch Throwable e
+              (write-err op e)))))
+
       :crash-final-verify
       (try
         (let [listed (mapv :key (s3/list-objects! conn bucket :prefix "crash-"))
@@ -139,10 +176,11 @@
                             (for [k all-keys]
                               [k (observe-object conn bucket k)]))]
           (assoc op :type :ok
-                 :value {:endpoint endpoint
-                         :listed-keys listed
-                         :duplicate-in-list? (not= (count listed) (count (set listed)))
-                         :objects objects}))
+                 :value (cond-> {:endpoint endpoint
+                                 :listed-keys listed
+                                 :duplicate-in-list? (not= (count listed) (count (set listed)))
+                                 :objects objects}
+                          (:versioned-bucket @state) (assoc :versioned (observe-crash-versions conn @state)))))
         (catch Throwable e
           (read-err op e)))))
 
@@ -158,7 +196,9 @@
         non-inline-size (topo/non-inline-object-bytes topo-kw false)
         key-count (:key-count opts 8)
         seq-n (atom 0)
-        state (atom {:keys #{}})
+        delete-log? (= "true" (get-in opts [:rustfs-env :RUSTFS_DELETE_LOG_ENABLE]))
+        state (atom (cond-> {:keys #{}}
+                      delete-log? (assoc :versioned-bucket (str "crash-versions-" (random-uuid)))))
         put-gen (fn [_ _]
                   (let [i (swap! seq-n inc)
                         k (str "crash-k-" (mod i key-count))
@@ -167,7 +207,6 @@
                     {:type :invoke :f :durable-put :value {:key k :seed i :size size}}))
         del-gen (fn [_ _]
                   {:type :invoke :f :durable-delete :value {:key (str "crash-k-" (rand-int key-count))}})
-        delete-log? (= "true" (get-in opts [:rustfs-env :RUSTFS_DELETE_LOG_ENABLE]))
         final-gen (gen/each-node (gen/once {:type :invoke :f :crash-final-verify}))
         workload {:client (CrashRecoveryClient. nil nil (:bucket opts) state)
                   :generator (gen/mix [put-gen put-gen put-gen del-gen])
@@ -176,6 +215,12 @@
     (if delete-log?
       (let [absent "crash-delete-log-absent"
             replaced "crash-delete-log-replaced"
+            versioned-keys ["crash-versioned-a" "crash-versioned-b"]
+            versioned-puts (map-indexed
+                            (fn [i [key role]]
+                              (gen/once {:type :invoke :f :durable-version-put
+                                         :value {:key key :role role :seed (+ i 4)}}))
+                            (for [key versioned-keys role [:retained :target]] [key role]))
             put-once (fn [key seed] (gen/once {:type :invoke :f :durable-put :value {:key key :seed seed :size 4096}}))
             delete-once (fn [key] (gen/once {:type :invoke :f :durable-delete :value {:key key}}))]
         (when-not (= #{:crash-all} (:faults opts))
@@ -185,15 +230,18 @@
                (fn [_ _ recovery-gen]
                  (gen/phases
                   (gen/clients
-                   (gen/phases (put-once absent 1)
-                               (put-once replaced 2)
-                               (delete-once replaced)
-                               (put-once replaced 3)
-                               (delete-once absent)))
+                   (apply gen/phases (concat [(put-once absent 1)
+                                              (put-once replaced 2)
+                                              (delete-once replaced)
+                                              (put-once replaced 3)
+                                              (delete-once absent)]
+                                             versioned-puts
+                                             [(gen/once {:type :invoke :f :durable-version-batch-delete
+                                                         :value versioned-keys})])))
                   (gen/nemesis (gen/once {:type :info :f :crash-all}))
                   recovery-gen
                   (gen/clients final-gen)))
-               :checker (rcheck/crash-recovery-checker {:absent absent :replaced replaced})))
+               :checker (rcheck/crash-recovery-checker {:absent absent :replaced replaced :versioned-keys versioned-keys})))
       workload)))
 
 ;; ---------------------------------------------------------------------------

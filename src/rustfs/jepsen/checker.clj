@@ -812,8 +812,59 @@
 ;; 6. Crash-Recovery / Power-Loss Durability Barrier Checker
 ;; ---------------------------------------------------------------------------
 
+(defn- crash-version-acknowledgements
+  [history versioned-keys]
+  (let [puts (paired-ok-ops history #{:durable-version-put})
+        batches (paired-ok-ops history #{:durable-version-batch-delete})
+        batch (first batches)
+        values (mapv :value puts)
+        roles (for [key versioned-keys role [:retained :target]] [key role])
+        by-role (group-by :role values)
+        identities #(mapv (fn [x] (select-keys x [:key :version-id])) %)
+        targets (frequencies (identities (:target by-role)))
+        {:keys [deleted errors] requested :targets} (:value batch)
+        seeded? (and (= roles (map (juxt :key :role) values))
+                     (= (count values) (count (set (map :version-id values))))
+                     (every? #(and (not (blank-version-id? (:version-id %)))
+                                   (seq (:sha256 %))) values)
+                     (every? (fn [[a b]] (< (:index a) (:start b))) (partition 2 1 puts)))
+        expected-response? (and (vector? deleted) (vector? errors) (empty? errors)
+                                (not-any? :delete-marker? deleted)
+                                (= targets (frequencies (identities requested))
+                                   (frequencies (identities deleted))))
+        acked? (and seeded? (= 1 (count batches))
+                     (< (:index (last puts)) (:start batch) (:index batch))
+                     expected-response?)]
+    {:acked? acked?
+     :after (when acked? (:index batch))
+     :retained (:retained by-role)
+     :errors (when (and seeded? batch (not expected-response?))
+               [{:type :unexpected-version-batch-acknowledgement
+                 :expected targets :actual (:value batch)}])}))
+
+(defn- crash-version-observation-errors
+  [{:keys [endpoint versioned]} retained]
+  (let [{:keys [objects listing]} versioned
+        expected-list (frequencies (map #(assoc (select-keys % [:key :version-id]) :latest? true) retained))
+        actual-list (frequencies (map #(select-keys % [:key :version-id :latest?]) (:versions listing)))]
+    (concat
+     (when (or (not= expected-list actual-list) (seq (:delete-markers listing)))
+       [{:type :unexpected-versions-listed-after-crash :endpoint endpoint
+         :expected expected-list :actual actual-list :delete-markers (:delete-markers listing)}])
+     (for [{:keys [key version-id sha256]} retained
+           :let [obs (get objects key)]
+           [role expected-type] [[:retained :version] [:latest :version] [:target :absent]]
+           :let [{:keys [found?] :as actual} (get obs role)
+                 ok? (if (= :absent expected-type)
+                       (false? found?)
+                       (and (true? found?) (= version-id (:version-id actual)) (= sha256 (:sha256 actual))))]
+           :when (not ok?)]
+       {:type :unexpected-version-after-crash :endpoint endpoint :key key :role role
+        :expected (if (= :absent expected-type) {:found? false} {:version-id version-id :sha256 sha256})
+        :actual actual}))))
+
 (defn- crash-recovery-evidence
-  [test history by-key verifies {:keys [absent replaced]}]
+  [test history by-key verifies {:keys [absent replaced versioned-keys]}]
   (let [absent-ops (sort-by :start (get by-key absent))
         replaced-ops (sort-by :start (get by-key replaced))
         witnesses (concat absent-ops replaced-ops)
@@ -824,9 +875,10 @@
                             (concat (partition 2 1 absent-ops) (partition 2 1 replaced-ops)))
                     (not= (candidate-sha256 (first replaced-ops))
                           (candidate-sha256 (last replaced-ops))))
+        versions (when (seq versioned-keys) (crash-version-acknowledgements history versioned-keys))
         nodes (:nodes test)
-        crash (when (and acked? (seq nodes))
-                (let [after (apply max (map :end witnesses))
+        crash (when (and acked? (seq nodes) (or (nil? versions) (:acked? versions)))
+                (let [after (apply max (or (:after versions) 0) (map :end witnesses))
                       expected (zipmap nodes (repeat :killed))]
                   (first (filter #(and (= :nemesis (:process %))
                                        (= :crash-all (:f %))
@@ -849,12 +901,19 @@
                                        (boolean? (get-in objects [absent :found?]))
                                        (boolean? (get-in objects [replaced :found?])))]
                         endpoint))
-        missing (set/difference endpoints verified)]
-    {:covered? (and acked? (some? crash) (some? restart) (empty? missing))
-     :acknowledged-witnesses? acked?
-     :crash-completed? (some? crash)
-     :restart-completed? (some? restart)
-     :missing-endpoints missing}))
+        missing (set/difference endpoints verified)
+        version-errors (concat
+                        (:errors versions)
+                        (when (and versions restart)
+                          (mapcat #(crash-version-observation-errors (:value %) (:retained versions))
+                                  (filter #(> (:start %) (:index restart)) verifies))))]
+    (cond-> {:covered? (and acked? (some? crash) (some? restart) (empty? missing))
+             :acknowledged-witnesses? acked?
+             :crash-completed? (some? crash)
+             :restart-completed? (some? restart)
+             :missing-endpoints missing}
+      versions (assoc :version-batch-acknowledged? (:acked? versions)
+                      :version-errors (vec version-errors)))))
 
 (defn crash-recovery-checker
   "Verifies that 100% of acknowledged writes (inline + non-inline EC objects,
@@ -912,6 +971,7 @@
                                :when e]
                            e))]
                 err)
+              (:version-errors evidence)
               (when (> (count verifies) 1)
                 (let [obs-sets (mapv #(get-in % [:value :objects]) verifies)]
                   (when-not (apply = obs-sets)
