@@ -110,7 +110,8 @@
             Tagging
             Transition
             UploadPartRequest
-            VersioningConfiguration]))
+            VersioningConfiguration]
+           [software.amazon.awssdk.utils.http SdkHttpUtils]))
 
 (defn- digest-hex
   [^MessageDigest md]
@@ -1217,10 +1218,10 @@
          (some #(re-find expect-continue-anomaly-pattern %) texts)))))
 
 (defn- read-crlf-line!
-  "Read a single CRLF-terminated HTTP/1.1 header/status line directly from
+  "Read a single CRLF-terminated HTTP/1 header/status line directly from
   `BufferedInputStream` without buffering ahead across response boundaries.
   Returns `nil` on clean EOF before any bytes."
-  [^BufferedInputStream in]
+  [^BufferedInputStream in & [max-bytes]]
   (let [buf (ByteArrayOutputStream.)]
     (loop [prev -1]
       (let [b (.read in)]
@@ -1236,6 +1237,9 @@
                            (dec (alength raw))
                            (alength raw)))]
             (String. raw 0 len StandardCharsets/ISO_8859_1))
+
+          (and max-bytes (>= (.size buf) max-bytes))
+          (throw (ex-info "HTTP response line exceeds probe limit" {}))
 
           :else
           (do (.write buf b)
@@ -1275,31 +1279,38 @@
               (recur))))))))
 
 (defn- read-http-block!
-  [^BufferedInputStream in]
-  (let [status-line (read-crlf-line! in)]
+  [^BufferedInputStream in & [preserve-case?]]
+  (let [limit (when preserve-case? 16384)
+        status-line (read-crlf-line! in limit)]
     (cond
       (nil? status-line)
       {:eof? true}
 
       :else
-      (if-let [[_ code-str reason] (re-matches #"^HTTP/1\.[01]\s+(\d{3})(?:\s+(.*))?$" status-line)]
-        (loop [headers {}]
-          (let [line (read-crlf-line! in)]
+      (if-let [[_ version code-str reason] (re-matches #"^(HTTP/1\.[01])\s+(\d{3})(?:\s+(.*))?$" status-line)]
+        (loop [headers (if preserve-case? [] {})]
+          (let [line (read-crlf-line! in limit)]
             (cond
               (nil? line)
               {:eof-in-headers? true :status (Long/parseLong code-str) :headers headers}
 
               (= "" line)
-              {:status (Long/parseLong code-str)
-               :reason (or reason "")
-               :headers headers}
+              (cond-> {:status (Long/parseLong code-str) :reason (or reason "") :headers headers}
+                preserve-case? (assoc :version version))
 
               :else
               (if-let [idx (str/index-of line ":")]
-                (let [k (str/lower-case (str/trim (subs line 0 idx)))
+                (let [k (subs line 0 idx)
                       v (str/trim (subs line (inc idx)))]
-                  (recur (assoc headers k v)))
-                (recur headers)))))
+                  (recur (if preserve-case?
+                           (do
+                             (when (>= (count headers) 128)
+                               (throw (ex-info "HTTP response exceeds probe header count limit" {})))
+                             (conj headers [k v]))
+                           (assoc headers (str/lower-case (str/trim k)) v))))
+                (if preserve-case?
+                  (throw (ex-info "Malformed HTTP response header" {}))
+                  (recur headers))))))
         {:malformed-status-line status-line}))))
 
 (defn- read-http-response!
@@ -1335,9 +1346,9 @@
            :server-closed? (str/includes? conn-hdr "close")})))))
 
 (defn- write-http-request-head!
-  [^OutputStream out method path host headers]
+  [^OutputStream out method path host headers & [version]]
   (let [sb (StringBuilder.)]
-    (.append sb (str (str/upper-case method) " " path " HTTP/1.1\r\n"))
+    (.append sb (str (str/upper-case method) " " path " " (or version "HTTP/1.1") "\r\n"))
     (.append sb (str "Host: " host "\r\n"))
     (doseq [[k v] headers]
       (.append sb (str k ": " v "\r\n")))
@@ -1372,6 +1383,34 @@
                                          :region region})
               {})]
     (merge extra-headers sig)))
+
+(defn- exact-upload-part-etag!
+  [{:keys [version status headers eof-in-headers?]}]
+  (let [etags (filter (fn [[k _]] (= "etag" (str/lower-case (str/trim k)))) headers)
+        [name value] (first etags)]
+    (when-not (and (= "HTTP/1.0" version) (= 200 status) (not eof-in-headers?)
+                   (= 1 (count etags)) (= "ETag" name) (not (str/blank? value)))
+      (throw (ex-info "HTTP/1.0 UploadPart must return one non-empty ETag header"
+                      {:version version :status status :etag-header-names (mapv first etags)})))
+    value))
+
+(defn upload-part-http10!
+  "Upload the entire final part over direct HTTP/1.0 and read the literal ETag field name."
+  [{:keys [endpoint bucket key upload-id body timeout-ms] :as opts}]
+  (let [{:keys [host port host-header]} (endpoint-host-port endpoint)
+        path (str "/" bucket "/" key "?partNumber=1&uploadId=" (SdkHttpUtils/urlEncode upload-id))
+        headers (signed-wire-headers (assoc opts :method "PUT" :path path
+                                                :extra-headers {"Content-Length" (str (alength ^bytes body))
+                                                                "Connection" "close"}))]
+    (with-open [sock (Socket.)]
+      (.connect sock (InetSocketAddress. ^String host (int port)) (int timeout-ms))
+      (.setSoTimeout sock (int timeout-ms))
+      (let [out (.getOutputStream sock)
+            in (BufferedInputStream. (.getInputStream sock))]
+        (write-http-request-head! out "PUT" path host-header headers "HTTP/1.0")
+        (.write out ^bytes body)
+        (.flush out)
+        {:part-number 1 :etag (exact-upload-part-etag! (read-http-block! in true))}))))
 
 (defn detect-expect-100-continue-anomalies
   "Pure anomaly detector for Bug #20 (`Expect: 100-continue` 0-byte + non-empty
