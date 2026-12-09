@@ -606,6 +606,22 @@
 ;; 4. Multipart Upload All-or-Nothing Atomicity Checker
 ;; ---------------------------------------------------------------------------
 
+(defn multipart-http10-etag-checker
+  "Require an exact HTTP/1.0 UploadPart ETag round-trip through every coordinator."
+  [nodes]
+  (reify checker/Checker
+    (check [_ _ history _]
+      (let [observations (filter #(and (= :verify-http1-etag (:f %)) (not= :invoke (:type %))) history)
+            successes (set (for [{:keys [type value]} observations
+                                 :when (and (= :ok type) (some #{(:peer value)} nodes)
+                                            (not= (:node value) (:peer value)))]
+                             (:node value)))
+            missing (set/difference (set nodes) successes)
+            failures (vec (remove #(= :ok (:type %)) observations))]
+        {:valid? (and (empty? missing) (empty? failures))
+         :missing-nodes missing
+         :failures failures}))))
+
 (defn- multipart-operations
   "Return successful reads, possible completes, and aborted uploads with their invocation indexes."
   [history]

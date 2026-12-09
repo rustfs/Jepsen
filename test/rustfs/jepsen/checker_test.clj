@@ -316,6 +316,15 @@
       (is (false? (:valid? (checker/check chk nil unsupported {}))))
       (is (true? (:valid? (checker/check chk nil conflict {})))))))
 
+(deftest multipart-http10-etag-checker-requires-every-peer
+  (let [chk (rcheck/multipart-http10-etag-checker [:n1 :n2])
+        n1 {:type :ok :f :verify-http1-etag :value {:node :n1 :peer :n2}}
+        n2 {:type :ok :f :verify-http1-etag :value {:node :n2 :peer :n1}}]
+    (is (:valid? (checker/check chk nil [n1 n2] {})))
+    (is (= #{:n2} (:missing-nodes (checker/check chk nil [n1] {}))))
+    (is (= #{:n2} (:missing-nodes (checker/check chk nil [n1 (assoc-in n2 [:value :peer] :n2)] {}))))
+    (is (false? (:valid? (checker/check chk nil [n1 n2 (assoc n2 :type :fail)] {}))))))
+
 (deftest multipart-checker-attaches-assemblies-to-their-key-and-invocation
   (let [chk (rcheck/multipart-checker)
         complete {:process 0 :f :complete-multipart

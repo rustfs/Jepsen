@@ -207,6 +207,9 @@
     :parse-fn #(Long/parseLong %)
     :validate [#(>= % 5242880) "S3/RustFS requires non-final multipart parts >= 5242880 bytes (5 MiB)."]]
 
+   [nil "--verify-http1-etag" "Probe exact HTTP/1.0 UploadPart ETag spelling on every recovered multipart coordinator."
+    :default false]
+
    [nil "--version VER" "RustFS release version to install (when --local-binary is not set)."
     :default "1.0.7"]
 

@@ -571,10 +571,52 @@
 ;; 4. Multipart Upload Atomicity, Explicit Abort & Out-of-Order Parts Workload
 ;; ---------------------------------------------------------------------------
 
-(defrecord MultipartClient [conn bucket]
+(defn- verify-http10-etag!
+  [conn bucket test node]
+  (let [nodes (vec (distinct (:nodes test)))
+        index (.indexOf ^java.util.List nodes node)
+        _ (when (neg? index)
+            (throw (ex-info "HTTP/1.0 ETag probe coordinator is outside its topology" {:node node})))
+        peer (nth nodes (mod (inc index) (count nodes)))
+        key (str "http1-etag-" (random-uuid))
+        body (.getBytes "rustfs HTTP/1.0 UploadPart ETag" java.nio.charset.StandardCharsets/UTF_8)
+        peer-conn (make-node-client test peer)]
+    (try
+      (let [upload-id (s3/create-multipart! peer-conn bucket key)
+            completed? (volatile! false)
+            failure (volatile! nil)]
+        (try
+          (let [part (s3/upload-part-http10! {:endpoint (topo/endpoint-url node (:s3-port test))
+                                             :access-key (:access-key test)
+                                             :secret-key (:secret-key test)
+                                             :timeout-ms (:request-timeout-ms test 5000)
+                                             :bucket bucket :key key :upload-id upload-id :body body})]
+            (s3/complete-multipart! peer-conn bucket key upload-id [part])
+            (vreset! completed? true)
+            (let [{:keys [status sha256]} (s3/get-object! conn bucket key)]
+              (when-not (and (= 200 status) (= (s3/sha256-hex body) sha256))
+                (throw (ex-info "Completed HTTP/1.0 multipart probe has unexpected content"
+                                {:status status :sha256 sha256})))
+              {:peer peer :sha256 sha256}))
+          (catch Throwable e
+            (vreset! failure e)
+            (throw e))
+          (finally
+            (try
+              (if @completed?
+                (s3/delete-object! peer-conn bucket key)
+                (s3/abort-multipart! peer-conn bucket key upload-id))
+              (catch Throwable cleanup
+                (if-let [^Throwable primary @failure]
+                  (when-not (identical? primary cleanup)
+                    (.addSuppressed primary cleanup))
+                  (throw cleanup)))))))
+      (finally (s3/close-client! peer-conn)))))
+
+(defrecord MultipartClient [conn bucket node]
   client/Client
   (open! [this test node]
-    (assoc this :conn (make-node-client test node)))
+    (assoc this :conn (make-node-client test node) :node node))
 
   (setup! [_ test]
     (let [c (make-node-client test (first (:nodes test)))]
@@ -583,8 +625,17 @@
         (s3/verify-upload-part-checksum! c bucket "multipart-checksum-probe")
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
+  (invoke! [_ test op]
     (case (:f op)
+      :verify-http1-etag
+      (try
+        (assoc op :type :ok :value (assoc (verify-http10-etag! conn bucket test node) :node node))
+        (catch Exception e
+          (let [suppressed (seq (.getSuppressed e))]
+            (assoc op :type :fail
+                   :value (cond-> {:node node :message (ex-message e) :detail (ex-data e)}
+                            suppressed (assoc :suppressed-errors (mapv ex-message suppressed)))))))
+
       :complete-multipart
       (let [{:keys [key seed part1-size part2-size reverse-order?]} (:value op)
             p1 (s3/multipart-part-bytes seed 1 part1-size)
@@ -651,7 +702,11 @@
 
 (defn multipart-workload
   [opts]
-  (let [key-count (:key-count opts 3)
+  (let [verify-etag? (:verify-http1-etag opts)
+        nodes (:nodes opts)
+        _ (when (and verify-etag? (< (count (distinct nodes)) 2))
+            (throw (ex-info "The HTTP/1.0 ETag multipart probe requires at least two nodes" {})))
+        key-count (:key-count opts 3)
         seq-id (atom 0)
         ;; S3 and RustFS require every non-final part to be at least 5 MiB.
         ;; The part body is rebuilt from `seed` in the client so the history
@@ -681,10 +736,16 @@
                          (gen/each-node
                           (gen/once {:type :invoke :f :final-get :value {:key (str "mp-" i)}})))
                        (range key-count))]
-    {:client (MultipartClient. nil (:bucket opts))
+    {:client (MultipartClient. nil (:bucket opts) nil)
      :generator (gen/mix [mp-gen mp-gen abort-gen get-gen get-gen])
-     :final-generator final-gen
-     :checker (rcheck/multipart-checker)}))
+     :final-generator (if verify-etag?
+                        (gen/phases final-gen
+                                    (gen/each-node (gen/once {:type :invoke :f :verify-http1-etag})))
+                        final-gen)
+     :checker (if verify-etag?
+                (checker/compose {:multipart (rcheck/multipart-checker)
+                                  :http1-etag (rcheck/multipart-http10-etag-checker nodes)})
+                (rcheck/multipart-checker))}))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Read-After-Write & Cross-Node ListObjectsV2 Convergence Workload
