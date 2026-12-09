@@ -2711,7 +2711,7 @@
                (try
                  (let [digests (into {} (for [[[key version] _] expected]
                                           [[key version] (:sha256 (s3/get-object! conn bucket key :version-id version))]))
-                       listed (s3/list-objects! conn bucket :max-keys 2)
+                       listed (s3/list-objects! conn bucket :max-keys 2 :paginate? true)
                        versions (s3/list-versions! conn bucket :max-keys 2)
                        listed-keys (mapv :key listed)]
                    (require! (and (= expected digests)

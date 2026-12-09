@@ -643,7 +643,8 @@
 
      (throw (ex-info "Unknown Ephyra model operation." {:op op})))))
 
-(defn- observed-matches?
+(defn observed-matches?
+  "Compare an `observed` S3 outcome map against `expected` from `step-model`."
   [op expected observed]
   (let [exp-status (:status expected)
         obs-status (:status observed)]
@@ -690,12 +691,17 @@
        :observed observed}
 
       (and (= :list-v2 (:op op))
-           (or (not= (:keys expected) (vec (:keys observed)))
-               (not= (:common-prefixes expected) (vec (:common-prefixes observed)))))
+           (let [exp-trunc? (boolean (:truncated? expected))
+                 obs-trunc-mismatch? (if (contains? observed :truncated?)
+                                       (not= exp-trunc? (:truncated? observed))
+                                       exp-trunc?)]
+             (or (not= (:keys expected) (vec (:keys observed)))
+                 (not= (:common-prefixes expected) (vec (:common-prefixes observed)))
+                 obs-trunc-mismatch?)))
       {:ok? false
        :reason :list-v2-mismatch
-       :expected (select-keys expected [:keys :common-prefixes])
-       :observed (select-keys observed [:keys :common-prefixes])}
+       :expected (select-keys expected [:keys :common-prefixes :truncated?])
+       :observed (select-keys observed [:keys :common-prefixes :truncated?])}
 
       (and (= :list-versions (:op op))
            (let [exp-keys (frequencies (map (juxt :key :latest?) (:versions expected)))

@@ -550,58 +550,73 @@
      :delete-marker? (boolean (.deleteMarker resp))}))
 
 (defn list-objects-v2!
-  "List objects in `bucket` via paginated ListObjectsV2 with optional `:prefix`,
-  `:delimiter`, `:start-after`, `:max-keys`, and `:paginate?` (default true).
-  Returns `{:keys [...] :objects [...] :common-prefixes [...] :truncated? ... :pages ...}`."
-  [^S3Client client bucket & {:keys [prefix delimiter start-after max-keys paginate?]
-                              :or {paginate? true}}]
-  (loop [token nil
-         seen-tokens #{}
-         objects []
-         prefixes []
-         pages 0]
-    (let [^ListObjectsV2Request$Builder b (-> (ListObjectsV2Request/builder)
-                                              (.bucket ^String bucket))
-          _ (when (some? prefix) (.prefix b ^String prefix))
-          _ (when (some? delimiter) (.delimiter b ^String delimiter))
-          _ (when (and (some? start-after) (nil? token)) (.startAfter b ^String start-after))
-          _ (when max-keys (.maxKeys b (Integer/valueOf (int max-keys))))
-          _ (when token (.continuationToken b ^String token))
-          ^ListObjectsV2Request req (.build b)
-          ^ListObjectsV2Response resp (.listObjectsV2 client req)
-          page-objs (mapv (fn [^S3Object obj]
-                            {:key (.key obj)
-                             :size (.size obj)
-                             :etag (normalize-etag (.eTag obj))})
-                          (.contents resp))
-          page-prefixes (mapv (fn [^CommonPrefix cp] (.prefix cp)) (.commonPrefixes resp))
-          objects' (into objects page-objs)
-          prefixes' (into prefixes page-prefixes)
-          pages' (inc pages)
-          truncated? (boolean (.isTruncated resp))]
-      (if (and paginate? truncated?)
-        (let [next-token (.nextContinuationToken resp)]
-          (when (or (str/blank? next-token) (contains? seen-tokens next-token))
-            (throw (ex-info "ListObjectsV2 returned a missing or repeated continuation token."
-                            {:bucket bucket :prefix prefix :listed (count objects')})))
-          (recur next-token (conj seen-tokens next-token) objects' prefixes' pages'))
-        {:keys (mapv :key objects')
-         :objects objects'
-         :common-prefixes (vec (distinct prefixes'))
-         :truncated? truncated?
-         :next-continuation-token (.nextContinuationToken resp)
-         :pages pages'}))))
+  "List objects in `bucket` via ListObjectsV2 with optional `:prefix`,
+  `:delimiter`, `:start-after`, `:max-keys`, and `:paginate?`.
+  When `:max-keys` is supplied without `:paginate? true`, `:paginate?` defaults to
+  `false` so single-page bounded calls preserve `:truncated?` and
+  `:next-continuation-token`; otherwise `:paginate?` defaults to `true`.
+  Returns `{:keys [...] :objects [...] :common-prefixes [...] :truncated? ...
+  :next-continuation-token ... :pages ...}`."
+  [^S3Client client bucket & {:keys [prefix delimiter start-after max-keys paginate?]}]
+  (let [auto-paginate? (if (some? paginate?)
+                         (boolean paginate?)
+                         (nil? max-keys))]
+    (loop [token nil
+           seen-tokens #{}
+           objects []
+           prefixes []
+           pages 0]
+      (let [^ListObjectsV2Request$Builder b (-> (ListObjectsV2Request/builder)
+                                                (.bucket ^String bucket))
+            _ (when (some? prefix) (.prefix b ^String prefix))
+            _ (when (some? delimiter) (.delimiter b ^String delimiter))
+            _ (when (and (some? start-after) (nil? token)) (.startAfter b ^String start-after))
+            _ (when max-keys (.maxKeys b (Integer/valueOf (int max-keys))))
+            _ (when token (.continuationToken b ^String token))
+            ^ListObjectsV2Request req (.build b)
+            ^ListObjectsV2Response resp (.listObjectsV2 client req)
+            page-objs (mapv (fn [^S3Object obj]
+                              {:key (.key obj)
+                               :size (.size obj)
+                               :etag (normalize-etag (.eTag obj))})
+                            (.contents resp))
+            page-prefixes (mapv (fn [^CommonPrefix cp] (.prefix cp)) (.commonPrefixes resp))
+            objects' (into objects page-objs)
+            prefixes' (into prefixes page-prefixes)
+            pages' (inc pages)
+            truncated? (boolean (.isTruncated resp))]
+        (if (and auto-paginate? truncated?)
+          (let [next-token (.nextContinuationToken resp)]
+            (when (or (str/blank? next-token) (contains? seen-tokens next-token))
+              (throw (ex-info "ListObjectsV2 returned a missing or repeated continuation token."
+                              {:bucket bucket :prefix prefix :listed (count objects')})))
+            (recur next-token (conj seen-tokens next-token) objects' prefixes' pages'))
+          {:keys (mapv :key objects')
+           :objects objects'
+           :common-prefixes (vec (distinct prefixes'))
+           :truncated? truncated?
+           :next-continuation-token (.nextContinuationToken resp)
+           :pages pages'})))))
 
 (defn list-objects!
-  "List all keys in `bucket` (optional `:prefix`, `:delimiter`, `:start-after`,
-  `:max-keys`, `:structured?`) using paginated ListObjectsV2.
-  When `:delimiter` or `:structured?` is supplied, returns
-  `{:keys [...] :objects [...] :common-prefixes [...] :truncated? ... :pages ...}`;
-  otherwise returns the vector of object maps `[{:key :size :etag} ...]` for
-  full backwards compatibility."
-  [^S3Client client bucket & {:keys [prefix delimiter start-after max-keys structured?] :as opts}]
-  (let [res (apply list-objects-v2! client bucket (mapcat identity opts))]
-    (if (or (some? delimiter) structured?)
+  "List keys in `bucket` (optional `:prefix`, `:delimiter`, `:start-after`,
+  `:max-keys`, `:structured?`, `:paginate?`) using ListObjectsV2.
+  When `:max-keys` is passed without `:paginate? true`, or `:paginate? false` is
+  supplied, reads a single page and returns `{:keys [...] :objects [...]
+  :common-prefixes [...] :truncated? ... :next-continuation-token ... :pages 1}`.
+  When `:delimiter` or `:structured?` is supplied, also returns the structured
+  result map; otherwise (full paginated listing) returns the vector of object
+  maps `[{:key :size :etag} ...]` for full backwards compatibility."
+  [^S3Client client bucket & {:keys [prefix delimiter start-after max-keys structured? paginate?]}]
+  (let [single-page? (or (false? paginate?)
+                         (and (some? max-keys) (not (true? paginate?))))
+        res (list-objects-v2! client bucket
+                              :prefix prefix
+                              :delimiter delimiter
+                              :start-after start-after
+                              :max-keys max-keys
+                              :paginate? (not single-page?))]
+    (if (or (some? delimiter) structured? single-page?)
       res
       (:objects res))))
 

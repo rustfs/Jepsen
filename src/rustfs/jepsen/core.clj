@@ -14,12 +14,14 @@
             [rustfs.jepsen.cert-verdict :as cert-verdict]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.db :as rdb]
+            [rustfs.jepsen.ephyra-prop :as eprop]
             [rustfs.jepsen.expansion :as expansion]
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as rwork])
   (:import [java.net URI]
            [java.security MessageDigest]
+           [java.time Instant]
            [java.util HexFormat]))
 
 (defn parse-csv-keywords
@@ -319,7 +321,12 @@
     :parse-fn #(Long/parseLong %)]
 
    [nil "--ephyra-replay SPEC" "Replay an Ephyra seed[:iter] or EDN op-sequence file/vector."
-    :default nil]])
+    :default nil
+    :validate [#(or (nil? %)
+                    (try
+                      (boolean (eprop/parse-replay-spec %))
+                      (catch Throwable _ false)))
+               "Invalid --ephyra-replay spec; expected <seed>[:iter], EDN file, or EDN vector."]]])
 
 (defn rustfs-test
   "Construct a complete Jepsen test map for RustFS (invoking the workload
@@ -348,6 +355,7 @@
                              :dynamic-env-atom dynamic-env-atom
                              :nodes nodes
                              :db db-impl
+                             :test-start-time (or (:test-start-time opts) (Instant/now))
                              :ssh (assoc (or (:ssh opts) {})
                                          :port (long (or (:ssh-port opts)
                                                          (get-in opts [:ssh :port])
@@ -412,6 +420,7 @@
              (:db-fixture workload) (-> (assoc :workload-db-fixture (:db-fixture workload))
                                        (update :nonserializable-keys (fnil conj #{}) :workload-db-fixture))
              (:db-env workload) (assoc :workload-db-env (:db-env workload))
+             (:replay-plan workload) (assoc :ephyra-plan (:replay-plan workload))
              (:silent-bitrot-buckets workload) (assoc :silent-bitrot-buckets (:silent-bitrot-buckets workload))))))
 
 (defn suite-workloads

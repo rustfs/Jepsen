@@ -4,6 +4,9 @@
             [clojure.tools.cli :as tools-cli]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [jepsen.control :as c]
+            [jepsen.generator :as gen]
+            [jepsen.generator.test :as gtest]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.core :as core]
@@ -13,10 +16,13 @@
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as workloads])
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
-           [java.net InetSocketAddress]
+           [java.net ConnectException InetSocketAddress SocketTimeoutException]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
+           [java.time Instant]
            [java.util Base64]
+           [software.amazon.awssdk.awscore.exception AwsErrorDetails]
+           [software.amazon.awssdk.core.exception ApiCallTimeoutException SdkClientException]
            [software.amazon.awssdk.services.s3.model S3Exception]))
 
 (defn- mk-history [ops]
@@ -50,6 +56,11 @@
       (finally
         (.stop server 0)))))
 
+(defn- md5-hex
+  ^String [^bytes raw]
+  (let [md (MessageDigest/getInstance "MD5")]
+    (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest md raw)))))
+
 (defn- send-response!
   [^HttpExchange exchange status content-type ^bytes body & [extra-headers]]
   (let [hdrs (.getResponseHeaders exchange)]
@@ -57,9 +68,16 @@
       (.set hdrs "Content-Type" content-type))
     (doseq [[k v] extra-headers]
       (.set hdrs (str k) (str v)))
-    (.sendResponseHeaders exchange (int status) (long (alength body)))
-    (with-open [out (.getResponseBody exchange)]
-      (.write out body))))
+    (let [head? (= "HEAD" (.getRequestMethod exchange))
+          len (cond
+                (= 204 status) -1
+                head? -1
+                (zero? (alength body)) -1
+                :else (long (alength body)))]
+      (.sendResponseHeaders exchange (int status) len)
+      (when (and (not head?) (pos? len))
+        (with-open [out (.getResponseBody exchange)]
+          (.write out body))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. SSE-C Header Derivation & Wire Verification (s3.clj)
@@ -154,7 +172,58 @@
             (is (= ["bytes=7-14"] (get-in (nth @requests 1) [:headers "range"])))))))))
 
 (deftest list-objects-delimiter-and-start-after-wire-test
-  (testing "list-objects! forwards delimiter and start-after and parses :common-prefixes alongside :keys"
+  (testing "list-objects! returns a single truncated page when :max-keys is passed without :paginate? true"
+    (with-mock-s3
+      (fn [exchange {:keys [query]} attempt]
+        (cond
+          (= 1 attempt)
+          (send-response! exchange 200 "application/xml"
+                          (.getBytes (str "<ListBucketResult><IsTruncated>true</IsTruncated>"
+                                          "<NextContinuationToken>tok-2</NextContinuationToken>"
+                                          "<Contents><Key>dir2/a/leaf</Key><Size>12</Size></Contents>"
+                                          "<CommonPrefixes><Prefix>dir2/a/b/</Prefix></CommonPrefixes>"
+                                          "</ListBucketResult>")
+                                     StandardCharsets/UTF_8))
+
+          :else
+          (send-response! exchange 500 "application/xml"
+                          (.getBytes "<Error><Code>UnexpectedSecondPage</Code></Error>"
+                                     StandardCharsets/UTF_8))))
+      (fn [client requests]
+        (let [res (s3/list-objects! client "bkt"
+                                    :prefix "dir2/a/"
+                                    :delimiter "/"
+                                    :start-after "dir2/a/a"
+                                    :max-keys 2)]
+          (is (= ["dir2/a/leaf"] (:keys res)))
+          (is (= ["dir2/a/b/"] (:common-prefixes res)))
+          (is (true? (:truncated? res)))
+          (is (= "tok-2" (:next-continuation-token res)))
+          (is (= 1 (:pages res)))
+          (is (= 1 (count @requests)))
+          (is (str/includes? (:query (first @requests)) "delimiter=/"))
+          (is (str/includes? (:query (first @requests)) "start-after=dir2/a/a"))
+          (is (str/includes? (:query (first @requests)) "max-keys=2"))))))
+
+  (testing "list-objects! with :max-keys alone also returns single page map with :truncated? and token"
+    (with-mock-s3
+      (fn [exchange _ _]
+        (send-response! exchange 200 "application/xml"
+                        (.getBytes (str "<ListBucketResult><IsTruncated>true</IsTruncated>"
+                                        "<NextContinuationToken>tok-single</NextContinuationToken>"
+                                        "<Contents><Key>k1</Key><Size>4</Size></Contents>"
+                                        "</ListBucketResult>")
+                                   StandardCharsets/UTF_8)))
+      (fn [client requests]
+        (let [res (s3/list-objects! client "bkt" :max-keys 1)]
+          (is (map? res))
+          (is (= ["k1"] (:keys res)))
+          (is (true? (:truncated? res)))
+          (is (= "tok-single" (:next-continuation-token res)))
+          (is (= 1 (:pages res)))
+          (is (= 1 (count @requests)))))))
+
+  (testing "list-objects! with explicit :paginate? true paginates all pages even when :max-keys is set"
     (with-mock-s3
       (fn [exchange {:keys [query]} attempt]
         (cond
@@ -178,13 +247,18 @@
                                     :prefix "dir2/a/"
                                     :delimiter "/"
                                     :start-after "dir2/a/a"
-                                    :max-keys 2)]
+                                    :max-keys 2
+                                    :paginate? true)]
           (is (= ["dir2/a/leaf"] (:keys res)))
           (is (= ["dir2/a/b/" "dir2/a/z/"] (:common-prefixes res)))
+          (is (false? (:truncated? res)))
           (is (= 2 (:pages res)))
-          (is (str/includes? (:query (first @requests)) "delimiter=/"))
-          (is (str/includes? (:query (first @requests)) "start-after=dir2/a/a"))
-          (is (not (str/includes? (:query (second @requests)) "start-after="))))))))
+          (is (= 2 (count @requests)))
+          (is (not (str/includes? (:query (second @requests)) "start-after="))))
+        (reset! requests [])
+        (let [objs (s3/list-objects! client "bkt" :max-keys 2 :paginate? true)]
+          (is (vector? objs))
+          (is (= ["dir2/a/leaf"] (mapv :key objs))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Seed Determinism, Oracle Semantics & ddmin Shrinker (ephyra_prop.clj)
@@ -457,3 +531,455 @@
                               :body "rustfs_commit_lock_wait_seconds_bucket{le=\"0.0005\"} 5\n"})]
         (let [res (client/invoke! c {:nodes ["n001"]} {:type :invoke :f :obs-restart-audit})]
           (is (= :fail (:type res))))))))
+
+(defn- s3-err
+  [status code msg]
+  (-> (S3Exception/builder)
+      (.statusCode (int status))
+      (.message msg)
+      (.awsErrorDetails (-> (AwsErrorDetails/builder)
+                            (.errorCode code)
+                            (.errorMessage msg)
+                            (.build)))
+      (.build)))
+
+(deftest observed-matches-verifies-truncated-flag-test
+  (let [m0 (eprop/initial-model :versioned? false)
+        trace-base [{:op {:op :put :key "dir2/a/1" :body "a"}
+                     :observed {:status 200 :version-id "null"}}
+                    {:op {:op :put :key "dir2/a/2" :body "b"}
+                     :observed {:status 200 :version-id "null"}}
+                    {:op {:op :list-v2 :prefix "dir2/a/" :delimiter "/" :max-keys 1}
+                     :observed {:status 200 :keys ["dir2/a/1"] :common-prefixes [] :truncated? true}}]
+        v-ok (eprop/verify-trace m0 trace-base)
+        v-wrong-trunc (eprop/verify-trace m0 (assoc-in trace-base [2 :observed :truncated?] false))
+        v-missing-trunc (eprop/verify-trace m0 (update-in trace-base [2 :observed] dissoc :truncated?))]
+    (is (true? (:valid? v-ok)))
+    (is (false? (:valid? v-wrong-trunc)))
+    (is (= :list-v2-mismatch (:reason (first (:failures v-wrong-trunc)))))
+    (is (false? (:valid? v-missing-trunc)))
+    (is (= :list-v2-mismatch (:reason (first (:failures v-missing-trunc)))))))
+
+(deftest batch-delete-put-clears-deleted-keys-and-catches-info-timeouts-test
+  (testing ":put-batch-key clears :deleted-batch-keys so re-created keys never trigger false :ghost-deleted-keys"
+    (let [state (atom {:live-batch-keys {} :deleted-batch-keys #{} :in-flight-puts {} :last-put-seq {} :op-seq 0})
+          c (ework/->BatchDeleteFoldedListClient nil "bkt" 8000 state)
+          live-keys (atom #{})]
+      (with-redefs [s3/put-object! (fn [_ _ k _]
+                                     (swap! live-keys conj k)
+                                     {:etag (str "etag-" k)})
+                    s3/delete-objects! (fn [_ _ entries & _]
+                                         (doseq [{:keys [key]} entries]
+                                           (swap! live-keys disj key))
+                                         {:deleted (mapv #(hash-map :key (:key %)) entries)
+                                          :errors []})
+                    s3/list-objects! (fn [_ _ & {:keys [prefix delimiter start-after max-keys]}]
+                                       (if (= "batch/" prefix)
+                                         (mapv #(hash-map :key %) (sort @live-keys))
+                                         (let [ref-model (reduce (fn [m k]
+                                                                   (first (eprop/step-model m {:op :put :key k :body (str "val-" k)})))
+                                                                 (eprop/initial-model :versioned? false)
+                                                                 ["dir2/a/leaf" "dir2/a/b/c/deep1" "dir2/a/b/c/deep2" "dir2/a/z/item" "dir2/b/item"])]
+                                           (eprop/expected-list-v2 ref-model {:prefix prefix
+                                                                              :delimiter delimiter
+                                                                              :start-after start-after
+                                                                              :max-keys max-keys}))))]
+        (is (= :ok (:type (client/invoke! c {} {:type :invoke :f :put-batch-key :value {:key "batch/k-0"}}))))
+        (is (= :ok (:type (client/invoke! c {} {:type :invoke :f :duplicate-batch-delete
+                                                :value {:entries [{:key "batch/k-0"} {:key "batch/k-0"}]}}))))
+        (is (contains? (:deleted-batch-keys @state) "batch/k-0"))
+        (is (= :ok (:type (client/invoke! c {} {:type :invoke :f :put-batch-key :value {:key "batch/k-0"}}))))
+        (is (not (contains? (:deleted-batch-keys @state) "batch/k-0")))
+        (let [fv (client/invoke! c {} {:type :invoke :f :final-verify})]
+          (is (= :ok (:type fv))))
+        ;; Now delete without re-PUT, simulate ghost surviving on server -> final-verify MUST catch it
+        (is (= :ok (:type (client/invoke! c {} {:type :invoke :f :duplicate-batch-delete
+                                                :value {:entries [{:key "batch/k-0"}]}}))))
+        (swap! live-keys conj "batch/k-0")
+        (let [fv-ghost (client/invoke! c {} {:type :invoke :f :final-verify})]
+          (is (= :fail (:type fv-ghost)))
+          (is (= ["batch/k-0"] (get-in fv-ghost [:error :ghost-deleted-keys])))))))
+
+  (testing "BatchDeleteFoldedListClient classifies timeouts as :info :timeout? true and checker fails closed on :info timeouts"
+    (let [state (atom {:live-batch-keys {} :deleted-batch-keys #{} :in-flight-puts {} :last-put-seq {} :op-seq 0})
+          c (ework/->BatchDeleteFoldedListClient nil "bkt" 8000 state)
+          chk (ework/batch-delete-folded-list-checker)]
+      (with-redefs [s3/delete-objects! (fn [& _]
+                                         (throw (-> (ApiCallTimeoutException/builder)
+                                                    (.message "Client execution did not complete before the specified timeout configuration: 8000 millis")
+                                                    (.build))))]
+        (let [res (client/invoke! c {} {:type :invoke :f :duplicate-batch-delete
+                                        :value {:entries [{:key "batch/k-0"} {:key "batch/k-0"}]}})]
+          (is (= :info (:type res)))
+          (is (true? (get-in res [:error :timeout?])))
+          (let [verdict (checker/check chk {} (mk-history [res
+                                                           {:type :ok :process 0 :f :folded-list}
+                                                           {:type :ok :process 0 :f :final-verify}]) {})]
+            (is (false? (:valid? verdict)))
+            (is (= 1 (count (:batch-timeouts verdict)))))))
+      ;; Bare :info or SocketTimeoutException without :deadlock-suspected? also fails checker
+      (is (false? (:valid? (checker/check chk {}
+                                          (mk-history [{:type :info :process 0 :f :duplicate-batch-delete
+                                                        :error {:duration-ms 5001
+                                                                :classified {:class :indeterminate :code "SdkClientException" :message "Read timed out"}}}
+                                                       {:type :ok :process 0 :f :folded-list}
+                                                       {:type :ok :process 0 :f :final-verify}])
+                                          {}))))
+      ;; Immediate 503 ServiceUnavailable chaos on :duplicate-batch-delete/:folded-list/:put-batch-key is tolerated, while 500 fails
+      (is (true? (:valid? (checker/check chk {}
+                                         (mk-history [{:type :info :process 0 :f :duplicate-batch-delete
+                                                       :error {:duration-ms 12 :timeout? false :deadlock-suspected? false
+                                                               :classified {:class :indeterminate :status 503 :code "ServiceUnavailable"}}}
+                                                      {:type :info :process 0 :f :folded-list
+                                                       :error [:indeterminate 503 "ServiceUnavailable" "busy"]}
+                                                      {:type :ok :process 0 :f :duplicate-batch-delete :value {:duration-ms 25}}
+                                                      {:type :ok :process 0 :f :folded-list}
+                                                      {:type :ok :process 0 :f :final-verify}])
+                                         {}))))
+      (is (false? (:valid? (checker/check chk {}
+                                          (mk-history [{:type :fail :process 0 :f :put-batch-key :error [:definite-fail 400 "InvalidRequest" "bad"]}
+                                                       {:type :ok :process 0 :f :duplicate-batch-delete :value {:duration-ms 25}}
+                                                       {:type :ok :process 0 :f :folded-list}
+                                                       {:type :ok :process 0 :f :final-verify}])
+                                          {})))))))
+
+(defn- sim-invocations
+  ([gen-expr]
+   (sim-invocations {:nodes ["n001"] :concurrency 1} gen-expr))
+  ([test-map gen-expr]
+   (let [test-map (merge {:nodes ["n001"] :concurrency (max 1 (count (:nodes test-map)))} test-map)
+         complete (fn [_ op] (-> op (assoc :type :ok) (update :time + 1000000)))
+         events (gtest/simulate test-map (gen/context test-map) gen-expr complete)]
+     (vec (gtest/invocations events)))))
+
+(deftest ssec-zero-byte-warmup-and-checker-gates-test
+  (testing "ssec-mpu-versions-workload warmup reads unencrypted 0-byte without SSE-C and SSE-C 0-byte with SSE-C (never 400 InvalidRequest)"
+    (let [w (ework/ssec-mpu-versions-workload {:ephyra-seed 42})
+          warmup-ops (sim-invocations (gen/clients (:warmup-generator w)))
+          zero-puts (filter #(= :ssec-put (:f %)) warmup-ops)
+          zero-gets (filter #(and (= :ssec-range-get (:f %))
+                                  (= :zero-byte-suffix-416 (get-in % [:value :mode])))
+                            warmup-ops)
+          c (:client w)]
+      (is (some #(nil? (get-in % [:value :ssec-key-id])) zero-puts))
+      (is (= (count zero-puts) (count zero-gets)))
+      (with-mock-s3
+        (fn [exchange {:keys [method body headers]} _]
+          (cond
+            (= "PUT" method)
+            (let [ssec? (contains? headers "x-amz-server-side-encryption-customer-algorithm")]
+              (swap! (:state c) assoc-in [:mock-ssec (.getPath (.getRequestURI exchange))] ssec?)
+              (send-response! exchange 200 "application/xml" (byte-array 0)
+                              {"ETag" (str "\"" (md5-hex body) "\"")
+                               "x-amz-version-id" "v-z-1"}))
+
+            (= "GET" method)
+            (let [stored-ssec? (get-in @(:state c) [:mock-ssec (.getPath (.getRequestURI exchange))])
+                  req-ssec? (contains? headers "x-amz-server-side-encryption-customer-algorithm")]
+              (if (not= (boolean stored-ssec?) (boolean req-ssec?))
+                (send-response! exchange 400 "application/xml"
+                                (.getBytes "<Error><Code>InvalidRequest</Code></Error>" StandardCharsets/UTF_8))
+                (send-response! exchange 416 "application/xml"
+                                (.getBytes "<Error><Code>InvalidRange</Code></Error>" StandardCharsets/UTF_8))))))
+        (fn [client _]
+          (let [c-live (assoc c :conn client)]
+            (doseq [op (concat zero-puts zero-gets)]
+              (let [res (client/invoke! c-live {} op)]
+                (is (= :ok (:type res)) (str "Expected :ok for " op ", got " res)))))))))
+
+  (testing "ssec-mpu-versions-checker verifies :ssec-put, :ssec-mpu-complete (keyless 400 gate), :delete-marker, and tolerates transient chaos reads"
+    (let [chk (ework/ssec-mpu-versions-checker)
+          base-ok [{:type :ok :process 0 :f :ssec-put}
+                   {:type :ok :process 0 :f :ssec-range-get}
+                   {:type :ok :process 0 :f :final-verify}]]
+      (doseq [bad-op [{:type :fail :process 0 :f :ssec-put :error [:definite-fail 400 "InvalidRequest" "put failed"]}
+                      {:type :fail :process 0 :f :ssec-mpu-complete :error {:reason :expected-400-keyless-ssec-checksum-complete}}
+                      {:type :fail :process 0 :f :delete-marker :error [:definite-fail 403 "AccessDenied" "del failed"]}
+                      {:type :info :process 0 :f :ssec-range-get :error [:indeterminate 500 "InternalError" "500"]}
+                      {:type :fail :process 0 :f :ssec-range-get :error {:reason :expected-416-on-zero-byte-suffix :status 200}}]]
+        (is (false? (:valid? (checker/check chk {} (mk-history (cons bad-op base-ok)) {})))
+            (str "Checker must reject " bad-op)))
+      (is (true? (:valid? (checker/check chk {}
+                                         (mk-history (concat [{:type :info :process 0 :f :ssec-range-get
+                                                               :error [:indeterminate 503 "ServiceUnavailable" "chaos"]}
+                                                              {:type :info :process 0 :f :get-version
+                                                               :error [:indeterminate nil "SdkClientException" "Connection refused"]}]
+                                                             base-ok))
+                                         {})))))))
+
+(deftest obs-restart-gate-seeding-once-log-audit-and-since-test
+  (testing "obs-restart-gate-workload seeds ALL obs-k-0..5 in warmup and inspects cluster logs ONCE with bounded journalctl --since"
+    (let [w (ework/obs-restart-gate-workload {:bucket "obs-bkt"})
+          nodes ["n001" "n002" "n003" "n004"]
+          warmup-ops (sim-invocations {:nodes nodes} (gen/clients (:warmup-generator w)))
+          final-ops (sim-invocations {:nodes nodes} (gen/clients (:final-generator w)))
+          seeded-keys (set (map #(get-in % [:value :key]) warmup-ops))
+          log-audit-ops (filter #(= :obs-log-audit (:f %)) final-ops)
+          restart-audit-ops (filter #(= :obs-restart-audit (:f %)) final-ops)]
+      (is (= #{"obs-k-0" "obs-k-1" "obs-k-2" "obs-k-3" "obs-k-4" "obs-k-5"} seeded-keys))
+      (is (= 1 (count log-audit-ops)))
+      (is (= 4 (count restart-audit-ops)))
+      (let [calls (atom 0)
+            c (:client w)
+            test-map {:nodes nodes
+                      :test-start-time (Instant/parse "2026-12-09T14:00:00Z")}]
+        (with-redefs [s3/put-object! (fn [_ _ k body] {:sha256 (s3/sha256-hex body)})
+                      s3/get-object! (fn [_ _ k]
+                                       (let [idx (Long/parseLong (subs k 6))
+                                             body (str/join "\n" (repeat 64 (str "rustfs-obs-compressible-" idx "-" k)))]
+                                         {:sha256 (s3/sha256-hex body)}))
+                      ework/inspect-compression-logs! (fn [_]
+                                                        (swap! calls inc)
+                                                        {:logs-inspected? true :total-errors 0})
+                      admin/scrape-prometheus-metrics (fn [_]
+                                                        {:ok? true
+                                                         :body "rustfs_commit_lock_wait_seconds_bucket{le=\"0.001\"} 1\n"})]
+          (doseq [op warmup-ops]
+            (is (= :ok (:type (client/invoke! c test-map op)))))
+          (doseq [op final-ops]
+            (let [node (nth nodes (mod (long (:process op 0)) (count nodes)))]
+              (is (= :ok (:type (client/invoke! (assoc c :node node) test-map op))))))
+          (is (= 1 @calls))))))
+
+  (testing "inspect-compression-logs! passes UTC --since derived from :test-start-time to journalctl"
+    (let [captured-cmds (atom [])]
+      (with-redefs [c/on-nodes (fn [_ nodes f]
+                                  (into {} (map (fn [n] [n (f {} n)]) nodes)))
+                    c/exec (fn [& args]
+                             (swap! captured-cmds conj args)
+                             "INFO clean\n")]
+        (let [res (ework/inspect-compression-logs!
+                   {:nodes ["n001" "n002"]
+                    :test-start-time (Instant/parse "2026-12-09T14:15:44Z")})]
+          (is (true? (:logs-inspected? res)))
+          (is (= "2026-12-09 14:15:44 UTC" (:since res)))
+          (is (= 2 (count @captured-cmds)))
+          (is (every? #(str/includes? (last %) "--since '2026-12-09 14:15:44 UTC'") @captured-cmds))))))
+
+  (testing "ObsRestartGateClient & checker classify transient 503/network reads as :info and 500/404/mismatch as :fail"
+    (let [state (atom {:objects {"obs-k-0" (s3/sha256-hex "good")}})
+          c (ework/->ObsRestartGateClient nil nil "http://n001:9000" "jepsen" state)
+          chk (ework/obs-restart-gate-checker)]
+      (with-redefs [s3/get-object! (fn [& _] (throw (s3-err 503 "ServiceUnavailable" "busy")))]
+        (is (= :info (:type (client/invoke! c {} {:type :invoke :f :obs-get :value {:key "obs-k-0"}})))))
+      (with-redefs [s3/get-object! (fn [& _] (throw (SdkClientException/create "refused" (ConnectException. "refused"))))]
+        (is (= :info (:type (client/invoke! c {} {:type :invoke :f :obs-get :value {:key "obs-k-0"}})))))
+      (with-redefs [s3/get-object! (fn [& _] (throw (SdkClientException/create "timeout" (SocketTimeoutException. "Read timed out"))))]
+        (is (= :info (:type (client/invoke! c {} {:type :invoke :f :obs-get :value {:key "obs-k-0"}})))))
+      (with-redefs [s3/get-object! (fn [& _] (throw (s3-err 500 "InternalError" "panic")))]
+        (is (= :fail (:type (client/invoke! c {} {:type :invoke :f :obs-get :value {:key "obs-k-0"}})))))
+      (with-redefs [s3/get-object! (fn [& _] (throw (s3-err 404 "NoSuchKey" "missing")))]
+        (is (= :fail (:type (client/invoke! c {} {:type :invoke :f :obs-get :value {:key "obs-k-0"}})))))
+      (is (true? (:valid? (checker/check chk {}
+                                         (mk-history [{:type :ok :process 0 :f :obs-put}
+                                                      {:type :info :process 0 :f :obs-get :error [:indeterminate 503 "ServiceUnavailable" "busy"]}
+                                                      {:type :ok :process 0 :f :obs-log-audit}
+                                                      {:type :ok :process 0 :f :obs-restart-audit :value {:inspect-logs? false}}])
+                                         {}))))
+      (is (false? (:valid? (checker/check chk {}
+                                          (mk-history [{:type :ok :process 0 :f :obs-put}
+                                                       {:type :fail :process 0 :f :obs-get :error [:indeterminate 500 "InternalError" "panic"]}
+                                                       {:type :ok :process 0 :f :obs-log-audit}
+                                                       {:type :ok :process 0 :f :obs-restart-audit :value {:inspect-logs? false}}])
+                                          {})))))))
+
+(defn- stateful-mock-s3-handler
+  [state buggy-zero-range?]
+  (fn [exchange {:keys [method query body headers]} _]
+    (let [path (.getPath (.getRequestURI exchange))
+          parts (remove str/blank? (str/split path #"/"))
+          bkt (first parts)
+          obj-key (when (> (count parts) 1) (str/join "/" (rest parts)))
+          q (str query)]
+      (cond
+        (= "HEAD" method)
+        (if (contains? (:buckets @state) bkt)
+          (send-response! exchange 200 "application/xml" (byte-array 0))
+          (send-response! exchange 404 "application/xml"
+                          (.getBytes "<Error><Code>NoSuchBucket</Code></Error>" StandardCharsets/UTF_8)))
+
+        (and (= "PUT" method) (nil? obj-key))
+        (do (swap! state update :buckets (fnil conj #{}) bkt)
+            (send-response! exchange 200 "application/xml" (byte-array 0)))
+
+        (and (= "PUT" method) (str/includes? q "versioning"))
+        (send-response! exchange 200 "application/xml" (byte-array 0))
+
+        (= "PUT" method)
+        (let [seq-n (swap! state update :seq (fnil inc 0))
+              vid (str "v-" (:seq seq-n))
+              etag (str "\"" (md5-hex body) "\"")]
+          (swap! state assoc-in [:objects [bkt obj-key]] {:bytes body :version-id vid :etag etag})
+          (send-response! exchange 200 "application/xml" (byte-array 0)
+                          {"ETag" etag "x-amz-version-id" vid}))
+
+        (and (= "GET" method) (nil? obj-key) (str/includes? q "versions"))
+        (send-response! exchange 200 "application/xml"
+                        (.getBytes "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>"
+                                   StandardCharsets/UTF_8))
+
+        (and (= "GET" method) (nil? obj-key))
+        (let [items (for [[[b k] _] (:objects @state) :when (= b bkt)] k)
+              xml (str "<ListBucketResult><IsTruncated>false</IsTruncated>"
+                       (apply str (map #(str "<Contents><Key>" % "</Key><Size>1</Size></Contents>") (sort items)))
+                       "</ListBucketResult>")]
+          (send-response! exchange 200 "application/xml" (.getBytes xml StandardCharsets/UTF_8)))
+
+        (= "GET" method)
+        (if-let [{:keys [bytes version-id etag]} (get-in @state [:objects [bkt obj-key]])]
+          (if (contains? headers "range")
+            (if (zero? (alength ^bytes bytes))
+              (if buggy-zero-range?
+                (send-response! exchange 200 "application/octet-stream" (byte-array 0)
+                                {"ETag" etag "x-amz-version-id" version-id})
+                (send-response! exchange 416 "application/xml"
+                                (.getBytes "<Error><Code>InvalidRange</Code></Error>" StandardCharsets/UTF_8)))
+              (send-response! exchange 206 "application/octet-stream" bytes
+                              {"ETag" etag "Content-Range" (str "bytes 0-" (dec (alength ^bytes bytes)) "/" (alength ^bytes bytes))}))
+            (send-response! exchange 200 "application/octet-stream" bytes
+                            {"ETag" etag "x-amz-version-id" version-id}))
+          (send-response! exchange 404 "application/xml"
+                          (.getBytes "<Error><Code>NoSuchKey</Code></Error>" StandardCharsets/UTF_8)))
+
+        (and (= "DELETE" method) (nil? obj-key))
+        (do (swap! state update :buckets (fnil disj #{}) bkt)
+            (send-response! exchange 204 nil (byte-array 0)))
+
+        (= "DELETE" method)
+        (do (swap! state update :objects dissoc [bkt obj-key])
+            (send-response! exchange 204 nil (byte-array 0)
+                            {"x-amz-version-id" "dm-1" "x-amz-delete-marker" "true"}))
+
+        :else
+        (send-response! exchange 404 "application/xml" (byte-array 0))))))
+
+(deftest ephyra-replay-verify-trace-and-shrink-ops-e2e-test
+  (testing "core/rustfs-test wires --ephyra-replay (:ops plan) through :ephyra-op and :ephyra-verify-trace"
+    (let [replay-ops [{:op :put :key "ephyra/zero" :size 0}
+                      {:op :get-range :key "ephyra/zero" :suffix-bytes 16}]
+          t (core/rustfs-test {:topology :4x4
+                               :workload :ephyra-ssec-mpu-versions
+                               :nodes topo/default-jepsen-nodes
+                               :host-template "n%d"
+                               :pools 1
+                               :rate 10
+                               :time-limit 10
+                               :faults #{:kill}
+                               :bucket "ephyra-replay-bkt"
+                               :s3-port 9000
+                               :access-key "rustfsadmin"
+                               :secret-key "rustfsadmin"
+                               :ephyra-replay (pr-str replay-ops)})
+          ops (sim-invocations t (:generator t))]
+      (is (true? (get-in t [:ephyra-plan :replay?])))
+      (is (= replay-ops (get-in t [:ephyra-plan :ops])))
+      (is (= [:ephyra-op :ephyra-op :ephyra-verify-trace] (mapv :f ops)))))
+
+  (testing "replay executes (:ops plan) against mock S3, detects 0-byte 200 bug via verify-trace, and invokes shrink-ops"
+    (let [full-ops [{:op :put :key "noise-1" :payload-seed 1 :size 32}
+                    {:op :get :key "noise-1"}
+                    {:op :put :key "ephyra/zero" :size 0}
+                    {:op :put :key "noise-2" :payload-seed 2 :size 64}
+                    {:op :delete :key "noise-1"}
+                    {:op :get-range :key "ephyra/zero" :suffix-bytes 16}
+                    {:op :get :key "noise-2"}]
+          t (core/rustfs-test {:topology :4x4
+                               :workload :ephyra-ssec-mpu-versions
+                               :nodes topo/default-jepsen-nodes
+                               :host-template "n%d"
+                               :pools 1
+                               :rate 10
+                               :time-limit 10
+                               :faults #{}
+                               :bucket "ephyra-bkt"
+                               :s3-port 9000
+                               :access-key "rustfsadmin"
+                               :secret-key "rustfsadmin"
+                               :ephyra-replay (pr-str full-ops)})
+          scheduled-ops (sim-invocations t (:generator t))
+          chk (ework/ssec-mpu-versions-checker)
+          mock-state (atom {:buckets #{"ephyra-bkt"} :objects {} :seq 0})]
+      (with-mock-s3
+        (stateful-mock-s3-handler mock-state true)
+        (fn [client _]
+          (let [c (assoc (:client t) :conn client)
+                history (mapv #(client/invoke! c {} %) scheduled-ops)
+                verify-res (last history)
+                verdict (checker/check chk {} (mk-history history) {})]
+            (is (= :ephyra-verify-trace (:f verify-res)))
+            (is (= :fail (:type verify-res)))
+            (is (= [{:op :put :key "ephyra/zero" :size 0}
+                    {:op :get-range :key "ephyra/zero" :suffix-bytes 16}]
+                   (get-in verify-res [:error :minimal-ops])))
+            (is (false? (:valid? verdict)))
+            (is (= :ephyra-replay-invariant-violation (:reason verdict)))
+            (is (= [{:op :put :key "ephyra/zero" :size 0}
+                    {:op :get-range :key "ephyra/zero" :suffix-bytes 16}]
+                   (:minimal-ops verdict)))))))
+
+    (let [clean-ops [{:op :put :key "ephyra/zero" :size 0}
+                     {:op :get-range :key "ephyra/zero" :suffix-bytes 16}]
+          t (core/rustfs-test {:topology :4x4
+                               :workload :ephyra-ssec-mpu-versions
+                               :nodes topo/default-jepsen-nodes
+                               :host-template "n%d"
+                               :pools 1
+                               :rate 10
+                               :time-limit 10
+                               :faults #{}
+                               :bucket "ephyra-bkt"
+                               :s3-port 9000
+                               :access-key "rustfsadmin"
+                               :secret-key "rustfsadmin"
+                               :ephyra-replay (pr-str clean-ops)})
+          scheduled-ops (sim-invocations t (:generator t))
+          chk (ework/ssec-mpu-versions-checker)
+          mock-state (atom {:buckets #{"ephyra-bkt"} :objects {} :seq 0})]
+      (with-mock-s3
+        (stateful-mock-s3-handler mock-state false)
+        (fn [client _]
+          (let [c (assoc (:client t) :conn client)
+                history (mapv #(client/invoke! c {} %) scheduled-ops)
+                verdict (checker/check chk {} (mk-history history) {})]
+            (is (true? (:valid? verdict)))
+            (is (true? (:replay? verdict)))
+            (is (= 2 (:steps verdict))))))))
+
+  (testing "replay-and-shrink! also shrinks batch-delete BUG-NEW-1 failure on :ephyra-batch-delete-folded-list"
+    (let [dup-op {:op :batch-delete :entries [{:key "batch/k-0"} {:key "batch/k-1"} {:key "batch/k-0"}]}
+          full-ops [{:op :put :key "batch/k-0" :body "v0"}
+                    {:op :put :key "batch/k-1" :body "v1"}
+                    dup-op
+                    {:op :put :key "batch/k-2" :body "v2"}]
+          t (core/rustfs-test {:topology :4x4
+                               :workload :ephyra-batch-delete-folded-list
+                               :nodes topo/default-jepsen-nodes
+                               :host-template "n%d"
+                               :pools 1
+                               :rate 10
+                               :time-limit 10
+                               :faults #{}
+                               :bucket "ephyra-batch-bkt"
+                               :s3-port 9000
+                               :access-key "rustfsadmin"
+                               :secret-key "rustfsadmin"
+                               :ephyra-replay (pr-str full-ops)})
+          scheduled-ops (sim-invocations t (:generator t))
+          chk (ework/batch-delete-folded-list-checker)
+          bug-pred (fn [conn _bkt op & _]
+                     (case (:op op)
+                       :put {:status 200 :version-id "null" :etag "e" :sha256 (s3/sha256-hex (eprop/op-payload-bytes op))}
+                       :batch-delete (let [ks (map :key (:entries op))]
+                                       (if (not= (count ks) (count (distinct ks)))
+                                         {:status nil :code "ApiCallTimeoutException" :deadlock-suspected? true :duration-ms 8002}
+                                         {:status 200 :errors [] :deleted-keys (set ks) :deadlock-suspected? false}))
+                       {:status 200}))]
+      (with-redefs [s3/ensure-bucket! (constantly :ok)
+                    s3/purge-and-delete-bucket! (constantly {:delete-bucket-ok? true})
+                    ework/execute-prop-op! bug-pred]
+        (let [c (assoc (:client t) :conn :mock)
+              history (mapv #(client/invoke! c {} %) scheduled-ops)
+              verdict (checker/check chk {} (mk-history history) {})]
+          (is (false? (:valid? verdict)))
+          (is (= :ephyra-replay-invariant-violation (:reason verdict)))
+          (is (= [dup-op] (:minimal-ops verdict))))))))
