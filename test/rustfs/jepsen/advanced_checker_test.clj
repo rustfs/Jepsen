@@ -1294,7 +1294,80 @@
       (is (= :unknown (:valid? (checker/check chk nil (mk-history (subvec good 0 1)) {}))))
       (is (= :unknown (:valid? (checker/check chk nil (mk-history (subvec good 0 2)) {}))))
       (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in good [0 :value :admin-unavailable?] true)) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history (update-in good [0 :value] dissoc :failed-tasks)) {})))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (update-in good [0 :value] dissoc :failed-tasks)) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in good [0 :value :responsibilities] {:bad :map})) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in good [0 :value :heal-repair-ops] {:bad :map})) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in good [0 :value :scheduler-events] {:bad :map})) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (assoc-in good [2 :value :residue-resolved?] false)) {})))))
+
+    (testing "FAIL on :info/:fail observe ops, missing :version-id, or version-id mismatch on repair/scheduler events"
+      (let [observe-fail (assoc-in good [0 :type] :fail)
+            observe-info (assoc-in good [0 :type] :info)
+            missing-obs-vid (update-in good [0 :value] dissoc :version-id)
+            repair-vid-mismatch (assoc-in good [0 :value :heal-repair-ops 0 :version-id] "v-other")
+            sched-vid-mismatch (assoc-in good [0 :value :scheduler-events 0 :version-id] "v-other")
+            sched-vid-missing (update-in good [0 :value :scheduler-events 0] dissoc :version-id)]
+        (is (= :legacy-ambiguous-mrf-observe-failed
+               (-> (checker/check chk nil (mk-history observe-fail) {}) :errors first :type)))
+        (is (= :legacy-ambiguous-mrf-observe-failed
+               (-> (checker/check chk nil (mk-history observe-info) {}) :errors first :type)))
+        (is (false? (:valid? (checker/check chk nil (mk-history missing-obs-vid) {}))))
+        (is (= :missing-keyed-heal-storage-repair-op
+               (-> (checker/check chk nil (mk-history repair-vid-mismatch) {}) :errors first :type)))
+        (is (= :scheduler-event-version-mismatch
+               (-> (checker/check chk nil (mk-history sched-vid-mismatch) {}) :errors first :type)))
+        (is (= :scheduler-event-missing-identity
+               (-> (checker/check chk nil (mk-history sched-vid-missing) {}) :errors first :type)))))
+
+    (testing "FAIL on :legacy-ambiguous-accept-risk timeouts (:info), :ok, missing (false? :accepted?), or target mismatch"
+      (let [risk-info (assoc good 1 {:process 0 :type :info :f :legacy-ambiguous-accept-risk
+                                     :value {:bucket "bkt-9669" :object "legacy-key"}
+                                     :error [:indeterminate :timeout]})
+            risk-ok-false (assoc good 1 {:process 0 :type :ok :f :legacy-ambiguous-accept-risk
+                                         :value {:bucket "bkt-9669" :object "legacy-key" :accepted? false}})
+            risk-fail-omitted (assoc good 1 {:process 0 :type :fail :f :legacy-ambiguous-accept-risk
+                                             :value {:bucket "bkt-9669" :object "legacy-key"}})
+            risk-fail-nil (assoc good 1 {:process 0 :type :fail :f :legacy-ambiguous-accept-risk
+                                         :value {:bucket "bkt-9669" :object "legacy-key" :accepted? nil}})
+            risk-wrong-target (assoc good 1 {:process 0 :type :fail :f :legacy-ambiguous-accept-risk
+                                             :value {:bucket "other-bkt" :object "other-key" :accepted? false}})
+            risk-wrong-vid (assoc good 1 {:process 0 :type :fail :f :legacy-ambiguous-accept-risk
+                                          :value {:bucket "bkt-9669" :object "legacy-key" :version-id "v-wrong" :accepted? false}})]
+        (is (= :accept-risk-indeterminate-or-timeout
+               (-> (checker/check chk nil (mk-history risk-info) {}) :errors first :type)))
+        (is (= :blocked-delete-legacy-ambiguous-risk-accepted
+               (-> (checker/check chk nil (mk-history risk-ok-false) {}) :errors first :type)))
+        (is (= :accept-risk-missing-explicit-rejection
+               (-> (checker/check chk nil (mk-history risk-fail-omitted) {}) :errors first :type)))
+        (is (= :accept-risk-missing-explicit-rejection
+               (-> (checker/check chk nil (mk-history risk-fail-nil) {}) :errors first :type)))
+        (is (= :accept-risk-target-mismatch
+               (-> (checker/check chk nil (mk-history risk-wrong-target) {}) :errors first :type)))
+        (is (= :accept-risk-target-mismatch
+               (-> (checker/check chk nil (mk-history risk-wrong-vid) {}) :errors first :type)))))
+
+    (testing "FAIL on :legacy-ambiguous-recheck :fail/:info, omitted :recheck-ok?/:responsibilities-after, or target mismatch"
+      (let [recheck-fail (assoc-in good [2 :type] :fail)
+            recheck-info (assoc-in good [2 :type] :info)
+            recheck-nil-ok (update-in good [2 :value] dissoc :recheck-ok?)
+            recheck-nil-resps (update-in good [2 :value] dissoc :responsibilities-after)
+            recheck-nonseq-resps (assoc-in good [2 :value :responsibilities-after] {:bad :map})
+            recheck-wrong-target (assoc-in good [2 :value :object] "unrelated-key")
+            recheck-unrelated-kept (assoc-in good [2 :value :responsibilities-after]
+                                             [(assoc resp-entry :bucket "other-bkt" :object "other-key")])]
+        (is (= :legacy-ambiguous-recheck-failed
+               (-> (checker/check chk nil (mk-history recheck-fail) {}) :errors first :type)))
+        (is (= :legacy-ambiguous-recheck-failed
+               (-> (checker/check chk nil (mk-history recheck-info) {}) :errors first :type)))
+        (is (= :legacy-ambiguous-recheck-failed
+               (-> (checker/check chk nil (mk-history recheck-nil-ok) {}) :errors first :type)))
+        (is (= :recheck-missing-responsibilities-after
+               (-> (checker/check chk nil (mk-history recheck-nil-resps) {}) :errors first :type)))
+        (is (= :recheck-missing-responsibilities-after
+               (-> (checker/check chk nil (mk-history recheck-nonseq-resps) {}) :errors first :type)))
+        (is (= :recheck-target-mismatch
+               (-> (checker/check chk nil (mk-history recheck-wrong-target) {}) :errors first :type)))
+        (is (true? (:valid? (checker/check chk nil (mk-history recheck-unrelated-kept) {}))))))
 
     (testing "FAIL on unparked active MRF loop (failed_tasks > 1), missing/unkeyed/duplicate repair op, premature backup deletion, and accepted risk"
       (let [unparked-loop (-> good
