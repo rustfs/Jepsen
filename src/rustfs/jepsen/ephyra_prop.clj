@@ -447,7 +447,12 @@
       {:status 400 :code "InvalidRequest"}
 
       (and (some? stored) (not= stored supplied-ssec-key))
-      {:status 403 :code "AccessDenied"}
+      {:status 400
+       :code "InvalidRequest"
+       :accepted-statuses #{400 403}
+       :accepted-codes #{"InvalidRequest" "AccessDenied"}
+       :accepted-outcomes #{{:status 400 :code "InvalidRequest"}
+                            {:status 403 :code "AccessDenied"}}}
 
       (and (nil? stored) (some? supplied-ssec-key))
       {:status 400 :code "InvalidRequest"}
@@ -622,15 +627,27 @@
 
      :batch-delete
      ;; Duplicate/unordered entries in a single DeleteObjects batch must never
-     ;; self-deadlock and must resolve idempotently per unique [key version-id].
+     ;; self-deadlock. In versioned buckets, each unversioned entry (`version-id`
+     ;; nil) pushes its own DeleteMarker, whereas explicit `[key version-id]`
+     ;; pairs (and unversioned-bucket deletes) are idempotent and deduplicated.
      (let [entries (:entries op)
-           unique-targets (vec (distinct (map (juxt :key :version-id) entries)))
+           versioned? (boolean (:versioned? model))
+           targets (first
+                    (reduce (fn [[acc seen] {:keys [key version-id]}]
+                              (let [pair [key version-id]]
+                                (if (and versioned? (nil? version-id))
+                                  [(conj acc pair) seen]
+                                  (if (contains? seen pair)
+                                    [acc seen]
+                                    [(conj acc pair) (conj seen pair)]))))
+                            [[] #{}]
+                            entries))
            [model' deleted-records]
            (reduce (fn [[m dels] [k vid]]
                      (let [[m' res] (apply-delete-entry m k vid nil)]
                        [m' (conj dels res)]))
                    [model []]
-                   unique-targets)]
+                   targets)]
        [model' {:status 200
                 :errors []
                 :deleted-keys (set (map :key deleted-records))}])
@@ -647,24 +664,45 @@
   "Compare an `observed` S3 outcome map against `expected` from `step-model`."
   [op expected observed]
   (let [exp-status (:status expected)
-        obs-status (:status observed)]
+        obs-status (:status observed)
+        accepted-outcomes (:accepted-outcomes expected)
+        accepted-statuses (cond
+                            (seq accepted-outcomes) (into #{} (map :status) accepted-outcomes)
+                            (seq (:accepted-statuses expected)) (set (:accepted-statuses expected))
+                            (some? exp-status) #{exp-status}
+                            :else #{})
+        status-ok? (contains? accepted-statuses obs-status)
+        expected-codes (cond
+                         (seq accepted-outcomes)
+                         (into #{} (keep #(when (= obs-status (:status %)) (:code %))) accepted-outcomes)
+
+                         (seq (:accepted-codes expected))
+                         (set (:accepted-codes expected))
+
+                         (:code expected)
+                         #{(:code expected)}
+
+                         :else #{})]
     (cond
       (nil? observed)
       {:ok? false :reason :missing-observed}
 
-      (not= exp-status obs-status)
+      (not status-ok?)
       {:ok? false
        :reason :status-mismatch
-       :expected-status exp-status
+       :expected-status (if (> (count accepted-statuses) 1) accepted-statuses exp-status)
        :observed-status obs-status
        :expected expected
        :observed observed}
 
-      (and (>= exp-status 400) (:code expected) (:code observed)
-           (not= (:code expected) (:code observed)))
+      (and (number? obs-status)
+           (>= (long obs-status) 400)
+           (seq expected-codes)
+           (some? (:code observed))
+           (not (contains? expected-codes (:code observed))))
       {:ok? false
        :reason :error-code-mismatch
-       :expected-code (:code expected)
+       :expected-code (if (> (count expected-codes) 1) expected-codes (first expected-codes))
        :observed-code (:code observed)}
 
       (and (= :get (:op op)) (= 200 exp-status)

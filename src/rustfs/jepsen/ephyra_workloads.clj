@@ -1445,20 +1445,65 @@
         :obs-put
         (let [{:keys [key seed]} (:value op)
               payload (str/join "\n" (repeat 64 (str "rustfs-obs-compressible-" seed "-" key)))
-              expected-sha (s3/sha256-hex payload)]
-          (swap! state update-in [:valid-shas key] (fnil conj #{}) expected-sha)
+              expected-sha (s3/sha256-hex payload)
+              reg (swap! state
+                         (fn [s]
+                           (let [seq-n (inc (long (:put-seq s 0)))
+                                 existing (get-in s [:in-flight-puts key] #{})
+                                 entry {:seq seq-n :sha expected-sha}
+                                 overlapped-seqs (when (seq existing)
+                                                   (conj (set (map :seq existing)) seq-n))]
+                             (cond-> (-> s
+                                         (assoc :put-seq seq-n)
+                                         (update-in [:valid-shas key] (fnil conj #{}) expected-sha)
+                                         (update-in [:in-flight-puts key] (fnil conj #{}) entry))
+                               overlapped-seqs
+                               (update-in [:overlapped-puts key] (fnil into #{}) overlapped-seqs)))))
+              put-seq (:put-seq reg)
+              in-flight-entry {:seq put-seq :sha expected-sha}]
           (try
-            (let [{:keys [sha256]} (s3/put-object! conn bucket key payload)]
-              (swap! state (fn [s]
-                             (-> s
-                                 (assoc-in [:objects key] sha256)
-                                 (update-in [:valid-shas key] (fnil conj #{}) sha256)
-                                 (assoc-in [:ambiguous-shas key] #{}))))
-              (assoc op :type :ok :value {:key key :sha256 sha256}))
+            (let [{:keys [sha256]} (s3/put-object! conn bucket key payload)
+                  committed-sha (or sha256 expected-sha)]
+              (swap! state
+                     (fn [s]
+                       (let [remaining (disj (get-in s [:in-flight-puts key] #{}) in-flight-entry)
+                             overlapped-set (get-in s [:overlapped-puts key] #{})
+                             overlapped? (or (contains? overlapped-set put-seq)
+                                             (boolean (seq remaining)))
+                             overlapped-set' (disj overlapped-set put-seq)
+                             prev-committed (get-in s [:objects key])
+                             last-seq (long (get-in s [:last-put-seq key] 0))
+                             newest? (> (long put-seq) last-seq)
+                             clean-commit? (and (not overlapped?)
+                                                (empty? remaining)
+                                                newest?)
+                             s' (-> s
+                                    (assoc-in [:in-flight-puts key] remaining)
+                                    (assoc-in [:overlapped-puts key] overlapped-set')
+                                    (update-in [:valid-shas key] (fnil conj #{}) committed-sha))
+                             s'' (if newest?
+                                   (-> s'
+                                       (assoc-in [:objects key] committed-sha)
+                                       (assoc-in [:last-put-seq key] put-seq))
+                                   s')]
+                         (if clean-commit?
+                           (assoc-in s'' [:ambiguous-shas key] #{})
+                           (let [extra-shas (into #{}
+                                                  (remove nil?)
+                                                  (concat [prev-committed expected-sha committed-sha]
+                                                          (map :sha remaining)))]
+                             (update-in s'' [:ambiguous-shas key] (fnil into #{}) extra-shas))))))
+              (assoc op :type :ok :value {:key key :sha256 committed-sha}))
             (catch Throwable e
               (let [err-op (handle-write-err op e)]
-                (when (= :info (:type err-op))
-                  (swap! state update-in [:ambiguous-shas key] (fnil conj #{}) expected-sha))
+                (swap! state
+                       (fn [s]
+                         (let [remaining (disj (get-in s [:in-flight-puts key] #{}) in-flight-entry)
+                               overlapped-set' (disj (get-in s [:overlapped-puts key] #{}) put-seq)]
+                           (-> s
+                               (assoc-in [:in-flight-puts key] remaining)
+                               (assoc-in [:overlapped-puts key] overlapped-set')
+                               (update-in [:ambiguous-shas key] (fnil conj #{}) expected-sha)))))
                 err-op))))
 
         :obs-get
@@ -1499,7 +1544,11 @@
                 corrupt-keys
                 (vec
                  (for [[k exp-sha] expected-map
-                       :let [allowed (conj (set (get-in s [:ambiguous-shas k])) exp-sha)
+                       :let [in-flight-shas (map :sha (get-in s [:in-flight-puts k]))
+                             allowed (cond-> (into (set (get-in s [:ambiguous-shas k]))
+                                                   (remove nil?)
+                                                   in-flight-shas)
+                                       exp-sha (conj exp-sha))
                              res (try
                                    (retry-transient-read! #(s3/get-object! conn bucket k))
                                    (catch Throwable e
@@ -1611,6 +1660,7 @@
   [opts]
   (let [started-at (or (:test-start-time opts) (Instant/now))
         state (atom {:objects {} :valid-shas {} :ambiguous-shas {}
+                     :in-flight-puts {} :overlapped-puts {} :last-put-seq {} :put-seq 0
                      :started-at started-at :replay-trace []})
         plan (resolve-ephyra-plan (assoc opts :versioned? false) 12)
         seq-id (atom 0)

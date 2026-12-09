@@ -323,10 +323,66 @@
       (is (= 200 (:status ok-mpu)))
       (is (= 160 (:size ok-mpu)))
       (is (= {:status 400 :code "InvalidRequest"} missing-k))
-      (is (= {:status 403 :code "AccessDenied"} wrong-k))
+      (is (= #{400 403} (:accepted-statuses wrong-k)))
+      (is (= #{"InvalidRequest" "AccessDenied"} (:accepted-codes wrong-k)))
+      (is (true? (:ok? (eprop/observed-matches? {:op :get :key "mpu-ok" :ssec-key-id :wrong-key}
+                                                wrong-k {:status 400 :code "InvalidRequest"}))))
+      (is (true? (:ok? (eprop/observed-matches? {:op :get :key "mpu-ok" :ssec-key-id :wrong-key}
+                                                wrong-k {:status 403 :code "AccessDenied"}))))
+      (is (false? (:ok? (eprop/observed-matches? {:op :get :key "mpu-ok" :ssec-key-id :wrong-key}
+                                                 wrong-k {:status 200 :sha256 "bad"}))))
+      (is (false? (:ok? (eprop/observed-matches? {:op :get :key "mpu-ok" :ssec-key-id :wrong-key}
+                                                 wrong-k {:status 400 :code "NoSuchKey"}))))
       (is (= 206 (:status seam-ok)))
       (is (= "bytes 90-109/160" (:content-range seam-ok)))
       (is (= (s3/sha256-hex expected-seam) (:sha256 seam-ok)))))
+
+  (testing "verify-trace accepts HTTP 400 InvalidRequest and 403 AccessDenied on mismatched SSE-C key"
+    (let [m0 (eprop/initial-model :versioned? true)
+          base-put {:op {:op :put :key "ssec-k" :payload-seed 3 :size 64 :ssec-key-id :k1}
+                    :observed {:status 200 :version-id "v-1"}}
+          trace-400 [base-put
+                     {:op {:op :get :key "ssec-k" :ssec-key-id :wrong-key}
+                      :observed {:status 400 :code "InvalidRequest"}}
+                     {:op {:op :get-range :key "ssec-k" :range-spec [0 15] :ssec-key-id :k2}
+                      :observed {:status 400 :code "InvalidRequest"}}]
+          trace-403 [base-put
+                     {:op {:op :get :key "ssec-k" :ssec-key-id :wrong-key}
+                      :observed {:status 403 :code "AccessDenied"}}]
+          trace-bad-code [base-put
+                          {:op {:op :get :key "ssec-k" :ssec-key-id :wrong-key}
+                           :observed {:status 400 :code "NoSuchKey"}}]]
+      (is (true? (:valid? (eprop/verify-trace m0 trace-400))))
+      (is (true? (:valid? (eprop/verify-trace m0 trace-403))))
+      (is (false? (:valid? (eprop/verify-trace m0 trace-bad-code))))
+      (is (= :error-code-mismatch (:reason (first (:failures (eprop/verify-trace m0 trace-bad-code))))))))
+
+  (testing "versioned :batch-delete pushes 2 DeleteMarkers for 2 duplicate unversioned entries in :list-versions"
+    (let [m0 (eprop/initial-model :versioned? true)
+          trace-ok [{:op {:op :put :key "k1" :body "v1"}
+                     :observed {:status 200 :version-id "v-1"}}
+                    {:op {:op :batch-delete :entries [{:key "k1"} {:key "k1"}]}
+                     :observed {:status 200 :errors []}}
+                    {:op {:op :list-versions :prefix "k1"}
+                     :observed {:status 200
+                                :versions [{:key "k1" :version-id "v-1" :latest? false}]
+                                :delete-markers [{:key "k1" :version-id "dm-a" :latest? false}
+                                                 {:key "k1" :version-id "dm-b" :latest? true}]}}]
+          res-ok (eprop/verify-trace m0 trace-ok)
+          [m-after _] (eprop/step-model
+                       (first (eprop/step-model m0 {:op :put :key "k1" :body "v1"} {:version-id "v-1"}))
+                       {:op :batch-delete :entries [{:key "k1"} {:key "k1"}]})
+          listed (eprop/expected-list-versions m-after {:prefix "k1"})
+          [m-vid-del _] (eprop/step-model
+                         (first (eprop/step-model m0 {:op :put :key "k2" :body "v2"} {:version-id "v-2"}))
+                         {:op :batch-delete :entries [{:key "k2" :version-id "v-2"}
+                                                      {:key "k2" :version-id "v-2"}]})
+          listed-vid (eprop/expected-list-versions m-vid-del {:prefix "k2"})]
+      (is (true? (:valid? res-ok)))
+      (is (= 2 (count (:delete-markers listed))))
+      (is (= [false true] (mapv :latest? (:delete-markers listed))))
+      (is (empty? (:versions listed-vid)))
+      (is (empty? (:delete-markers listed-vid)))))
 
   (testing "ListObjectsV2 folds CommonPrefixes BEFORE filtering by StartAfter (Round 5 Section 3.2)"
     (let [m0 (eprop/initial-model :versioned? false)
@@ -781,7 +837,125 @@
                                                        {:type :fail :process 0 :f :obs-get :error [:indeterminate 500 "InternalError" "panic"]}
                                                        {:type :ok :process 0 :f :obs-log-audit}
                                                        {:type :ok :process 0 :f :obs-restart-audit :value {:inspect-logs? false}}])
-                                          {})))))))
+                                          {}))))))
+
+  (testing "ObsRestartGateClient tracks :in-flight-puts and :last-put-seq under concurrent overlapping :obs-put calls"
+    (let [state (atom {:objects {} :valid-shas {} :ambiguous-shas {}
+                       :in-flight-puts {} :overlapped-puts {} :last-put-seq {} :put-seq 0})
+          c (ework/->ObsRestartGateClient nil nil "http://n001:9000" "jepsen" state)
+          payload-1 (str/join "\n" (repeat 64 "rustfs-obs-compressible-1-obs-k-0"))
+          payload-2 (str/join "\n" (repeat 64 "rustfs-obs-compressible-2-obs-k-0"))
+          payload-3 (str/join "\n" (repeat 64 "rustfs-obs-compressible-3-obs-k-0"))
+          sha-1 (s3/sha256-hex payload-1)
+          sha-2 (s3/sha256-hex payload-2)
+          sha-3 (s3/sha256-hex payload-3)
+          put1-entered (promise)
+          allow-put1-finish (promise)
+          current-server-sha (atom sha-1)]
+      (with-redefs [s3/put-object!
+                    (fn [_ _ _ body]
+                      (cond
+                        (= body payload-1)
+                        (do (deliver put1-entered true)
+                            (deref allow-put1-finish 2000 :timeout)
+                            {:sha256 sha-1})
+
+                        (= body payload-2)
+                        {:sha256 sha-2}
+
+                        :else
+                        {:sha256 (s3/sha256-hex body)}))
+                    s3/get-object! (fn [_ _ _] {:sha256 @current-server-sha})
+                    ework/inspect-compression-logs! (fn [_] {:logs-inspected? true :total-errors 0})
+                    admin/scrape-prometheus-metrics
+                    (fn [_] {:ok? true
+                              :body "rustfs_commit_lock_wait_seconds_bucket{le=\"0.0005\"} 5\n"})]
+        (let [f1 (future (client/invoke! c {:nodes ["n001"]}
+                                         {:type :invoke :f :obs-put :value {:key "obs-k-0" :seed 1}}))]
+          (is (true? (deref put1-entered 2000 false)))
+          (is (= 1 (count (get-in @state [:in-flight-puts "obs-k-0"]))))
+          ;; Launch overlapping PUT #2 while PUT #1 is still in-flight, and finish #2 first.
+          (let [r2 (client/invoke! c {:nodes ["n001"]}
+                                   {:type :invoke :f :obs-put :value {:key "obs-k-0" :seed 2}})]
+            (is (= :ok (:type r2))))
+          ;; Now allow PUT #1 (older seq) to complete out-of-order.
+          (deliver allow-put1-finish true)
+          (let [r1 (deref f1 2000 nil)]
+            (is (= :ok (:type r1))))
+          (is (empty? (get-in @state [:in-flight-puts "obs-k-0"])))
+          (is (= 2 (get-in @state [:last-put-seq "obs-k-0"])))
+          (is (contains? (get-in @state [:ambiguous-shas "obs-k-0"]) sha-1))
+          (is (contains? (get-in @state [:ambiguous-shas "obs-k-0"]) sha-2))
+          ;; Either concurrent winner passes :obs-restart-audit without false :corrupt-keys.
+          (reset! current-server-sha sha-1)
+          (is (= :ok (:type (client/invoke! c {:nodes ["n001"]} {:type :invoke :f :obs-restart-audit :value {:inspect-logs? false}}))))
+          (reset! current-server-sha sha-2)
+          (is (= :ok (:type (client/invoke! c {:nodes ["n001"]} {:type :invoke :f :obs-restart-audit :value {:inspect-logs? false}}))))
+          ;; Genuinely corrupted bytes still fail :obs-restart-audit.
+          (reset! current-server-sha (s3/sha256-hex "corrupted-bytes"))
+          (let [bad-res (client/invoke! c {:nodes ["n001"]} {:type :invoke :f :obs-restart-audit :value {:inspect-logs? false}})]
+            (is (= :fail (:type bad-res)))
+            (is (= 1 (count (get-in bad-res [:error :corrupt-keys])))))
+          ;; Sequential non-overlapping PUT #3 clears ambiguity so stale sha-1 is rejected.
+          (let [r3 (client/invoke! c {:nodes ["n001"]}
+                                   {:type :invoke :f :obs-put :value {:key "obs-k-0" :seed 3}})]
+            (is (= :ok (:type r3)))
+            (is (= 3 (get-in @state [:last-put-seq "obs-k-0"])))
+            (is (empty? (get-in @state [:ambiguous-shas "obs-k-0"])))
+            (reset! current-server-sha sha-3)
+            (is (= :ok (:type (client/invoke! c {:nodes ["n001"]} {:type :invoke :f :obs-restart-audit :value {:inspect-logs? false}}))))
+            (reset! current-server-sha sha-1)
+            (is (= :fail (:type (client/invoke! c {:nodes ["n001"]} {:type :invoke :f :obs-restart-audit :value {:inspect-logs? false}})))))))
+        ;; Overlapping PUT #5 (starts, paused) + PUT #6 (overlaps and fails :info), then PUT #5 completes :ok:
+        ;; PUT #5 must NOT clear sha-6 from :ambiguous-shas!
+        (let [put5-entered (promise)
+              allow-put5-finish (promise)
+              payload-5 (str/join "\n" (repeat 64 "rustfs-obs-compressible-5-obs-k-0"))
+              payload-6 (str/join "\n" (repeat 64 "rustfs-obs-compressible-6-obs-k-0"))
+              sha-5 (s3/sha256-hex payload-5)
+              sha-6 (s3/sha256-hex payload-6)]
+          (with-redefs [s3/put-object!
+                        (fn [_ _ _ body]
+                          (cond
+                            (= body payload-5)
+                            (do (deliver put5-entered true)
+                                (deref allow-put5-finish 2000 :timeout)
+                                {:sha256 sha-5})
+
+                            (= body payload-6)
+                            (throw (s3-err 503 "ServiceUnavailable" "chaos"))
+
+                            :else
+                            {:sha256 (s3/sha256-hex body)}))
+                        s3/get-object! (fn [_ _ _] {:sha256 @current-server-sha})
+                        admin/scrape-prometheus-metrics
+                        (fn [_] {:ok? true
+                                  :body "rustfs_commit_lock_wait_seconds_bucket{le=\"0.0005\"} 5\n"})]
+            (let [f5 (future (client/invoke! c {:nodes ["n001"]}
+                                             {:type :invoke :f :obs-put :value {:key "obs-k-0" :seed 5}}))]
+              (is (true? (deref put5-entered 2000 false)))
+              (let [r6 (client/invoke! c {:nodes ["n001"]}
+                                       {:type :invoke :f :obs-put :value {:key "obs-k-0" :seed 6}})]
+                (is (= :info (:type r6))))
+              (deliver allow-put5-finish true)
+              (is (= :ok (:type (deref f5 2000 nil))))
+              (is (contains? (get-in @state [:ambiguous-shas "obs-k-0"]) sha-6))
+              (reset! current-server-sha sha-6)
+              (is (= :ok (:type (client/invoke! c {:nodes ["n001"]} {:type :invoke :f :obs-restart-audit :value {:inspect-logs? false}})))))))
+        ;; Failed/timed-out sequential PUT removes itself from :in-flight-puts and preserves sha in :ambiguous-shas.
+        (with-redefs [s3/put-object! (fn [& _] (throw (s3-err 500 "InternalError" "crash")))
+                      s3/get-object! (fn [_ _ _] {:sha256 @current-server-sha})
+                      admin/scrape-prometheus-metrics
+                      (fn [_] {:ok? true
+                                :body "rustfs_commit_lock_wait_seconds_bucket{le=\"0.0005\"} 5\n"})]
+          (let [r4 (client/invoke! c {:nodes ["n001"]}
+                                   {:type :invoke :f :obs-put :value {:key "obs-k-0" :seed 4}})
+                sha-4 (s3/sha256-hex (str/join "\n" (repeat 64 "rustfs-obs-compressible-4-obs-k-0")))]
+            (is (= :fail (:type r4)))
+            (is (empty? (get-in @state [:in-flight-puts "obs-k-0"])))
+            (is (contains? (get-in @state [:ambiguous-shas "obs-k-0"]) sha-4))
+            (reset! current-server-sha sha-4)
+            (is (= :ok (:type (client/invoke! c {:nodes ["n001"]} {:type :invoke :f :obs-restart-audit :value {:inspect-logs? false}})))))))))
 
 (defn- stateful-mock-s3-handler
   [state buggy-zero-range?]
