@@ -21,7 +21,8 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 59 (count workloads/workloads)))
+  (is (= 62 (count workloads/workloads)))
+  (is (= 3 (count workloads/ephyra-workloads)))
   (is (= 5 (count workloads/core-workloads)))
   (is (= 7 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))

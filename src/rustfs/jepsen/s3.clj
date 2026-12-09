@@ -17,8 +17,10 @@
            [java.security MessageDigest]
            [java.time Duration Instant]
            [java.util Base64]
+           [java.util.zip CRC32]
            [software.amazon.awssdk.auth.credentials AwsBasicCredentials StaticCredentialsProvider]
            [software.amazon.awssdk.awscore AwsRequestOverrideConfiguration]
+           [software.amazon.awssdk.core ResponseBytes]
            [software.amazon.awssdk.core.client.config ClientOverrideConfiguration]
            [software.amazon.awssdk.core.exception SdkClientException]
            [software.amazon.awssdk.core.sync RequestBody]
@@ -34,11 +36,17 @@
             BucketVersioningStatus
             CommonPrefix
             CompleteMultipartUploadRequest
+            CompleteMultipartUploadRequest$Builder
+            CompleteMultipartUploadResponse
             CompletedMultipartUpload
+            CompletedMultipartUpload$Builder
             CompletedPart
+            CompletedPart$Builder
             CopyObjectRequest
             CreateBucketRequest
             CreateMultipartUploadRequest
+            CreateMultipartUploadRequest$Builder
+            CreateMultipartUploadResponse
             Delete
             DeleteBucketLifecycleRequest
             DeleteBucketReplicationRequest
@@ -59,10 +67,14 @@
             GetBucketReplicationRequest
             GetObjectLegalHoldRequest
             GetObjectRequest
+            GetObjectRequest$Builder
+            GetObjectResponse
             GetObjectRetentionRequest
             GetObjectTaggingRequest
             HeadBucketRequest
             HeadObjectRequest
+            HeadObjectRequest$Builder
+            HeadObjectResponse
             LifecycleExpiration
             LifecycleRule
             LifecycleRuleAndOperator
@@ -72,6 +84,8 @@
             ListObjectVersionsRequest
             ListObjectsRequest
             ListObjectsV2Request
+            ListObjectsV2Request$Builder
+            ListObjectsV2Response
             ListPartsRequest
             MetadataDirective
             NoSuchKeyException
@@ -89,6 +103,8 @@
             PutBucketVersioningRequest
             PutObjectLegalHoldRequest
             PutObjectRequest
+            PutObjectRequest$Builder
+            PutObjectResponse
             PutObjectRetentionRequest
             PutObjectTaggingRequest
             QueueConfiguration
@@ -110,6 +126,8 @@
             Tagging
             Transition
             UploadPartRequest
+            UploadPartRequest$Builder
+            UploadPartResponse
             VersioningConfiguration]
            [software.amazon.awssdk.utils.http SdkHttpUtils]))
 
@@ -373,45 +391,147 @@
     (set-bucket-versioning! client bucket :enabled))
   :ok)
 
+(defn deterministic-ssec-key
+  "Derive a deterministic 32-byte AES-256 SSE-C customer key from `seed`."
+  ^bytes [seed]
+  (let [md (MessageDigest/getInstance "SHA-256")]
+    (.digest md (.getBytes (str "rustfs-ssec-" seed) StandardCharsets/UTF_8))))
+
+(defn ssec-params
+  "Derive AWS S3 SSE-C parameters `{:algorithm :key-b64 :key-md5}` from
+  `ssec-key` (32-byte array, 32-byte UTF-8 string, Base64-encoded 256-bit key,
+  or explicit `{:algorithm :key-b64 :key-md5}` map)."
+  [ssec-key]
+  (when (some? ssec-key)
+    (if (map? ssec-key)
+      (merge {:algorithm "AES256"} ssec-key)
+      (let [^bytes raw (cond
+                         (bytes? ssec-key) ssec-key
+                         (string? ssec-key)
+                         (let [utf8 (.getBytes ^String ssec-key StandardCharsets/UTF_8)]
+                           (if (= 32 (alength utf8))
+                             utf8
+                             (try
+                               (let [decoded (.decode (Base64/getDecoder) ^String ssec-key)]
+                                 (if (= 32 (alength decoded)) decoded utf8))
+                               (catch IllegalArgumentException _ utf8))))
+                         :else
+                         (throw (ex-info "Unsupported :ssec-key type; expected bytes, string, or map."
+                                         {:type (type ssec-key)})))
+            enc (Base64/getEncoder)
+            key-b64 (.encodeToString enc raw)
+            md5-bytes (.digest (MessageDigest/getInstance "MD5") raw)
+            key-md5 (.encodeToString enc md5-bytes)]
+        {:algorithm "AES256"
+         :key-b64 key-b64
+         :key-md5 key-md5}))))
+
+(defn sha256-base64
+  "Compute Base64-encoded SHA-256 checksum for S3 `x-amz-checksum-sha256`."
+  ^String [data]
+  (let [^bytes raw (if (bytes? data) data (.getBytes (str data) StandardCharsets/UTF_8))
+        md (MessageDigest/getInstance "SHA-256")]
+    (.encodeToString (Base64/getEncoder) (.digest md raw))))
+
+(defn crc32-base64
+  "Compute Base64-encoded big-endian CRC32 checksum for S3 `x-amz-checksum-crc32`."
+  ^String [data]
+  (let [^bytes raw (if (bytes? data) data (.getBytes (str data) StandardCharsets/UTF_8))
+        crc (CRC32.)
+        _ (.update crc raw)
+        v (.getValue crc)
+        buf (byte-array [(unchecked-byte (bit-and (unsigned-bit-shift-right v 24) 0xff))
+                         (unchecked-byte (bit-and (unsigned-bit-shift-right v 16) 0xff))
+                         (unchecked-byte (bit-and (unsigned-bit-shift-right v 8) 0xff))
+                         (unchecked-byte (bit-and v 0xff))])]
+    (.encodeToString (Base64/getEncoder) buf)))
+
 (defn put-object!
   "Put UTF-8 string or byte-array `body` at `bucket`/`key` with optional
-  `if-match` or `if-none-match` conditional headers."
-  [^S3Client client bucket key body & {:keys [if-match if-none-match encryption kms-key-id]}]
-  (let [bytes (if (bytes? body)
-                body
-                (.getBytes (str body) StandardCharsets/UTF_8))
-        b (-> (PutObjectRequest/builder)
-              (.bucket bucket)
-              (.key key))
+  `if-match`, `if-none-match`, SSE-KMS/SSE-S3, SSE-C (`:ssec-key`), or
+  checksum headers."
+  [^S3Client client bucket key body & {:keys [if-match if-none-match encryption kms-key-id
+                                              ssec-key ssec-algorithm ssec-key-md5
+                                              checksum-algorithm checksum-sha256 checksum-crc32]}]
+  (let [^bytes bytes (if (bytes? body)
+                       body
+                       (.getBytes (str body) StandardCharsets/UTF_8))
+        ^PutObjectRequest$Builder b (-> (PutObjectRequest/builder)
+                                        (.bucket ^String bucket)
+                                        (.key ^String key))
         algorithm (or encryption (when kms-key-id "aws:kms"))
+        ssec (ssec-params ssec-key)
+        ssec-alg (or ssec-algorithm (:algorithm ssec))
+        ssec-kb64 (:key-b64 ssec)
+        ssec-md5 (or ssec-key-md5 (:key-md5 ssec))
+        sha-b64 (if (= :auto checksum-sha256) (sha256-base64 bytes) checksum-sha256)
+        crc-b64 (if (= :auto checksum-crc32) (crc32-base64 bytes) checksum-crc32)
         _ (when algorithm (.serverSideEncryption b ^String algorithm))
         _ (when kms-key-id (.ssekmsKeyId b ^String kms-key-id))
-        _ (when if-match (.ifMatch b if-match))
-        _ (when if-none-match (.ifNoneMatch b if-none-match))
-        resp (.putObject client (.build b) (RequestBody/fromBytes bytes))]
-    {:etag (normalize-etag (.eTag resp))
-     :version-id (.versionId resp)
-     :encryption (.serverSideEncryptionAsString resp)
-     :kms-key-id (.ssekmsKeyId resp)
-     :sha256 (sha256-hex bytes)}))
+        _ (when ssec-alg (.sseCustomerAlgorithm b ^String ssec-alg))
+        _ (when ssec-kb64 (.sseCustomerKey b ^String ssec-kb64))
+        _ (when ssec-md5 (.sseCustomerKeyMD5 b ^String ssec-md5))
+        _ (when checksum-algorithm (.checksumAlgorithm b ^String checksum-algorithm))
+        _ (when sha-b64 (.checksumSHA256 b ^String sha-b64))
+        _ (when crc-b64 (.checksumCRC32 b ^String crc-b64))
+        _ (when if-match (.ifMatch b ^String if-match))
+        _ (when if-none-match (.ifNoneMatch b ^String if-none-match))
+        ^PutObjectRequest req (.build b)
+        ^PutObjectResponse resp (.putObject client req (RequestBody/fromBytes bytes))]
+    (cond-> {:etag (normalize-etag (.eTag resp))
+             :version-id (.versionId resp)
+             :encryption (.serverSideEncryptionAsString resp)
+             :kms-key-id (.ssekmsKeyId resp)
+             :ssec-algorithm (.sseCustomerAlgorithm resp)
+             :ssec-key-md5 (.sseCustomerKeyMD5 resp)
+             :sha256 (sha256-hex bytes)}
+      (.checksumSHA256 resp) (assoc :checksum-sha256 (.checksumSHA256 resp))
+      (.checksumCRC32 resp) (assoc :checksum-crc32 (.checksumCRC32 resp)))))
+
+(defn- format-range-header
+  [range-spec]
+  (cond
+    (nil? range-spec) nil
+    (string? range-spec) range-spec
+    (and (sequential? range-spec) (= 2 (count range-spec)))
+    (format "bytes=%d-%d" (long (first range-spec)) (long (second range-spec)))
+    :else
+    (throw (ex-info "Invalid :range specification; expected string or [start end]."
+                    {:range range-spec}))))
 
 (defn get-object!
-  "Read object at `bucket`/`key` (optionally specific `version-id`).
-  Returns payload bytes, SHA-256, ETag, version ID and storage class."
-  [^S3Client client bucket key & {:keys [version-id]}]
-  (let [b (-> (GetObjectRequest/builder)
-              (.bucket bucket)
-              (.key key))
-        _ (when version-id (.versionId b version-id))
-        resp-bytes (.getObjectAsBytes client (.build b))
-        raw (.asByteArray resp-bytes)
-        resp (.response resp-bytes)]
+  "Read object at `bucket`/`key` (optionally specific `version-id`, `:range`,
+  or SSE-C `:ssec-key`). Returns payload bytes, SHA-256, ETag, version ID,
+  content-range, SSE-C headers, and storage class."
+  [^S3Client client bucket key & {:keys [version-id range ssec-key ssec-algorithm ssec-key-md5 checksum-mode]}]
+  (let [^GetObjectRequest$Builder b (-> (GetObjectRequest/builder)
+                                        (.bucket ^String bucket)
+                                        (.key ^String key))
+        range-hdr (format-range-header range)
+        ssec (ssec-params ssec-key)
+        ssec-alg (or ssec-algorithm (:algorithm ssec))
+        ssec-kb64 (:key-b64 ssec)
+        ssec-md5 (or ssec-key-md5 (:key-md5 ssec))
+        _ (when version-id (.versionId b ^String version-id))
+        _ (when range-hdr (.range b ^String range-hdr))
+        _ (when ssec-alg (.sseCustomerAlgorithm b ^String ssec-alg))
+        _ (when ssec-kb64 (.sseCustomerKey b ^String ssec-kb64))
+        _ (when ssec-md5 (.sseCustomerKeyMD5 b ^String ssec-md5))
+        _ (when checksum-mode (.checksumMode b ^String checksum-mode))
+        ^GetObjectRequest req (.build b)
+        ^ResponseBytes resp-bytes (.getObjectAsBytes client req)
+        ^bytes raw (.asByteArray resp-bytes)
+        ^GetObjectResponse resp (.response resp-bytes)]
     {:body (String. raw StandardCharsets/UTF_8)
      :bytes raw
      :etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
      :encryption (.serverSideEncryptionAsString resp)
      :kms-key-id (.ssekmsKeyId resp)
+     :ssec-algorithm (.sseCustomerAlgorithm resp)
+     :ssec-key-md5 (.sseCustomerKeyMD5 resp)
+     :content-range (.contentRange resp)
+     :content-length (.contentLength resp)
      :length (alength raw)
      :status (.statusCode (.sdkHttpResponse resp))
      :storage-class (.storageClassAsString resp)
@@ -429,31 +549,76 @@
     {:version-id (.versionId resp)
      :delete-marker? (boolean (.deleteMarker resp))}))
 
+(defn list-objects-v2!
+  "List objects in `bucket` via ListObjectsV2 with optional `:prefix`,
+  `:delimiter`, `:start-after`, `:max-keys`, and `:paginate?`.
+  When `:max-keys` is supplied without `:paginate? true`, `:paginate?` defaults to
+  `false` so single-page bounded calls preserve `:truncated?` and
+  `:next-continuation-token`; otherwise `:paginate?` defaults to `true`.
+  Returns `{:keys [...] :objects [...] :common-prefixes [...] :truncated? ...
+  :next-continuation-token ... :pages ...}`."
+  [^S3Client client bucket & {:keys [prefix delimiter start-after max-keys paginate?]}]
+  (let [auto-paginate? (if (some? paginate?)
+                         (boolean paginate?)
+                         (nil? max-keys))]
+    (loop [token nil
+           seen-tokens #{}
+           objects []
+           prefixes []
+           pages 0]
+      (let [^ListObjectsV2Request$Builder b (-> (ListObjectsV2Request/builder)
+                                                (.bucket ^String bucket))
+            _ (when (some? prefix) (.prefix b ^String prefix))
+            _ (when (some? delimiter) (.delimiter b ^String delimiter))
+            _ (when (and (some? start-after) (nil? token)) (.startAfter b ^String start-after))
+            _ (when max-keys (.maxKeys b (Integer/valueOf (int max-keys))))
+            _ (when token (.continuationToken b ^String token))
+            ^ListObjectsV2Request req (.build b)
+            ^ListObjectsV2Response resp (.listObjectsV2 client req)
+            page-objs (mapv (fn [^S3Object obj]
+                              {:key (.key obj)
+                               :size (.size obj)
+                               :etag (normalize-etag (.eTag obj))})
+                            (.contents resp))
+            page-prefixes (mapv (fn [^CommonPrefix cp] (.prefix cp)) (.commonPrefixes resp))
+            objects' (into objects page-objs)
+            prefixes' (into prefixes page-prefixes)
+            pages' (inc pages)
+            truncated? (boolean (.isTruncated resp))]
+        (if (and auto-paginate? truncated?)
+          (let [next-token (.nextContinuationToken resp)]
+            (when (or (str/blank? next-token) (contains? seen-tokens next-token))
+              (throw (ex-info "ListObjectsV2 returned a missing or repeated continuation token."
+                              {:bucket bucket :prefix prefix :listed (count objects')})))
+            (recur next-token (conj seen-tokens next-token) objects' prefixes' pages'))
+          {:keys (mapv :key objects')
+           :objects objects'
+           :common-prefixes (vec (distinct prefixes'))
+           :truncated? truncated?
+           :next-continuation-token (.nextContinuationToken resp)
+           :pages pages'})))))
+
 (defn list-objects!
-  "List all keys in `bucket` (optional `prefix`) using paginated ListObjectsV2."
-  [^S3Client client bucket & {:keys [prefix max-keys]}]
-  (loop [token nil
-         seen-tokens #{}
-         acc []]
-    (let [b (-> (ListObjectsV2Request/builder)
-                (.bucket bucket))
-          _ (when prefix (.prefix b prefix))
-          _ (when max-keys (.maxKeys b (int max-keys)))
-          _ (when token (.continuationToken b token))
-          resp (.listObjectsV2 client (.build b))
-          page (mapv (fn [obj]
-                       {:key (.key obj)
-                        :size (.size obj)
-                        :etag (normalize-etag (.eTag obj))})
-                     (.contents resp))
-          acc' (into acc page)]
-      (if (.isTruncated resp)
-        (let [next-token (.nextContinuationToken resp)]
-          (when (or (str/blank? next-token) (contains? seen-tokens next-token))
-            (throw (ex-info "ListObjectsV2 returned a missing or repeated continuation token."
-                            {:bucket bucket :prefix prefix :listed (count acc')})))
-          (recur next-token (conj seen-tokens next-token) acc'))
-        acc'))))
+  "List keys in `bucket` (optional `:prefix`, `:delimiter`, `:start-after`,
+  `:max-keys`, `:structured?`, `:paginate?`) using ListObjectsV2.
+  When `:max-keys` is passed without `:paginate? true`, or `:paginate? false` is
+  supplied, reads a single page and returns `{:keys [...] :objects [...]
+  :common-prefixes [...] :truncated? ... :next-continuation-token ... :pages 1}`.
+  When `:delimiter` or `:structured?` is supplied, also returns the structured
+  result map; otherwise (full paginated listing) returns the vector of object
+  maps `[{:key :size :etag} ...]` for full backwards compatibility."
+  [^S3Client client bucket & {:keys [prefix delimiter start-after max-keys structured? paginate?]}]
+  (let [single-page? (or (false? paginate?)
+                         (and (some? max-keys) (not (true? paginate?))))
+        res (list-objects-v2! client bucket
+                              :prefix prefix
+                              :delimiter delimiter
+                              :start-after start-after
+                              :max-keys max-keys
+                              :paginate? (not single-page?))]
+    (if (or (some? delimiter) structured? single-page?)
+      res
+      (:objects res))))
 
 (defn list-objects-v1!
   "Execute a single S3 ListObjects (V1) page request on `bucket` with optional
@@ -518,48 +683,103 @@
          :delete-markers markers'}))))
 
 (defn create-multipart!
-  [^S3Client client bucket key & {:keys [checksum-algorithm]}]
-  (let [b (-> (CreateMultipartUploadRequest/builder)
-              (.bucket bucket)
-              (.key key))
+  [^S3Client client bucket key & {:keys [checksum-algorithm encryption kms-key-id
+                                         ssec-key ssec-algorithm ssec-key-md5]}]
+  (let [^CreateMultipartUploadRequest$Builder b (-> (CreateMultipartUploadRequest/builder)
+                                                    (.bucket ^String bucket)
+                                                    (.key ^String key))
+        algorithm (or encryption (when kms-key-id "aws:kms"))
+        ssec (ssec-params ssec-key)
+        ssec-alg (or ssec-algorithm (:algorithm ssec))
+        ssec-kb64 (:key-b64 ssec)
+        ssec-md5 (or ssec-key-md5 (:key-md5 ssec))
+        _ (when algorithm (.serverSideEncryption b ^String algorithm))
+        _ (when kms-key-id (.ssekmsKeyId b ^String kms-key-id))
+        _ (when ssec-alg (.sseCustomerAlgorithm b ^String ssec-alg))
+        _ (when ssec-kb64 (.sseCustomerKey b ^String ssec-kb64))
+        _ (when ssec-md5 (.sseCustomerKeyMD5 b ^String ssec-md5))
         _ (when checksum-algorithm (.checksumAlgorithm b ^String checksum-algorithm))
-        resp (.createMultipartUpload client (.build b))]
+        ^CreateMultipartUploadRequest req (.build b)
+        ^CreateMultipartUploadResponse resp (.createMultipartUpload client req)]
     (.uploadId resp)))
 
+(defn create-multipart-upload!
+  "Alias for `create-multipart!` supporting SSE-C and checksum options."
+  [^S3Client client bucket key & opts]
+  (apply create-multipart! client bucket key opts))
+
 (defn upload-part!
-  [^S3Client client bucket key upload-id part-number ^bytes data & {:keys [checksum-sha256 checksum-crc32]}]
-  (let [b (-> (UploadPartRequest/builder)
-              (.bucket bucket)
-              (.key key)
-              (.uploadId upload-id)
-              (.partNumber (int part-number)))
-        _ (when checksum-sha256 (.checksumSHA256 b checksum-sha256))
-        _ (when checksum-crc32 (.checksumCRC32 b checksum-crc32))
-        resp (.uploadPart client (.build b) (RequestBody/fromBytes data))]
+  [^S3Client client bucket key upload-id part-number ^bytes data
+   & {:keys [checksum-algorithm checksum-sha256 checksum-crc32
+             ssec-key ssec-algorithm ssec-key-md5]}]
+  (let [^UploadPartRequest$Builder b (-> (UploadPartRequest/builder)
+                                         (.bucket ^String bucket)
+                                         (.key ^String key)
+                                         (.uploadId ^String upload-id)
+                                         (.partNumber (Integer/valueOf (int part-number))))
+        ssec (ssec-params ssec-key)
+        ssec-alg (or ssec-algorithm (:algorithm ssec))
+        ssec-kb64 (:key-b64 ssec)
+        ssec-md5 (or ssec-key-md5 (:key-md5 ssec))
+        sha-b64 (if (= :auto checksum-sha256) (sha256-base64 data) checksum-sha256)
+        crc-b64 (if (= :auto checksum-crc32) (crc32-base64 data) checksum-crc32)
+        _ (when checksum-algorithm (.checksumAlgorithm b ^String checksum-algorithm))
+        _ (when sha-b64 (.checksumSHA256 b ^String sha-b64))
+        _ (when crc-b64 (.checksumCRC32 b ^String crc-b64))
+        _ (when ssec-alg (.sseCustomerAlgorithm b ^String ssec-alg))
+        _ (when ssec-kb64 (.sseCustomerKey b ^String ssec-kb64))
+        _ (when ssec-md5 (.sseCustomerKeyMD5 b ^String ssec-md5))
+        ^UploadPartRequest req (.build b)
+        ^UploadPartResponse resp (.uploadPart client req (RequestBody/fromBytes data))]
     (cond-> {:part-number part-number :etag (.eTag resp)}
-      (.checksumSHA256 resp) (assoc :checksum-sha256 (.checksumSHA256 resp)))))
+      (.checksumSHA256 resp) (assoc :checksum-sha256 (.checksumSHA256 resp))
+      (.checksumCRC32 resp) (assoc :checksum-crc32 (.checksumCRC32 resp))
+      (.sseCustomerAlgorithm resp) (assoc :ssec-algorithm (.sseCustomerAlgorithm resp))
+      (.sseCustomerKeyMD5 resp) (assoc :ssec-key-md5 (.sseCustomerKeyMD5 resp)))))
 
 (defn complete-multipart!
-  [^S3Client client bucket key upload-id parts & {:keys [if-match if-none-match]}]
-  (let [completed-parts (mapv (fn [{:keys [part-number etag]}]
-                                (-> (CompletedPart/builder)
-                                    (.partNumber (int part-number))
-                                    (.eTag etag)
-                                    (.build)))
-                              (sort-by :part-number parts))
-        b (-> (CompleteMultipartUploadRequest/builder)
-              (.bucket bucket)
-              (.key key)
-              (.uploadId upload-id)
-              (.multipartUpload
-               (-> (CompletedMultipartUpload/builder)
-                   (.parts completed-parts)
-                   (.build))))
-        _ (when if-match (.ifMatch b if-match))
-        _ (when if-none-match (.ifNoneMatch b if-none-match))
-        resp (.completeMultipartUpload client (.build b))]
-    {:etag (normalize-etag (.eTag resp))
-     :version-id (.versionId resp)}))
+  [^S3Client client bucket key upload-id parts
+   & {:keys [if-match if-none-match ssec-key ssec-algorithm ssec-key-md5
+             checksum-sha256 checksum-crc32]}]
+  (let [^java.util.Collection completed-parts
+        (mapv (fn [{:keys [part-number etag checksum-sha256 checksum-crc32]}]
+                (let [^CompletedPart$Builder pb (-> (CompletedPart/builder)
+                                                    (.partNumber (Integer/valueOf (int part-number)))
+                                                    (.eTag ^String etag))]
+                  (when checksum-sha256 (.checksumSHA256 pb ^String checksum-sha256))
+                  (when checksum-crc32 (.checksumCRC32 pb ^String checksum-crc32))
+                  (.build pb)))
+              (sort-by :part-number parts))
+        ^CompletedMultipartUpload mpu (-> (CompletedMultipartUpload/builder)
+                                          (.parts completed-parts)
+                                          (.build))
+        ^CompleteMultipartUploadRequest$Builder b (-> (CompleteMultipartUploadRequest/builder)
+                                                      (.bucket ^String bucket)
+                                                      (.key ^String key)
+                                                      (.uploadId ^String upload-id)
+                                                      (.multipartUpload mpu))
+        ssec (ssec-params ssec-key)
+        ssec-alg (or ssec-algorithm (:algorithm ssec))
+        ssec-kb64 (:key-b64 ssec)
+        ssec-md5 (or ssec-key-md5 (:key-md5 ssec))
+        _ (when ssec-alg (.sseCustomerAlgorithm b ^String ssec-alg))
+        _ (when ssec-kb64 (.sseCustomerKey b ^String ssec-kb64))
+        _ (when ssec-md5 (.sseCustomerKeyMD5 b ^String ssec-md5))
+        _ (when checksum-sha256 (.checksumSHA256 b ^String checksum-sha256))
+        _ (when checksum-crc32 (.checksumCRC32 b ^String checksum-crc32))
+        _ (when if-match (.ifMatch b ^String if-match))
+        _ (when if-none-match (.ifNoneMatch b ^String if-none-match))
+        ^CompleteMultipartUploadRequest req (.build b)
+        ^CompleteMultipartUploadResponse resp (.completeMultipartUpload client req)]
+    (cond-> {:etag (normalize-etag (.eTag resp))
+             :version-id (.versionId resp)}
+      (.checksumSHA256 resp) (assoc :checksum-sha256 (.checksumSHA256 resp))
+      (.checksumCRC32 resp) (assoc :checksum-crc32 (.checksumCRC32 resp)))))
+
+(defn complete-multipart-upload!
+  "Alias for `complete-multipart!` supporting SSE-C and checksum options."
+  [^S3Client client bucket key upload-id parts & opts]
+  (apply complete-multipart! client bucket key upload-id parts opts))
 
 (defn abort-multipart!
   [^S3Client client bucket key upload-id]
@@ -574,10 +794,18 @@
 
 (defn head-object!
   "HEAD an object returning metadata, storage class, replication & restore headers."
-  [^S3Client client bucket key & {:keys [version-id]}]
-  (let [b (-> (HeadObjectRequest/builder) (.bucket bucket) (.key key))
-        _ (when version-id (.versionId b version-id))
-        resp (.headObject client (.build b))]
+  [^S3Client client bucket key & {:keys [version-id ssec-key ssec-algorithm ssec-key-md5]}]
+  (let [^HeadObjectRequest$Builder b (-> (HeadObjectRequest/builder) (.bucket ^String bucket) (.key ^String key))
+        ssec (ssec-params ssec-key)
+        ssec-alg (or ssec-algorithm (:algorithm ssec))
+        ssec-kb64 (:key-b64 ssec)
+        ssec-md5 (or ssec-key-md5 (:key-md5 ssec))
+        _ (when version-id (.versionId b ^String version-id))
+        _ (when ssec-alg (.sseCustomerAlgorithm b ^String ssec-alg))
+        _ (when ssec-kb64 (.sseCustomerKey b ^String ssec-kb64))
+        _ (when ssec-md5 (.sseCustomerKeyMD5 b ^String ssec-md5))
+        ^HeadObjectRequest req (.build b)
+        ^HeadObjectResponse resp (.headObject client req)]
     {:etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
      :content-length (.contentLength resp)
@@ -690,27 +918,15 @@
     :ok))
 
 (defn get-object-range!
-  "Read inclusive byte range `[start, end]` of `bucket`/`key` (optional `version-id`)."
-  [^S3Client client bucket key start end & {:keys [version-id]}]
-  (let [b (-> (GetObjectRequest/builder)
-              (.bucket bucket)
-              (.key key)
-              (.range (format "bytes=%d-%d" (long start) (long end))))
-        _ (when version-id (.versionId b version-id))
-        resp-bytes (.getObjectAsBytes client (.build b))
-        raw (.asByteArray resp-bytes)
-        resp (.response resp-bytes)]
-    {:bytes raw
-     :length (alength raw)
-     :etag (normalize-etag (.eTag resp))
-     :version-id (.versionId resp)
-     :content-length (.contentLength resp)
-     :content-range (.contentRange resp)
-     :status (.statusCode (.sdkHttpResponse resp))
-     :encryption (.serverSideEncryptionAsString resp)
-     :kms-key-id (.ssekmsKeyId resp)
-     :storage-class (.storageClassAsString resp)
-     :sha256 (sha256-hex raw)}))
+  "Read inclusive byte range `[start, end]` of `bucket`/`key` (optional `:version-id`
+  and SSE-C `:ssec-key`)."
+  [^S3Client client bucket key start end & {:keys [version-id ssec-key ssec-algorithm ssec-key-md5]}]
+  (get-object! client bucket key
+               :version-id version-id
+               :range [start end]
+               :ssec-key ssec-key
+               :ssec-algorithm ssec-algorithm
+               :ssec-key-md5 ssec-key-md5))
 
 (defn get-object-retention!
   "Read S3 Object Lock retention mode (`:compliance` / `:governance`) and retain-until epoch ms."
