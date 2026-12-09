@@ -20,8 +20,11 @@
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-checkers :as acheck]
+            [rustfs.jepsen.conditional-cas :as ccas]
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.nemesis :as rnem]
+            [rustfs.jepsen.repl-delete-marker :as rdm]
+            [rustfs.jepsen.rolling-upgrade-cas :as rucas]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo])
   (:import [java.io IOException]
@@ -2356,10 +2359,14 @@
 ;; ---------------------------------------------------------------------------
 
 (def upgrade-workloads
-  {:rolling-upgrade-rollback rolling-upgrade-rollback-workload})
+  {:rolling-upgrade-rollback rolling-upgrade-rollback-workload
+   :rolling-upgrade-cas      rucas/rolling-upgrade-cas-workload})
 
 (def advanced-workloads
   {:rolling-upgrade-rollback         rolling-upgrade-rollback-workload
+   :rolling-upgrade-cas              rucas/rolling-upgrade-cas-workload
+   :conditional-cas                  ccas/conditional-cas-workload
+   :repl-delete-marker-chaos         rdm/repl-delete-marker-chaos-workload
    :cross-pool-lock-and-dual-commit  cross-pool-lock-and-dual-commit-workload
    :ec1-rejoin-and-double-fault      ec1-rejoin-and-double-fault-workload
    :donor-shard-provenance           donor-shard-provenance-workload
