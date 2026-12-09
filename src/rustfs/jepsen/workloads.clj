@@ -573,12 +573,18 @@
 
 (defn- verify-http10-etag!
   [conn bucket test node]
-  (let [peer (first (remove #{node} (:nodes test)))
+  (let [nodes (vec (distinct (:nodes test)))
+        index (.indexOf ^java.util.List nodes node)
+        _ (when (neg? index)
+            (throw (ex-info "HTTP/1.0 ETag probe coordinator is outside its topology" {:node node})))
+        peer (nth nodes (mod (inc index) (count nodes)))
         key (str "http1-etag-" (random-uuid))
-        body (.getBytes "rustfs HTTP/1.0 UploadPart ETag" java.nio.charset.StandardCharsets/UTF_8)]
-    (with-open [peer-conn (make-node-client test peer)]
+        body (.getBytes "rustfs HTTP/1.0 UploadPart ETag" java.nio.charset.StandardCharsets/UTF_8)
+        peer-conn (make-node-client test peer)]
+    (try
       (let [upload-id (s3/create-multipart! peer-conn bucket key)
-            completed? (volatile! false)]
+            completed? (volatile! false)
+            failure (volatile! nil)]
         (try
           (let [part (s3/upload-part-http10! {:endpoint (topo/endpoint-url node (:s3-port test))
                                              :access-key (:access-key test)
@@ -592,10 +598,20 @@
                 (throw (ex-info "Completed HTTP/1.0 multipart probe has unexpected content"
                                 {:status status :sha256 sha256})))
               {:peer peer :sha256 sha256}))
+          (catch Throwable e
+            (vreset! failure e)
+            (throw e))
           (finally
-            (if @completed?
-              (s3/delete-object! peer-conn bucket key)
-              (s3/abort-multipart! peer-conn bucket key upload-id))))))))
+            (try
+              (if @completed?
+                (s3/delete-object! peer-conn bucket key)
+                (s3/abort-multipart! peer-conn bucket key upload-id))
+              (catch Throwable cleanup
+                (if-let [^Throwable primary @failure]
+                  (when-not (identical? primary cleanup)
+                    (.addSuppressed primary cleanup))
+                  (throw cleanup)))))))
+      (finally (s3/close-client! peer-conn)))))
 
 (defrecord MultipartClient [conn bucket node]
   client/Client
@@ -615,7 +631,10 @@
       (try
         (assoc op :type :ok :value (assoc (verify-http10-etag! conn bucket test node) :node node))
         (catch Exception e
-          (assoc op :type :fail :value {:node node :message (.getMessage e) :detail (ex-data e)})))
+          (let [suppressed (seq (.getSuppressed e))]
+            (assoc op :type :fail
+                   :value (cond-> {:node node :message (ex-message e) :detail (ex-data e)}
+                            suppressed (assoc :suppressed-errors (mapv ex-message suppressed)))))))
 
       :complete-multipart
       (let [{:keys [key seed part1-size part2-size reverse-order?]} (:value op)
