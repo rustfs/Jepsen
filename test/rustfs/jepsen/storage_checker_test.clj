@@ -58,6 +58,67 @@
                (-> (checker/check chk nil (mk-history (concat put-ok [corrupt])) {}) :errors first :type)))
         (is (false? (:valid? (checker/check chk nil (mk-history (concat put-ok [verify-n1 (assoc-in verify-n2 [:value :objects "crash-k-1"] {:found? false})])) {}))))))))
 
+(deftest delete-log-crash-recovery-checker-test
+  (let [absent "crash-delete-log-absent"
+        replaced "crash-delete-log-replaced"
+        chk (rcheck/crash-recovery-checker {:absent absent :replaced replaced})
+        test {:nodes ["n1" "n2"] :s3-port 9000}
+        mutations (mapcat (fn [[f value]]
+                            [{:process 0 :type :invoke :f f :value value}
+                             {:process 0 :type :ok :f f :value value}])
+                          [[:durable-put {:key absent :sha256 "deleted"}]
+                           [:durable-put {:key replaced :sha256 "old"}]
+                           [:durable-delete {:key replaced}]
+                           [:durable-put {:key replaced :sha256 "replacement"}]
+                           [:durable-delete {:key absent}]])
+        crash {:process :nemesis :type :info :f :crash-all :value {"n1" :killed "n2" :killed}}
+        restart {:process :nemesis :type :info :f :restart-all :value {"n1" :started "n2" :started}}
+        verify (fn [process endpoint listed objects]
+                 [{:process process :type :invoke :f :crash-final-verify}
+                  {:process process :type :ok :f :crash-final-verify
+                   :value {:endpoint endpoint :listed-keys listed :objects objects}}])
+        objects {absent {:found? false} replaced {:found? true :sha256 "replacement"}}
+        first-read (verify 0 "http://n1:9000" [replaced] objects)
+        second-read (verify 1 "http://n2:9000" [replaced] objects)
+        check (fn [ops] (checker/check chk test (mk-history ops) {}))]
+    (testing "requires acknowledged witnesses and a completed crash and restart before every endpoint's reads"
+      (let [result (check (concat mutations [crash restart] first-read second-read))]
+        (is (true? (:valid? result)))
+        (is (true? (get-in result [:crash-recovery-evidence :covered?]))))
+      (is (= :unknown (:valid? (check (concat mutations [(dissoc crash :value) restart] first-read second-read)))))
+      (is (= :unknown (:valid? (check (concat [crash] mutations [restart] first-read second-read)))))
+      (is (= :unknown (:valid? (check (concat mutations [crash] first-read [restart] second-read)))))
+      (is (= :unknown (:valid? (check (concat mutations [crash restart] first-read)))))
+      (is (= :unknown (:valid? (check (concat mutations [crash (dissoc restart :value)] first-read second-read)))))
+      (is (= :unknown (:valid? (check (concat (butlast mutations) [crash restart] first-read second-read))))))
+    (testing "rejects a deleted key found by either GET or LIST, and an overwritten payload"
+      (doseq [[error listed observations]
+              [[:deleted-key-resurrected-after-crash [replaced] (assoc objects absent {:found? true :sha256 "deleted"})]
+               [:deleted-key-listed-after-crash [absent replaced] objects]
+               [:payload-corrupted-after-crash [replaced] (assoc-in objects [replaced :sha256] "old")]]]
+        (let [bad-read (verify 1 "http://n2:9000" listed observations)
+              result (check (concat mutations [crash restart] first-read bad-read))]
+          (is (false? (:valid? result)))
+          (is (some #{error} (map :type (:errors result)))))))))
+
+(deftest delete-log-crash-recovery-generator-test
+  (let [opts {:workload :crash-recovery :topology :4x1 :host-template "n%d" :pools 1
+              :nodes ["n1" "n2" "n3" "n4"] :concurrency 4 :rate 10 :time-limit 10
+              :faults #{:crash-all} :bucket "crash-bkt"
+              :rustfs-env {:RUSTFS_DELETE_LOG_ENABLE "true"}}
+        test (core/rustfs-test opts)
+        complete (fn [_ op] (-> op (assoc :type :ok) (update :time + 10000000)))
+        events (gtest/simulate test (gen/context test) (:generator test) complete)
+        invokes (filter #(or (= :invoke (:type %))
+                             (and (= :info (:type %)) (= :nemesis (:process %))))
+                        events)]
+    (is (= [:durable-put :durable-put :durable-delete :durable-put :durable-delete
+            :crash-all :restart-all :wait-cluster-ready
+            :crash-final-verify :crash-final-verify :crash-final-verify :crash-final-verify]
+           (mapv :f invokes)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"requires --faults crash-all"
+                          (core/rustfs-test (assoc opts :faults #{}))))))
+
 (deftest bitrot-heal-checker-test
   (let [chk (rcheck/bitrot-heal-checker)
         put {:process 0 :type :ok :f :ec-put :value {:key "ec-0" :sha256 "full-sha" :size 300000}}
