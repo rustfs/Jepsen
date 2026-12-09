@@ -166,11 +166,35 @@
                         size (if (zero? (mod i 3)) non-inline-size 4096)]
                     {:type :invoke :f :durable-put :value {:key k :seed i :size size}}))
         del-gen (fn [_ _]
-                  {:type :invoke :f :durable-delete :value {:key (str "crash-k-" (rand-int key-count))}})]
-    {:client (CrashRecoveryClient. nil nil (:bucket opts) state)
-     :generator (gen/mix [put-gen put-gen put-gen del-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :crash-final-verify}))
-     :checker (rcheck/crash-recovery-checker)}))
+                  {:type :invoke :f :durable-delete :value {:key (str "crash-k-" (rand-int key-count))}})
+        delete-log? (= "true" (get-in opts [:rustfs-env :RUSTFS_DELETE_LOG_ENABLE]))
+        final-gen (gen/each-node (gen/once {:type :invoke :f :crash-final-verify}))
+        workload {:client (CrashRecoveryClient. nil nil (:bucket opts) state)
+                  :generator (gen/mix [put-gen put-gen put-gen del-gen])
+                  :final-generator final-gen
+                  :checker (rcheck/crash-recovery-checker)}]
+    (if delete-log?
+      (let [absent "crash-delete-log-absent"
+            replaced "crash-delete-log-replaced"
+            put-once (fn [key seed] (gen/once {:type :invoke :f :durable-put :value {:key key :seed seed :size 4096}}))
+            delete-once (fn [key] (gen/once {:type :invoke :f :durable-delete :value {:key key}}))]
+        (when-not (= #{:crash-all} (:faults opts))
+          (throw (ex-info "Delete-log crash recovery requires --faults crash-all" {})))
+        (assoc workload
+               :phased-generator-fn
+               (fn [_ _ recovery-gen]
+                 (gen/phases
+                  (gen/clients
+                   (gen/phases (put-once absent 1)
+                               (put-once replaced 2)
+                               (delete-once replaced)
+                               (put-once replaced 3)
+                               (delete-once absent)))
+                  (gen/nemesis (gen/once {:type :info :f :crash-all}))
+                  recovery-gen
+                  (gen/clients final-gen)))
+               :checker (rcheck/crash-recovery-checker {:absent absent :replaced replaced})))
+      workload)))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Active Bitrot, Tail Truncation & Range-Read Parity Reconstruction Workload

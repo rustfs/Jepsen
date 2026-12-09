@@ -812,19 +812,66 @@
 ;; 6. Crash-Recovery / Power-Loss Durability Barrier Checker
 ;; ---------------------------------------------------------------------------
 
+(defn- crash-recovery-evidence
+  [test history by-key verifies {:keys [absent replaced]}]
+  (let [absent-ops (sort-by :start (get by-key absent))
+        replaced-ops (sort-by :start (get by-key replaced))
+        witnesses (concat absent-ops replaced-ops)
+        acked? (and (= [:durable-put :durable-delete] (mapv :f absent-ops))
+                    (= [:durable-put :durable-delete :durable-put] (mapv :f replaced-ops))
+                    (every? #(= :ok (:type %)) witnesses)
+                    (every? (fn [[a b]] (< (:end a) (:start b)))
+                            (concat (partition 2 1 absent-ops) (partition 2 1 replaced-ops)))
+                    (not= (candidate-sha256 (first replaced-ops))
+                          (candidate-sha256 (last replaced-ops))))
+        nodes (:nodes test)
+        crash (when (and acked? (seq nodes))
+                (let [after (apply max (map :end witnesses))
+                      expected (zipmap nodes (repeat :killed))]
+                  (first (filter #(and (= :nemesis (:process %))
+                                       (= :crash-all (:f %))
+                                       (> (:index %) after)
+                                       (= expected (:value %)))
+                                 history))))
+        restart (when crash
+                  (let [expected (zipmap nodes (repeat :started))]
+                    (first (filter #(and (= :nemesis (:process %))
+                                         (= :restart-all (:f %))
+                                         (> (:index %) (:index crash))
+                                         (= expected (:value %)))
+                                   history))))
+        endpoints (set (map #(topo/endpoint-url % (:s3-port test 9000)) nodes))
+        verified (set (for [{:keys [start value]} verifies
+                            :let [{:keys [endpoint objects listed-keys]} value]
+                            :when (and restart
+                                       (> start (:index restart))
+                                       (sequential? listed-keys)
+                                       (boolean? (get-in objects [absent :found?]))
+                                       (boolean? (get-in objects [replaced :found?])))]
+                        endpoint))
+        missing (set/difference endpoints verified)]
+    {:covered? (and acked? (some? crash) (some? restart) (empty? missing))
+     :acknowledged-witnesses? acked?
+     :crash-completed? (some? crash)
+     :restart-completed? (some? restart)
+     :missing-endpoints missing}))
+
 (defn crash-recovery-checker
   "Verifies that 100% of acknowledged writes (inline + non-inline EC objects,
   metadata/tags) survive simultaneous full-cluster power-loss kills with bit-exact
-  SHA-256, exact ETag, zero phantom keys, and full cross-node agreement."
-  []
+  SHA-256, exact ETag, zero phantom keys, and full cross-node agreement. With
+  explicit witness keys, requires acknowledged mutations and reads from every
+  endpoint after a completed full-cluster crash and restart."
+  [& [delete-log-witnesses]]
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [ok-ops (filter #(= :ok (:type %)) history)
-            by-key (mutation-intervals history #{:durable-put :durable-delete})
+    (check [_ test history _opts]
+      (let [by-key (mutation-intervals history #{:durable-put :durable-delete})
             crashes (filter #(and (= :nemesis (:process %))
                                   (#{:crash-all :kill} (:f %)))
                             history)
-            verifies (filter #(= :crash-final-verify (:f %)) ok-ops)
+            verifies (paired-ok-ops history #{:crash-final-verify})
+            evidence (when delete-log-witnesses
+                       (crash-recovery-evidence test history by-key verifies delete-log-witnesses))
             errors
             (vec
              (concat
@@ -851,6 +898,10 @@
                                          {:type :deleted-key-resurrected-after-crash
                                           :endpoint endpoint :key k}
 
+                                         (and (contains? listed-set k) (empty? put-cands) (seq acked))
+                                         {:type :deleted-key-listed-after-crash
+                                          :endpoint endpoint :key k}
+
                                          (and found? (seq valid-shas) (not (contains? valid-shas (:sha256 obs))))
                                          {:type :payload-corrupted-after-crash
                                           :endpoint endpoint :key k :expected valid-shas :actual (:sha256 obs)}
@@ -866,14 +917,15 @@
                   (when-not (apply = obs-sets)
                     [{:type :cross-node-divergence-after-crash
                       :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}])))))]
-        {:valid? (cond
-                   (seq errors) false
-                   (or (empty? by-key) (empty? verifies)) :unknown
-                   :else true)
-         :tracked-keys (count by-key)
-         :crash-events (count crashes)
-         :verified-endpoints (count verifies)
-         :errors errors}))))
+        (cond-> {:valid? (cond
+                           (seq errors) false
+                           (or (empty? by-key) (empty? verifies) (false? (:covered? evidence))) :unknown
+                           :else true)
+                 :tracked-keys (count by-key)
+                 :crash-events (count crashes)
+                 :verified-endpoints (count verifies)
+                 :errors errors}
+          evidence (assoc :crash-recovery-evidence evidence))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. Active Bitrot, Tail-Truncation & Range-Read Parity Reconstruction Checker
