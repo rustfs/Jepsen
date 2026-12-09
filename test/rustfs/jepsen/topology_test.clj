@@ -252,3 +252,65 @@
       (is (= 128 (count drives)))
       (is (every? #(= 2 %) (vals drives)))
       (is (= 3 (count (topo/parse-volumes-arg vols)))))))
+
+(deftest large-scale-256node-topologies-and-ellipsis-test
+  (testing "256x2 and 256x4 match RustFS 16-drive EC:4 quorums"
+    (doseq [[kw nodes drives-per total-drives sets] [[:256x2 256 2 512 32]
+                                                     [:256x4 256 4 1024 64]]]
+      (let [s (get topo/topologies kw)]
+        (is (some? s) (str "Missing topology " kw))
+        (is (= nodes (:nodes s)))
+        (is (= drives-per (:drives-per-node s)))
+        (is (= total-drives (:drives s)))
+        (is (= sets (:set-count s)))
+        (is (= 16 (:set-size s)))
+        (is (= 4 (:parity s)))
+        (is (= 12 (:read-quorum s)))
+        (is (= 12 (:write-quorum s)))
+        (is (= 129 (:lock-quorum s)))
+        (is (= 4 (:max-tolerable-node-faults s)))
+        (is (true? (:survives-one-node-loss? s))))))
+
+  (testing "3-digit zero-padded n001..n256 RUSTFS_VOLUMES formatting and parsing for 256x2 and 256x4"
+    (let [nodes-256 (topo/default-nodes :256x2 "n%03d")
+          vol-256x2-rustfs (topo/volumes-arg nodes-256 :256x2 9000 1 "/data/rustfs")
+          vol-256x4-rustfs (topo/volumes-arg nodes-256 :256x4 9000 1 "/data/rustfs")
+          vol-256x2-default (topo/volumes-arg nodes-256 :256x2 9000)
+          parsed-256x2 (first (topo/parse-volumes-arg vol-256x2-rustfs))
+          parsed-256x4 (first (topo/parse-volumes-arg vol-256x4-rustfs))]
+      (is (= 256 (count nodes-256)))
+      (is (= "n001" (first nodes-256)))
+      (is (= "n256" (last nodes-256)))
+      (is (= "http://n{001...256}:9000/data/rustfs{1...2}" vol-256x2-rustfs))
+      (is (= "http://n{001...256}:9000/data/rustfs{1...4}" vol-256x4-rustfs))
+      (is (= "http://n{001...256}:9000/var/lib/rustfs/data{1...2}" vol-256x2-default))
+      (is (= nodes-256 (:hosts parsed-256x2)))
+      (is (= 512 (count (:urls parsed-256x2))))
+      (is (= nodes-256 (:hosts parsed-256x4)))
+      (is (= 1024 (count (:urls parsed-256x4))))))
+
+  (testing "multipool-256-expand-volumes generates 64x2+64x2+128x2 (256 nodes, 512 drives, 32 sets x 16)"
+    (let [agg (topo/heterogeneous-multi-pool-spec "64x2 + 64x2 + 128x2")
+          expected-vols (str "http://n{001...064}:9000/data/rustfs{1...2} "
+                             "http://n{065...128}:9000/data/rustfs{1...2} "
+                             "http://n{129...256}:9000/data/rustfs{1...2}")
+          vols-default (topo/multipool-256-expand-volumes)
+          nodes-256 (topo/resolve-nodes topo/default-jepsen-nodes :256x2 "n%03d")
+          vols-explicit (topo/multipool-256-expand-volumes nodes-256)
+          parsed (topo/parse-volumes-arg vols-default)]
+      (is (= [:64x2 :64x2 :128x2] (:pool-topologies agg)))
+      (is (= 3 (:pools agg)))
+      (is (= 256 (:nodes agg)))
+      (is (= 512 (:drives agg)))
+      (is (= 32 (:set-count agg)))
+      (is (= 16 (:set-size agg)))
+      (is (= 4 (:parity agg)))
+      (is (true? (:uniform-geometry? agg)))
+      (is (= [[8 16 4] [8 16 4] [16 16 4]] (:geometry-tuples agg)))
+      (is (= expected-vols vols-default))
+      (is (= expected-vols vols-explicit))
+      (is (= 3 (count parsed)))
+      (is (= 64 (count (:hosts (nth parsed 0)))))
+      (is (= 64 (count (:hosts (nth parsed 1)))))
+      (is (= 128 (count (:hosts (nth parsed 2)))))
+      (is (= 512 (reduce + (map #(count (:urls %)) parsed)))))))

@@ -99,7 +99,7 @@
     (assoc opts :expansion-gate? true :expansion-policy (expansion/policy topology expansion-scenario))))
 
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, 4x8, 8x8, 12x4, 16x4, 32x2, 32x4, 64x2, 64x4, 128x2, 128x4, dual-3x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (1x1, 1x2, 1x4, 2x2, 2x4, 3x2, 3x1, 4x1, 4x2, 4x4, 4x8, 8x8, 12x4, 16x4, 32x2, 32x4, 64x2, 64x4, 128x2, 128x4, 256x2, 256x4, dual-3x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]

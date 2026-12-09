@@ -8,6 +8,8 @@
     - write_quorum: data + 1 if data == parity else data
 
   Supported topologies:
+    - :256x4    -> 256 nodes x 4 drives = 1024 drives (64 sets x 16, EC:4, data=12, R=12, W=12)
+    - :256x2    -> 256 nodes x 2 drives = 512 drives (32 sets x 16, EC:4, data=12, R=12, W=12)
     - :128x4    -> 128 nodes x 4 drives = 512 drives (32 sets x 16, EC:4, data=12, R=12, W=12)
     - :128x2    -> 128 nodes x 2 drives = 256 drives (16 sets x 16, EC:4, data=12, R=12, W=12)
     - :64x4     -> 64 nodes x 4 drives = 256 drives (16 sets x 16, EC:4, data=12, R=12, W=12)
@@ -115,6 +117,10 @@
                          "128x2 (256 drives, 16x16, EC:4, R=12, W=12): 128-node 2-drive pool across sixteen 16-drive sets.")
    :128x4 (topology-spec :128x4 128 4
                          "128x4 (512 drives, 32x16, EC:4, R=12, W=12): 128-node full-width 512-drive pool across thirty-two 16-drive sets.")
+   :256x2 (topology-spec :256x2 256 2
+                         "256x2 (512 drives, 32x16, EC:4, R=12, W=12): 256-node 2-drive pool across thirty-two 16-drive sets.")
+   :256x4 (topology-spec :256x4 256 4
+                         "256x4 (1024 drives, 64x16, EC:4, R=12, W=12): 256-node full-width 1,024-drive pool across sixty-four 16-drive sets.")
    :3x2 (topology-spec :3x2 3 2
                        "3x2 (6 drives, EC:3, R=3, W=4): 2-node majority (4 drives) retains R/W quorum; isolated node cannot read or write.")
    :4x2 (topology-spec :4x2 4 2
@@ -335,37 +341,41 @@
                         :nodes names}))))))
 
 (defn- single-pool-ellipsis
-  [pool-nodes spec port]
-  (let [expected-nodes (:nodes-per-site spec (:nodes spec))
-        parsed (sort-by :number (map parse-numbered-host pool-nodes))
-        first-h (first parsed)
-        last-h (last parsed)
-        prefixes (set (map :prefix parsed))
-        suffixes (set (map :suffix parsed))
-        nums (map :number parsed)
-        contiguous? (= nums (range (:number first-h) (inc (:number last-h))))]
-    (when-not (= (count pool-nodes) expected-nodes)
-      (throw (ex-info "Node count mismatch when building RUSTFS_VOLUMES."
-                      {:topology (:id spec) :expected expected-nodes :actual (count pool-nodes)})))
-    (when-not (and (= 1 (count prefixes)) (= 1 (count suffixes)) contiguous?)
-      (throw (ex-info "Nodes must form a contiguous numbered range for RustFS ellipsis expansion."
-                      {:nodes pool-nodes})))
-    (let [drives (:drives-per-node spec)
-          drive-seg (if (= 1 drives)
-                      "data1"
-                      (format "data{1...%d}" drives))
-          pad-width (when (some :zero-padded? parsed)
-                      (apply max (map :width parsed)))]
-      (if (= 1 expected-nodes)
-        (format "http://%s:%d/var/lib/rustfs/%s"
-                (:host first-h) port (if (= 1 drives) "data{1...1}" drive-seg))
-        (format "http://%s{%s...%s}%s:%d/var/lib/rustfs/%s"
-                (:prefix first-h)
-                (format-host-index (:number first-h) pad-width)
-                (format-host-index (:number last-h) pad-width)
-                (:suffix first-h)
-                port
-                drive-seg)))))
+  ([pool-nodes spec port]
+   (single-pool-ellipsis pool-nodes spec port "/var/lib/rustfs/data"))
+  ([pool-nodes spec port drive-prefix]
+   (let [expected-nodes (:nodes-per-site spec (:nodes spec))
+         parsed (sort-by :number (map parse-numbered-host pool-nodes))
+         first-h (first parsed)
+         last-h (last parsed)
+         prefixes (set (map :prefix parsed))
+         suffixes (set (map :suffix parsed))
+         nums (map :number parsed)
+         contiguous? (= nums (range (:number first-h) (inc (:number last-h))))]
+     (when-not (= (count pool-nodes) expected-nodes)
+       (throw (ex-info "Node count mismatch when building RUSTFS_VOLUMES."
+                       {:topology (:id spec) :expected expected-nodes :actual (count pool-nodes)})))
+     (when-not (and (= 1 (count prefixes)) (= 1 (count suffixes)) contiguous?)
+       (throw (ex-info "Nodes must form a contiguous numbered range for RustFS ellipsis expansion."
+                       {:nodes pool-nodes})))
+     (let [drives (:drives-per-node spec)
+           prefix (or drive-prefix "/var/lib/rustfs/data")
+           drive-path (cond
+                        (and (= 1 drives) (= 1 expected-nodes)) (str prefix "{1...1}")
+                        (= 1 drives) (str prefix "1")
+                        :else (format "%s{1...%d}" prefix drives))
+           pad-width (when (some :zero-padded? parsed)
+                       (apply max (map :width parsed)))]
+       (if (= 1 expected-nodes)
+         (format "http://%s:%d%s"
+                 (:host first-h) port drive-path)
+         (format "http://%s{%s...%s}%s:%d%s"
+                 (:prefix first-h)
+                 (format-host-index (:number first-h) pad-width)
+                 (format-host-index (:number last-h) pad-width)
+                 (:suffix first-h)
+                 port
+                 drive-path))))))
 
 (defn volumes-arg
   "Build single-pool or multi-pool space-separated RustFS ellipsis volume arguments, e.g.:
@@ -374,6 +384,8 @@
   ([nodes topology port]
    (volumes-arg nodes topology port 1))
   ([nodes topology port pools]
+   (volumes-arg nodes topology port pools "/var/lib/rustfs/data"))
+  ([nodes topology port pools drive-prefix]
    (let [spec (get topologies topology)
          pools (max 1 (long (or pools 1)))
          per-pool (:nodes-per-site spec (:nodes spec 0))
@@ -384,7 +396,7 @@
        (throw (ex-info "Node count mismatch when building RUSTFS_VOLUMES."
                        {:topology topology :pools pools :expected expected :actual (count nodes)})))
      (->> (partition per-pool nodes)
-          (map #(single-pool-ellipsis % spec port))
+          (map #(single-pool-ellipsis % spec port drive-prefix))
           (str/join " ")))))
 
 (defn site-volumes-arg
@@ -554,22 +566,37 @@
   "Build space-separated RustFS ellipsis volume arguments across heterogeneous
   pools (e.g. `[:4x4 :8x8 :12x4]` across `n1..n24` ->
   `http://n{1...4}:9000/var/lib/rustfs/data{1...4} http://n{5...12}:9000/var/lib/rustfs/data{1...8} http://n{13...24}:9000/var/lib/rustfs/data{1...4}`)."
-  [nodes pool-topologies port]
-  (let [specs (heterogeneous-pool-geometry pool-topologies)
-        expected (reduce + 0 (map #(:nodes-per-site % (:nodes % 0)) specs))]
-    (when-not (= (count nodes) expected)
-      (throw (ex-info "Node count mismatch when building heterogeneous RUSTFS_VOLUMES."
-                      {:pool-topologies pool-topologies :expected expected :actual (count nodes)})))
-    (loop [remaining (vec nodes)
-           [spec & more] specs
-           segments []]
-      (if-not spec
-        (str/join " " segments)
-        (let [n (:nodes-per-site spec (:nodes spec))
-              pool-nodes (subvec remaining 0 n)]
-          (recur (subvec remaining n)
-                 more
-                 (conj segments (single-pool-ellipsis pool-nodes spec port))))))))
+  ([nodes pool-topologies port]
+   (heterogeneous-volumes-arg nodes pool-topologies port "/var/lib/rustfs/data"))
+  ([nodes pool-topologies port drive-prefix]
+   (let [specs (heterogeneous-pool-geometry pool-topologies)
+         expected (reduce + 0 (map #(:nodes-per-site % (:nodes % 0)) specs))]
+     (when-not (= (count nodes) expected)
+       (throw (ex-info "Node count mismatch when building heterogeneous RUSTFS_VOLUMES."
+                       {:pool-topologies pool-topologies :expected expected :actual (count nodes)})))
+     (loop [remaining (vec nodes)
+            [spec & more] specs
+            segments []]
+       (if-not spec
+         (str/join " " segments)
+         (let [n (:nodes-per-site spec (:nodes spec))
+               pool-nodes (subvec remaining 0 n)]
+           (recur (subvec remaining n)
+                  more
+                  (conj segments (single-pool-ellipsis pool-nodes spec port drive-prefix)))))))))
+
+(defn multipool-256-expand-volumes
+  "Build the 3-pool `64x2 + 64x2 + 128x2` `RUSTFS_VOLUMES` expression across 256
+  zero-padded nodes (`n001`..`n256`), defaulting to port `9000` and `/data/rustfs`:
+  `http://n{001...064}:9000/data/rustfs{1...2} http://n{065...128}:9000/data/rustfs{1...2} http://n{129...256}:9000/data/rustfs{1...2}`."
+  ([]
+   (multipool-256-expand-volumes (default-nodes :256x2 "n%03d") 9000 "/data/rustfs"))
+  ([nodes]
+   (multipool-256-expand-volumes nodes 9000 "/data/rustfs"))
+  ([nodes port]
+   (multipool-256-expand-volumes nodes port "/data/rustfs"))
+  ([nodes port drive-prefix]
+   (heterogeneous-volumes-arg nodes "64x2 + 64x2 + 128x2" port drive-prefix)))
 
 (defn heterogeneous-node-drives
   "Return `{node-name drives-per-node}` across all pools in `pool-topologies`."
