@@ -2367,6 +2367,7 @@
    :rolling-upgrade-cas              rucas/rolling-upgrade-cas-workload
    :conditional-cas                  ccas/conditional-cas-workload
    :repl-delete-marker-chaos         rdm/repl-delete-marker-chaos-workload
+   :expired-retention-chaos          rdm/expired-retention-chaos-workload
    :cross-pool-lock-and-dual-commit  cross-pool-lock-and-dual-commit-workload
    :ec1-rejoin-and-double-fault      ec1-rejoin-and-double-fault-workload
    :donor-shard-provenance           donor-shard-provenance-workload
