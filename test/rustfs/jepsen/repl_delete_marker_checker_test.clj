@@ -206,3 +206,9 @@
     (is (false? (check before (observe :after "COMPLETED" 1))))
     (is (false? (check (observe :before "FAILED" 0) (observe :after "FAILED" 0))))
     (is (= :unknown (check before)))))
+
+(deftest expired-retention-workload-is-opt-in
+  (is (contains? core/cli-workloads :expired-retention-chaos))
+  (is (not (some #{:expired-retention-chaos} (core/suite-workloads :all))))
+  (is (= "1" (get-in (rdm/expired-retention-chaos-workload {:bucket "retention-fixture"})
+                     [:db-env :RUSTFS_SCANNER_CYCLE]))))
