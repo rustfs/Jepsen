@@ -192,3 +192,23 @@
     (is (= "rustfs-4x4-repl-delete-marker-chaos" (:name t1)))
     (is (= "rustfs-dual-3x2-repl-delete-marker-chaos" (:name t2)))
     (is (= 6 (count (:nodes t2))))))
+
+(deftest expired-retention-checker-requires-stable-rejection-count
+  (let [audit (rdm/expired-retention-checker)
+        observe (fn [phase status rejections]
+                  {:type :ok :f :rdm-observe-expired-retention
+                   :value {:phase phase :status status :rejections rejections}})
+        before (observe :before "FAILED" 1)
+        check (fn [& observations]
+                (:valid? (checker/check audit {} (mk-history observations) {})))]
+    (is (true? (check before (observe :after "FAILED" 1))))
+    (is (false? (check before (observe :after "FAILED" 2))))
+    (is (false? (check before (observe :after "COMPLETED" 1))))
+    (is (false? (check (observe :before "FAILED" 0) (observe :after "FAILED" 0))))
+    (is (= :unknown (check before)))))
+
+(deftest expired-retention-workload-is-opt-in
+  (is (contains? core/cli-workloads :expired-retention-chaos))
+  (is (not (some #{:expired-retention-chaos} (core/suite-workloads :all))))
+  (is (= "1" (get-in (rdm/expired-retention-chaos-workload {:bucket "retention-fixture"})
+                     [:db-env :RUSTFS_SCANNER_CYCLE]))))
