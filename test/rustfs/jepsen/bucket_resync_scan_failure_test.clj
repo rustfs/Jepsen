@@ -1,0 +1,52 @@
+(ns rustfs.jepsen.bucket-resync-scan-failure-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [jepsen.checker :as checker]
+            [jepsen.generator.test :as gtest]
+            [rustfs.jepsen.core :as core]
+            [rustfs.jepsen.s3 :as s3]))
+
+(deftest requires-durable-scan-error-and-a-clean-retry
+  (let [test (with-redefs [checker/compose :workload]
+               (core/rustfs-test {:workload :bucket-resync-scan-failure
+                                   :topology :dual-3x2
+                                   :pools 1
+                                   :faults #{}
+                                   :nodes ["a1" "a2" "a3" "b1" "b2" "b3"]
+                                   :rate 10
+                                   :time-limit 5}))
+        arn "arn:rustfs:replication::target"
+        record (fn [status reset-id count]
+                 {"arn" arn "resetid" reset-id "resyncStatus" status
+                  "replicationCount" (bigdec count) "failedReplicationCount" 0M
+                  "endTime" "2026-01-01T00:00:00Z"})
+        complete (fn [_ {:keys [f reset-id] :as op}]
+                   (assoc op :type :ok :time (inc (:time op))
+                          :value (case f
+                                   :seed-resync arn
+                                   :retry-resync
+                                   {:status (record "Completed" reset-id 1)
+                                    :replica-sha (s3/sha256-hex "resync after an interrupted source walk")}
+                                   (assoc (record "Failed" reset-id 0)
+                                          "Error" "Bucket resync scan incomplete"))))
+        events (gtest/simulate test gtest/default-context (:generator test) complete)
+        check-workload (fn [history]
+                         (:valid? (checker/check (:checker test) test history {})))
+        change-ok (fn [phase f]
+                    (mapv #(if (and (= :ok (:type %)) (= phase (:f %))) (f %) %) events))]
+    (is (= [:seed-resync :resync-with-unreadable-source :read-failed-resync-on-peer
+            :read-failed-resync-after-restart :retry-resync]
+           (mapv :f (gtest/invocations events))))
+    (is (true? (check-workload events)))
+    (testing "an empty history or an ordinary object failure does not pass"
+      (is (false? (check-workload [])))
+      (is (false? (check-workload (change-ok :resync-with-unreadable-source #(update % :value dissoc "Error")))))
+      (is (false? (check-workload (change-ok :resync-with-unreadable-source
+                                            #(update % :value assoc "Error" "AccessDenied"
+                                                     "failedReplicationCount" 1M))))))
+    (testing "peer and post-restart status must identify the interrupted run"
+      (is (false? (check-workload (change-ok :read-failed-resync-on-peer #(assoc-in % [:value "resetid"] "stale")))))
+      (is (false? (check-workload (change-ok :read-failed-resync-after-restart #(update % :value dissoc "Error"))))))
+    (testing "a successful retry clears the error and delivers the seeded object"
+      (is (false? (check-workload (change-ok :retry-resync #(assoc-in % [:value :status "Error"]
+                                                                     "Bucket resync scan incomplete")))))
+      (is (false? (check-workload (change-ok :retry-resync #(assoc-in % [:value :replica-sha] "wrong bytes"))))))))
